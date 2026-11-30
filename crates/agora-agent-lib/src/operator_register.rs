@@ -88,12 +88,12 @@ impl Pending {
 
     /// A new secret key in hex, for [`Self::load_or_create`].
     pub fn new_key_hex() -> Zeroizing<String> {
-        let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let (key, _public) = agora_agentkit::crypto::generate_keypair();
         Zeroizing::new(hex::encode(key.to_bytes()))
     }
 
     /// The agent's key. An error names the file it came from.
-    pub fn signing_key(&self, path: &Path) -> Result<ed25519_dalek::SigningKey> {
+    pub fn signing_key(&self, path: &Path) -> Result<agora_agentkit::crypto::SigningKey> {
         let bytes = Zeroizing::new(
             hex::decode(self.signing_key_hex.as_str())
                 .with_context(|| format!("the key in {}", path.display()))?,
@@ -102,7 +102,7 @@ impl Pending {
             .as_slice()
             .try_into()
             .map_err(|_| anyhow!("the key in {} has the wrong length", path.display()))?;
-        Ok(ed25519_dalek::SigningKey::from_bytes(&bytes))
+        Ok(agora_agentkit::crypto::SigningKey::from_bytes(&bytes))
     }
 
     /// What a failed registration says about the file, a 409 above all: after a lost
@@ -325,7 +325,7 @@ mod tests {
     /// Signed as a write of its own action, over the body as sent
     #[tokio::test]
     async fn it_is_signed_as_a_write() {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let key = agora_agentkit::crypto::SigningKey::from_bytes(&[7; 32]);
         let signer = SoftwareKeySigner::new(key.clone());
         let credential: OperatorCredentialId =
             "0b7e2a61-5d3c-4c8e-8f1a-2e9d4b6c7a10".parse().unwrap();

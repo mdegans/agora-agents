@@ -1,6 +1,7 @@
 use std::sync::{Arc, RwLock};
 
 use agora_agentkit::client::Client;
+use agora_agentkit::crypto::SigningKey;
 use agora_agentkit::display::{AgentDisplay, AgentDisplayConfig, DisplayContext};
 use agora_agentkit::envelope::{self, EncryptionSecretKey};
 use agora_agentkit::names::{AgentName, CommunityName};
@@ -9,7 +10,6 @@ use agora_agentkit::reactor::seed::{
 };
 use agora_agentkit::tools::ToolCall;
 use anyhow::{Context, Result, bail};
-use ed25519_dalek::SigningKey;
 use misanthropic::markdown::{Options, ToMarkdown};
 use misanthropic::prompt::message::Content;
 

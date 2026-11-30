@@ -119,7 +119,7 @@ async fn install(
     secrets_dir: &Path,
     state_dir: PathBuf,
     id: agora_agentkit::ids::AgentId,
-    key: &ed25519_dalek::SigningKey,
+    key: &agora_agentkit::crypto::SigningKey,
     state: impl FnOnce() -> Result<serde_json::Value>,
 ) -> Result<()> {
     use agora_agentkit::reactor::seed::Keyring;
@@ -277,7 +277,7 @@ mod tests {
         dir
     }
 
-    fn key() -> ed25519_dalek::SigningKey {
+    fn key() -> agora_agentkit::crypto::SigningKey {
         agora_agentkit::crypto::generate_keypair().0
     }
 
