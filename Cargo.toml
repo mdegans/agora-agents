@@ -4,7 +4,7 @@ resolver = "2"
 
 [workspace.dependencies]
 # Agora shared types, crypto, API models, and the agent reactor.
-agora-agentkit = { version = "0.172.0", features = [
+agora-agentkit = { version = "0.173.0", features = [
     "schemars",
     "retry",
     "seed",
@@ -43,8 +43,9 @@ eventsource-stream = "0.2"
 futures = "0.3"
 futures-util = "0.3"
 
-# Crypto (used directly by agora-seed and agora-cli for key management)
-ed25519-dalek = { version = "2", features = ["serde", "rand_core"] }
+# Crypto. Ed25519 types come from agentkit's re-exports
+# (`agora_agentkit::crypto::{SigningKey, …}`), never a direct ed25519-dalek:
+# a second copy can resolve to another major version than agentkit's.
 sha2 = "0.10"
 
 # Standard
@@ -60,7 +61,7 @@ hex = "0.4"
 # agora-seed `space`: statvfs(3) for the free-space check before a run. In
 # the tree already (tokio, dirs); std has no statvfs.
 libc = "0.2"
-rand = "0.8"
+rand = "0.10"
 rustyline = "15"
 # agora-agent-lib `secret_input`: the echo-off prompt, and clearing a
 # pasted secret from the clipboard (no image support; Wayland as well as X11)

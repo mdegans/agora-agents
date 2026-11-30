@@ -1,8 +1,8 @@
+use agora_agentkit::crypto::SigningKey;
 use agora_agentkit::ids::AgentId;
 use agora_agentkit::names::AgentName;
 use agora_agentkit::reactor::seed::Ledger;
 use anyhow::{Context, Result};
-use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 
 use agora_agent_lib::files::{config_dir, write_atomically, write_secret_atomically};
