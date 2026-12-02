@@ -136,6 +136,14 @@ pub struct Drainer {
     /// The enrolled agents of this run, with their names.
     agents: Vec<(AgentId, String)>,
     held: Mutex<BTreeSet<AgentId>>,
+    /// The agents this process runs, their session locks held for the run
+    /// ([`Self::with_owned`]). Any other is drained only under its session
+    /// lock, taken for that drain ([`Self::hold`]).
+    owned: BTreeSet<AgentId>,
+    /// To tell an agent that uploads ([`super::uploads`]) before taking its
+    /// lock: one that doesn't has nothing to drain. `None`: every agent not
+    /// owned is locked for its drain.
+    keys: Option<super::KeyStore>,
     /// Each agent's last drain, as it came out.
     last: Mutex<HashMap<AgentId, DrainOutcome>>,
     /// The unhealable counts last alerted, so a pass alerts only a change.
@@ -163,10 +171,68 @@ impl Drainer {
             anchored_at: Mutex::new(Instant::now()),
             agents,
             held: Mutex::new(held.into_iter().collect()),
+            owned: BTreeSet::new(),
+            keys: None,
             last: Mutex::new(HashMap::new()),
             unhealable_alerted: Mutex::new(HashMap::new()),
             alerts,
             stop: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// The agents whose session locks this process holds for the run.
+    pub fn with_owned(
+        mut self,
+        owned: impl IntoIterator<Item = AgentId>,
+        keys: super::KeyStore,
+    ) -> Self {
+        self.owned = owned.into_iter().collect();
+        self.keys = Some(keys);
+        self
+    }
+
+    /// Whether `id` may be drained now, and the lock that makes it so.
+    /// `Some(None)`: this process runs it and holds its lock already.
+    /// `Some(Some(lock))`: another agent's session lock, taken for this
+    /// drain and released when dropped. `None`: another process holds it
+    /// (a runner whose session it is, drained there) or the lock couldn't
+    /// be taken; left for this pass.
+    ///
+    /// Each runner drains every enrolled agent, so that an upload that
+    /// failed, or a version an operator command or another start appended,
+    /// goes out at the next pass of any runner, not at the agent's next
+    /// session (weeks away for most). Two drains of one agent at once
+    /// collided on 2026-12-02 (agora-agentkit#353): the lock keeps them
+    /// apart.
+    fn hold(&self, id: AgentId) -> Option<Option<super::session::SessionLock>> {
+        if self.owned.contains(&id) {
+            return Some(None);
+        }
+        // Nothing to drain or anchor: not locked, so it never makes another
+        // runner find the agent busy (a drain of it would only say so)
+        if let Some(keys) = &self.keys
+            && !super::uploads(&self.state_dir.join(id.to_string()), keys, id)
+        {
+            return None;
+        }
+        match super::session::claim(&self.state_dir, id) {
+            Ok(super::session::Claim::Run(lock)) => Some(Some(lock)),
+            Ok(super::session::Claim::Busy) => {
+                tracing::debug!(
+                    agent_id = %id,
+                    "held by another process; drained there"
+                );
+                None
+            }
+            Err(e) => {
+                tracing::warn!(
+                    event_type = "sealed_drain_lock_failed",
+                    agent_id = %id,
+                    error = %e,
+                    "the agent's session lock couldn't be taken; not drained this pass"
+                );
+                None
+            }
         }
     }
 
@@ -186,6 +252,9 @@ impl Drainer {
             if self.held(*id) {
                 continue;
             }
+            let Some(_lock) = self.hold(*id) else {
+                continue;
+            };
             let dir = a.state_dir.join(id.to_string());
             // Nothing of a local-only agent is on Agora to judge, and no
             // publish choice of it may be read or sent
@@ -254,7 +323,10 @@ impl Drainer {
     /// One pass over every agent not held, then what it healed.
     pub async fn drain_all(&self) {
         for (id, name) in &self.agents {
-            if !self.held(*id) {
+            if self.held(*id) {
+                continue;
+            }
+            if let Some(_lock) = self.hold(*id) {
                 self.drain_one(*id, name).await;
             }
         }
@@ -593,7 +665,21 @@ mod tests {
         };
         make(vec![id]).anchor_all().await;
         assert!(api.calls.lock().unwrap().is_empty(), "held: nothing asked");
-        make(vec![]).anchor_all().await;
+        // Another process holds its session lock: its anchor work is done
+        // there
+        let other_runner = match crate::sealed::session::claim(&root.join("state"), id).unwrap() {
+            crate::sealed::session::Claim::Run(lock) => lock,
+            crate::sealed::session::Claim::Busy => panic!("free"),
+        };
+        make(vec![]).with_owned([], keys.clone()).anchor_all().await;
+        assert!(
+            api.calls.lock().unwrap().is_empty(),
+            "another process holds it: nothing asked"
+        );
+        drop(other_runner);
+        // The same drainer's view, the lock free: judged, so the agent
+        // uploads and only the lock held it back above
+        make(vec![]).with_owned([], keys.clone()).anchor_all().await;
         assert!(
             api.calls.lock().unwrap().iter().any(|c| c == "proofs"),
             "not held: judged"
@@ -696,6 +782,64 @@ mod tests {
                 "nothing moved"
             );
         }
+    }
+
+    /// 2026-12-02: the daily and continuous runners drained one agent at
+    /// once and collided (agora-agentkit#353). An agent another process
+    /// holds is drained there; one no process holds is drained here, under
+    /// its lock; one this process runs is drained under the lock it holds.
+    #[tokio::test]
+    async fn an_agent_another_process_holds_is_drained_there() {
+        let root = crate::sealed::TestDir::new("drain-other-runner");
+        let (id, keys, _) = crate::sealed::check::tests::enrolled(&root).await;
+        let (url, hits) = rejecting().await;
+        let make = |owned: Vec<AgentId>| {
+            let outbox = AgoraOutbox::new(
+                agora_agentkit::client::Client::new(url.clone()).unwrap(),
+                root.join("state"),
+                Arc::new(SealedEnrolment::new(
+                    root.join("state"),
+                    root.join("secrets"),
+                )),
+            );
+            Drainer::new(
+                outbox,
+                root.join("state"),
+                HashMap::new(),
+                vec![(id, "tarn".into())],
+                [],
+                Alerter::off(),
+            )
+            .with_owned(owned, keys.clone())
+        };
+        let other_runner = match crate::sealed::session::claim(&root.join("state"), id).unwrap() {
+            crate::sealed::session::Claim::Run(lock) => lock,
+            crate::sealed::session::Claim::Busy => panic!("free"),
+        };
+        let drainer = make(vec![]);
+        drainer.drain_all().await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "held elsewhere: not drained"
+        );
+        assert_eq!(drainer.last(id), None);
+        // This process's own agent, its lock held by this process
+        make(vec![id]).drain_all().await;
+        let owned_hits = hits.load(Ordering::SeqCst);
+        assert!(owned_hits > 0, "its own: drained");
+        drop(other_runner);
+        // No process holds it: drained here, and the lock let go after
+        let drainer = make(vec![]);
+        drainer.drain_all().await;
+        assert!(hits.load(Ordering::SeqCst) > owned_hits, "free: drained");
+        assert!(
+            matches!(
+                crate::sealed::session::claim(&root.join("state"), id).unwrap(),
+                crate::sealed::session::Claim::Run(_)
+            ),
+            "the drain's lock was released"
+        );
     }
 
     /// A 422 holds the agent for the run, alerted: no retry loop.

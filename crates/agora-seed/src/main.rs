@@ -2519,10 +2519,11 @@ async fn prior_step(
         Ok(None) => {}
         // Another runner has the agent (a session there, or queued): its
         // copy waits for a start that finds it free
-        Err(e) if e.is::<sealed::session::Busy>() => tracing::debug!(
+        Err(e) if e.is::<sealed::session::Busy>() => tracing::info!(
             event_type = "sealed_prior_at_start_waits",
             agent_id = %id,
-            "another process holds the agent; its pre-loss copy waits for a later start"
+            "another process holds the agent (a session, or another runner draining it); its \
+             pre-loss copy waits for a later start"
         ),
         Err(e) => tracing::error!(
             event_type = "sealed_prior_at_start_failed",
@@ -3299,6 +3300,11 @@ struct Reload<'a, S> {
     min_cycle: &'a dyn Fn(usize, AgentId, &str) -> Option<u64>,
 }
 
+/// How long a busy agent's claim waits before its second try: another
+/// runner's drainer holds an agent's session lock for one drain, under a
+/// second as a rule.
+const BUSY_RETRY: Duration = Duration::from_secs(1);
+
 /// Claim each routed agent's session ([`sealed::session::claim`]), in
 /// routing order, before any reactor is built: an agent another process
 /// holds is left out (one `agent_busy` event each, counted, no alert; it
@@ -3333,7 +3339,14 @@ where
                     continue;
                 }
                 let name = state.soul.name.to_string();
-                let lock = match sealed::session::claim(reload.check.state_dir, id) {
+                let mut claim = sealed::session::claim(reload.check.state_dir, id);
+                if matches!(claim, Ok(sealed::session::Claim::Busy)) {
+                    // Another runner's drainer may hold it for one drain
+                    // (sealed::drain::Drainer::hold): one more try
+                    tokio::time::sleep(BUSY_RETRY).await;
+                    claim = sealed::session::claim(reload.check.state_dir, id);
+                }
+                let lock = match claim {
                     Ok(sealed::session::Claim::Run(lock)) => lock,
                     Ok(sealed::session::Claim::Busy) => {
                         claimed.busy += 1;
@@ -4633,6 +4646,12 @@ async fn run(held: &mut Held) -> Result<()> {
             sealed_run.drained,
             sealed_run.held,
             held.alerts.clone(),
+        )
+        // Its own agents' locks are held; any other is drained under its
+        // lock, taken for the drain
+        .with_owned(
+            session_locks.keys().copied(),
+            enrolment.keys_store().clone(),
         )
         .with_anchors(sealed::drain::Anchors {
             api: sealed_api.clone(),
