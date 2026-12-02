@@ -52,6 +52,7 @@ pub mod crash;
 #[cfg(test)]
 mod crash_tests;
 pub mod drain;
+pub mod drops_told;
 pub mod enroll;
 pub mod forget;
 #[cfg(test)]

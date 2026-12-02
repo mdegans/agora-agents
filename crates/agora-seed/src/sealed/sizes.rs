@@ -19,8 +19,19 @@ use agora_agentkit::state::storage::SEALED_DIR;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// A drop by more than this fraction is told.
+/// A drop by more than this fraction is told to the agent, and logged
+/// (`sealed_state_drop`).
 pub const DROP_THRESHOLD: f64 = 0.5;
+
+/// A drop by more than this many percent is mailed to the operator too
+/// (Steward, 2026-12-02). One session's memory rewrite can't go this far:
+/// agentkit's `Memory::update` refuses a rewrite that keeps a quarter or
+/// less, and each start compares with the version recorded at the one
+/// before. Below it, shrinks are common (51% to 73%, all 33 found the day
+/// this was set) and the mail fired at every start; why any agent shrank
+/// is not known without asking it. A soul has no such guard, so a soul
+/// shrink past this may be the agent's own rewrite.
+pub const ALERT_PERCENT: u32 = 75;
 
 const SIZES: &str = "sizes.json";
 

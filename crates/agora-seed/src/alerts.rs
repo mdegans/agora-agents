@@ -110,8 +110,11 @@ pub enum AlertKind {
     SealedStateUploadFailing,
     /// `[sealed_state]` could not be resolved; nobody is asked.
     SealedStateDisabled,
-    /// An enrolled agent's memory or soul is less than half the size it
-    /// was at its previous sealed version. Not a refusal.
+    /// An enrolled agent's memory or soul is less than a quarter of the
+    /// size it was at its previous sealed version
+    /// ([`crate::sealed::sizes::ALERT_PERCENT`]: past what one session's
+    /// memory rewrite may do; a soul has no such guard). Mailed once per shrink
+    /// ([`crate::sealed::drops_told`]). Not a refusal.
     SealedStateDrop,
     /// An enrolled agent's `sealed/` could not be read; it runs, unsealed.
     SealedStateUnreadable,
@@ -444,14 +447,19 @@ impl AlertKind {
                  fixed. Agents already enrolled stay sealed and checked."
             }
             Self::SealedStateDrop => {
-                "Chained agents' memories or souls are less than half the \
-                 size they were at their previous sealed versions (the first \
-                 few below, by how much; one mail for the run, each one a \
-                 `sealed_state_drop` event in the run log). Each agent was \
-                 told and runs as usual: most condensed their own memory. If \
-                 one didn't, its earlier versions are sealed and can be \
-                 restored. Many at once that didn't run a session is \
-                 fleet-shaped. Look at counts and sizes, not content."
+                "Chained agents' memories or souls are less than a quarter \
+                 of the size they were at their previous sealed versions (the \
+                 first few below, by how much; one mail for the run, each one \
+                 a `sealed_state_drop` event in the run log). Each shrink is \
+                 mailed once: one found again at a later start, unchanged, is \
+                 not mailed again, and a further shrink is. Why isn't known \
+                 from here. A session's memory rewrite refuses keeping a \
+                 quarter or less, so a memory shrink this large didn't come \
+                 from one ordinary rewrite; a soul has no such guard, and an \
+                 agent may rewrite its own. Each agent was told and runs as \
+                 usual, and can ask its history tools what changed; its \
+                 earlier versions are sealed and can be restored. Many at \
+                 once is fleet-shaped. Look at counts and sizes, not content."
             }
             Self::SealedStateUnreadable => {
                 "Chained agents' sealed/ directories or keys could not be read \
@@ -1211,6 +1219,12 @@ impl Alerter {
     /// per start, shared by its clones. [`Self::notify`] is unaffected.
     pub fn budgeted(&self, budget: Duration) -> Self {
         Self(self.0.clone(), Some(Arc::new(Mutex::new(budget))))
+    }
+
+    /// This alerter without a budget for awaited alerts, for an awaited
+    /// alert no agent is told the outcome of.
+    pub fn unbudgeted(&self) -> Self {
+        Self(self.0.clone(), None)
     }
 
     /// From `[alerts]`: validates, reads the password file and builds the
