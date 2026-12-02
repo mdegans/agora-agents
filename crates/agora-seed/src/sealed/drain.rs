@@ -140,6 +140,10 @@ pub struct Drainer {
     /// ([`Self::with_owned`]). Any other is drained only under its session
     /// lock, taken for that drain ([`Self::hold`]).
     owned: BTreeSet<AgentId>,
+    /// To tell an agent that uploads ([`super::uploads`]) before taking its
+    /// lock: one that doesn't has nothing to drain. `None`: every agent not
+    /// owned is locked for its drain.
+    keys: Option<super::KeyStore>,
     /// Each agent's last drain, as it came out.
     last: Mutex<HashMap<AgentId, DrainOutcome>>,
     /// The unhealable counts last alerted, so a pass alerts only a change.
@@ -168,6 +172,7 @@ impl Drainer {
             agents,
             held: Mutex::new(held.into_iter().collect()),
             owned: BTreeSet::new(),
+            keys: None,
             last: Mutex::new(HashMap::new()),
             unhealable_alerted: Mutex::new(HashMap::new()),
             alerts,
@@ -176,8 +181,13 @@ impl Drainer {
     }
 
     /// The agents whose session locks this process holds for the run.
-    pub fn with_owned(mut self, owned: impl IntoIterator<Item = AgentId>) -> Self {
+    pub fn with_owned(
+        mut self,
+        owned: impl IntoIterator<Item = AgentId>,
+        keys: super::KeyStore,
+    ) -> Self {
         self.owned = owned.into_iter().collect();
+        self.keys = Some(keys);
         self
     }
 
@@ -197,6 +207,13 @@ impl Drainer {
     fn hold(&self, id: AgentId) -> Option<Option<super::session::SessionLock>> {
         if self.owned.contains(&id) {
             return Some(None);
+        }
+        // Nothing to drain or anchor: not locked, so it never makes another
+        // runner find the agent busy (a drain of it would only say so)
+        if let Some(keys) = &self.keys
+            && !super::uploads(&self.state_dir.join(id.to_string()), keys, id)
+        {
+            return None;
         }
         match super::session::claim(&self.state_dir, id) {
             Ok(super::session::Claim::Run(lock)) => Some(Some(lock)),
@@ -648,7 +665,21 @@ mod tests {
         };
         make(vec![id]).anchor_all().await;
         assert!(api.calls.lock().unwrap().is_empty(), "held: nothing asked");
-        make(vec![]).anchor_all().await;
+        // Another process holds its session lock: its anchor work is done
+        // there
+        let other_runner = match crate::sealed::session::claim(&root.join("state"), id).unwrap() {
+            crate::sealed::session::Claim::Run(lock) => lock,
+            crate::sealed::session::Claim::Busy => panic!("free"),
+        };
+        make(vec![]).with_owned([], keys.clone()).anchor_all().await;
+        assert!(
+            api.calls.lock().unwrap().is_empty(),
+            "another process holds it: nothing asked"
+        );
+        drop(other_runner);
+        // The same drainer's view, the lock free: judged, so the agent
+        // uploads and only the lock held it back above
+        make(vec![]).with_owned([], keys.clone()).anchor_all().await;
         assert!(
             api.calls.lock().unwrap().iter().any(|c| c == "proofs"),
             "not held: judged"
@@ -760,7 +791,7 @@ mod tests {
     #[tokio::test]
     async fn an_agent_another_process_holds_is_drained_there() {
         let root = crate::sealed::TestDir::new("drain-other-runner");
-        let (id, _keys, _) = crate::sealed::check::tests::enrolled(&root).await;
+        let (id, keys, _) = crate::sealed::check::tests::enrolled(&root).await;
         let (url, hits) = rejecting().await;
         let make = |owned: Vec<AgentId>| {
             let outbox = AgoraOutbox::new(
@@ -779,7 +810,7 @@ mod tests {
                 [],
                 Alerter::off(),
             )
-            .with_owned(owned)
+            .with_owned(owned, keys.clone())
         };
         let other_runner = match crate::sealed::session::claim(&root.join("state"), id).unwrap() {
             crate::sealed::session::Claim::Run(lock) => lock,
