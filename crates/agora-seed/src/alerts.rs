@@ -112,7 +112,8 @@ pub enum AlertKind {
     SealedStateDisabled,
     /// An enrolled agent's memory or soul is less than a quarter of the
     /// size it was at its previous sealed version
-    /// ([`crate::sealed::sizes::DROP_THRESHOLD`]). Mailed once per shrink
+    /// ([`crate::sealed::sizes::ALERT_PERCENT`]: past what a session's memory
+    /// rewrite may do). Mailed once per shrink
     /// ([`crate::sealed::drops_told`]). Not a refusal.
     SealedStateDrop,
     /// An enrolled agent's `sealed/` could not be read; it runs, unsealed.
@@ -451,11 +452,13 @@ impl AlertKind {
                  first few below, by how much; one mail for the run, each one \
                  a `sealed_state_drop` event in the run log). Each shrink is \
                  mailed once: one found again at a later start, unchanged, is \
-                 not mailed again, and a further shrink is. Each agent was \
-                 told and runs as usual: most condensed their own memory. If \
-                 one didn't, its earlier versions are sealed and can be \
-                 restored. Many at once that didn't run a session is \
-                 fleet-shaped. Look at counts and sizes, not content."
+                 not mailed again, and a further shrink is. A session can't \
+                 shrink memory this far (the memory rewrite refuses keeping a \
+                 quarter or less), so each one got past that guard: a bug, a \
+                 restore, or a change made outside a session. Each agent was \
+                 told and runs as usual. Its earlier versions are sealed and \
+                 can be restored. Many at once is fleet-shaped. Look at \
+                 counts and sizes, not content."
             }
             Self::SealedStateUnreadable => {
                 "Chained agents' sealed/ directories or keys could not be read \
@@ -1215,6 +1218,12 @@ impl Alerter {
     /// per start, shared by its clones. [`Self::notify`] is unaffected.
     pub fn budgeted(&self, budget: Duration) -> Self {
         Self(self.0.clone(), Some(Arc::new(Mutex::new(budget))))
+    }
+
+    /// This alerter without a budget for awaited alerts, for an awaited
+    /// alert no agent is told the outcome of.
+    pub fn unbudgeted(&self) -> Self {
+        Self(self.0.clone(), None)
     }
 
     /// From `[alerts]`: validates, reads the password file and builds the

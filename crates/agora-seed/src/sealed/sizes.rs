@@ -19,11 +19,19 @@ use agora_agentkit::state::storage::SEALED_DIR;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// A drop by more than this fraction is told. 0.75 since 2026-12-02
-/// (Steward): at 0.5 it fired on agents tidying their own memory; the day
-/// it was raised, every one of 33 shrinks found was between 51% and 73%.
-/// A memory lost whole is still a 100% drop.
-pub const DROP_THRESHOLD: f64 = 0.75;
+/// A drop by more than this fraction is told to the agent, and logged
+/// (`sealed_state_drop`).
+pub const DROP_THRESHOLD: f64 = 0.5;
+
+/// A drop by more than this many percent is mailed to the operator too
+/// (Steward, 2026-12-02). A session's memory rewrite can't go this far:
+/// agentkit's `Memory::update` refuses a rewrite that keeps a quarter or
+/// less, and each start compares with the version recorded at the one
+/// before. So a drop past it got by that guard (a bug, as in May 2026's
+/// loss, or a restore), where one below it is an agent condensing its own
+/// memory: at 50% the mail fired at every start on that, 51% to 73% on the
+/// day this was set.
+pub const ALERT_PERCENT: u32 = 75;
 
 const SIZES: &str = "sizes.json";
 
@@ -211,27 +219,17 @@ mod tests {
                 soul_chars: 400,
             },
         };
-        // 2026-12-02: 51% to 73% was an agent tidying its memory, and was
-        // mailed at every start
-        let tidied = Sizes {
-            memory_chars: 270,
+        let half = Sizes {
+            memory_chars: 500,
             soul_chars: 400,
         };
         assert!(
-            drop_lines(&before, tidied, false).is_empty(),
-            "73% smaller is not told"
-        );
-        let quarter = Sizes {
-            memory_chars: 250,
-            soul_chars: 400,
-        };
-        assert!(
-            drop_lines(&before, quarter, false).is_empty(),
-            "exactly 75% smaller is not more"
+            drop_lines(&before, half, false).is_empty(),
+            "exactly half is not more"
         );
         let shrunk = Sizes {
             memory_chars: 0,
-            soul_chars: 80,
+            soul_chars: 100,
         };
         let lines = drop_lines(&before, shrunk, false);
         assert_eq!(
@@ -239,7 +237,7 @@ mod tests {
             [
                 "Your memory is now 100% smaller than in your sealed version saved on \
                  2026-11-01. Your earlier versions are sealed and kept.",
-                "Your soul is now 80% smaller than in your sealed version saved on 2026-11-01. \
+                "Your soul is now 75% smaller than in your sealed version saved on 2026-11-01. \
                  Your earlier versions are sealed and kept.",
             ]
         );
