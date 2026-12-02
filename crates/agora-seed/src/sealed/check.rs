@@ -93,6 +93,9 @@ pub enum Outcome {
         /// chain sealed ([`super::enroll::predates_chain`]): history, not
         /// news. Told so, dated, and not alerted per agent.
         drops_before_chain: bool,
+        /// The shrink in `drops`, named so it is mailed once
+        /// ([`super::drops_told`]); `None` when there is none.
+        drop_id: Option<super::drops_told::DropId>,
         /// The anchors the verdict told of: marked told once the session
         /// showing it saves ([`super::inclusion::mark_told`]).
         told: Vec<GovernanceLogId>,
@@ -1399,6 +1402,7 @@ async fn with_anchor_hold(
             hold: Some(hold @ Hold::Unchecked),
             drops,
             drops_before_chain,
+            drop_id,
             told: _,
             judged,
         } if seat.len() == 1 => {
@@ -1410,6 +1414,7 @@ async fn with_anchor_hold(
                 hold: Some(hold),
                 drops,
                 drops_before_chain,
+                drop_id,
                 told,
                 judged,
             }
@@ -1552,6 +1557,7 @@ async fn check_chain(
         hold: Some(Hold::Unchecked),
         drops: Vec::new(),
         drops_before_chain: false,
+        drop_id: None,
         told: Vec::new(),
         judged: None,
     };
@@ -1603,6 +1609,7 @@ async fn check_chain(
                 hold: None,
                 drops: Vec::new(),
                 drops_before_chain: false,
+                drop_id: None,
                 told: Vec::new(),
                 judged: None,
             };
@@ -1881,6 +1888,14 @@ async fn check_chain(
     {
         tracing::warn!(agent_id = %id, error = %e, "sealed sizes not recorded");
     }
+    let drop_id =
+        before
+            .as_ref()
+            .filter(|_| !drops.is_empty())
+            .map(|b| super::drops_told::DropId {
+                compared: b.entry_hash,
+                now: sizes,
+            });
     let drop_lines: Vec<String> = drops.iter().map(|d| d.1.clone()).collect();
     let drops: Vec<(&'static str, u32)> = drops.iter().map(|d| (d.0, d.2)).collect();
     if upload != Upload::Now {
@@ -1922,6 +1937,7 @@ async fn check_chain(
             hold,
             drops,
             drops_before_chain,
+            drop_id: drop_id.clone(),
             told: Vec::new(),
             judged: None,
         };
@@ -1936,6 +1952,7 @@ async fn check_chain(
             hold: Some(Hold::SealFailed),
             drops,
             drops_before_chain,
+            drop_id: drop_id.clone(),
             told,
             judged: None,
         };
@@ -1959,6 +1976,7 @@ async fn check_chain(
             hold: None,
             drops,
             drops_before_chain,
+            drop_id: drop_id.clone(),
             told,
             judged: None,
         };
@@ -2110,6 +2128,7 @@ async fn check_chain(
         hold,
         drops,
         drops_before_chain,
+        drop_id: drop_id.clone(),
         told,
         judged,
     }

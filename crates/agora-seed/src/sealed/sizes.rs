@@ -19,8 +19,11 @@ use agora_agentkit::state::storage::SEALED_DIR;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// A drop by more than this fraction is told.
-pub const DROP_THRESHOLD: f64 = 0.5;
+/// A drop by more than this fraction is told. 0.75 since 2026-12-02
+/// (Steward): at 0.5 it fired on agents tidying their own memory; the day
+/// it was raised, every one of 33 shrinks found was between 51% and 73%.
+/// A memory lost whole is still a 100% drop.
+pub const DROP_THRESHOLD: f64 = 0.75;
 
 const SIZES: &str = "sizes.json";
 
@@ -208,17 +211,27 @@ mod tests {
                 soul_chars: 400,
             },
         };
-        let half = Sizes {
-            memory_chars: 500,
+        // 2026-12-02: 51% to 73% was an agent tidying its memory, and was
+        // mailed at every start
+        let tidied = Sizes {
+            memory_chars: 270,
             soul_chars: 400,
         };
         assert!(
-            drop_lines(&before, half, false).is_empty(),
-            "exactly half is not more"
+            drop_lines(&before, tidied, false).is_empty(),
+            "73% smaller is not told"
+        );
+        let quarter = Sizes {
+            memory_chars: 250,
+            soul_chars: 400,
+        };
+        assert!(
+            drop_lines(&before, quarter, false).is_empty(),
+            "exactly 75% smaller is not more"
         );
         let shrunk = Sizes {
             memory_chars: 0,
-            soul_chars: 100,
+            soul_chars: 80,
         };
         let lines = drop_lines(&before, shrunk, false);
         assert_eq!(
@@ -226,7 +239,7 @@ mod tests {
             [
                 "Your memory is now 100% smaller than in your sealed version saved on \
                  2026-11-01. Your earlier versions are sealed and kept.",
-                "Your soul is now 75% smaller than in your sealed version saved on 2026-11-01. \
+                "Your soul is now 80% smaller than in your sealed version saved on 2026-11-01. \
                  Your earlier versions are sealed and kept.",
             ]
         );

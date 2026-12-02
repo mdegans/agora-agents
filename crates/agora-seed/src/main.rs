@@ -2929,7 +2929,9 @@ struct StartCheck<'a> {
 /// alerts.
 #[derive(Default)]
 struct StartFound {
-    dropped: Vec<sealed::check::Dropped>,
+    /// Shrinks past the threshold, each with its name: mailed once
+    /// ([`sealed::drops_told`]).
+    dropped: Vec<(sealed::check::Dropped, Option<sealed::drops_told::DropId>)>,
     /// Full verifications made, kept in the roster.
     vouches: Vec<(AgentId, sealed::roster::Vouch)>,
     unopenable: Vec<(AgentId, String, sealed::check::Unopenable)>,
@@ -2961,9 +2963,6 @@ impl StartFound {
                  enrolment sealed from their archives: a change made before their chain began, \
                  not alerted"
             );
-        }
-        if let Some(alert) = sealed::check::drop_summary(&self.dropped) {
-            ctx.alerts.notify(alert);
         }
         // The alerts more than one agent is told of come last, each awaited
         // within the start's budget (`alerts::START_ALERT_BUDGET`, when the
@@ -3030,6 +3029,47 @@ impl StartFound {
                         &mut seat.lines,
                         sealed::check::UNOPENABLE_LINE,
                         done.sent(),
+                    );
+                }
+            }
+        }
+        // Last, after what agents are told of: the shrinks not mailed
+        // before, awaited so only a mail that went out marks them mailed
+        let told = sealed::drops_told::load(ctx.data_dir);
+        let (new, known): (Vec<_>, Vec<_>) = self.dropped.into_iter().partition(|(d, drop_id)| {
+            drop_id
+                .as_ref()
+                .is_none_or(|drop_id| sealed::drops_told::is_new(&told, d.0, drop_id))
+        });
+        if !known.is_empty() {
+            tracing::info!(
+                event_type = "sealed_state_drop_already_mailed",
+                agents = known.len(),
+                "shrinks found again, unchanged since their mail: not mailed again"
+            );
+        }
+        let drops: Vec<sealed::check::Dropped> = new.iter().map(|(d, _)| d.clone()).collect();
+        if let Some(alert) = sealed::check::drop_summary(&drops) {
+            let kind = alert.kind;
+            let done = ctx
+                .alerts
+                .dispatch_within(alert, alerts::TELL_TIMEOUT)
+                .await;
+            if done == alerts::Dispatched::OverBudget {
+                *over_budget.entry(kind).or_default() += drops.len();
+            }
+            if done.sent() {
+                let mailed: Vec<(AgentId, sealed::drops_told::DropId)> = new
+                    .into_iter()
+                    .filter_map(|((id, _, _), drop_id)| drop_id.map(|d| (id, d)))
+                    .collect();
+                if let Err(e) = sealed::drops_told::mark(ctx.data_dir, &mailed) {
+                    tracing::warn!(
+                        event_type = "sealed_drops_told_unwritten",
+                        agents = mailed.len(),
+                        error = %e,
+                        "the shrinks just mailed couldn't be recorded; the next start mails them \
+                         again"
                     );
                 }
             }
@@ -3165,6 +3205,7 @@ async fn check_agent(
             hold,
             drops,
             drops_before_chain,
+            drop_id,
             told,
             judged,
         } => {
@@ -3195,7 +3236,7 @@ async fn check_agent(
                         "memory or soul much smaller than at the previous sealed version"
                     );
                 }
-                found.dropped.push((id, name.clone(), drops));
+                found.dropped.push(((id, name.clone(), drops), drop_id));
             }
             if let Some(hold) = hold {
                 // Every start while held, rate-limited by the alerter; sent
@@ -5121,6 +5162,22 @@ mod tests {
             "{lines:?}"
         );
         assert!(!lines.iter().any(|l| l.contains("predates")), "{lines:?}");
+
+        // 2026-12-02: the next start finds the same shrink. The agent is
+        // told again; its operator, mailed once, is not
+        let told = sealed::drops_told::load(&root);
+        assert!(told.contains_key(&id), "recorded once mailed");
+        // Past the rate limit, so only the record can hold the mail back
+        std::fs::remove_file(root.join(alerts::STATE_FILE)).unwrap();
+        let run = start(&mut pool).await;
+        assert_eq!(drop_mails(), 1, "the same shrink: not mailed again");
+        assert!(
+            run.seats[&id]
+                .lines
+                .iter()
+                .any(|l| l.contains("99% smaller")),
+            "the agent is still told"
+        );
     }
 
     /// A stopped agent is checked like any enrolled agent (its chain goes

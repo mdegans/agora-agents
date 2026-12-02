@@ -110,8 +110,10 @@ pub enum AlertKind {
     SealedStateUploadFailing,
     /// `[sealed_state]` could not be resolved; nobody is asked.
     SealedStateDisabled,
-    /// An enrolled agent's memory or soul is less than half the size it
-    /// was at its previous sealed version. Not a refusal.
+    /// An enrolled agent's memory or soul is less than a quarter of the
+    /// size it was at its previous sealed version
+    /// ([`crate::sealed::sizes::DROP_THRESHOLD`]). Mailed once per shrink
+    /// ([`crate::sealed::drops_told`]). Not a refusal.
     SealedStateDrop,
     /// An enrolled agent's `sealed/` could not be read; it runs, unsealed.
     SealedStateUnreadable,
@@ -444,10 +446,12 @@ impl AlertKind {
                  fixed. Agents already enrolled stay sealed and checked."
             }
             Self::SealedStateDrop => {
-                "Chained agents' memories or souls are less than half the \
-                 size they were at their previous sealed versions (the first \
-                 few below, by how much; one mail for the run, each one a \
-                 `sealed_state_drop` event in the run log). Each agent was \
+                "Chained agents' memories or souls are less than a quarter \
+                 of the size they were at their previous sealed versions (the \
+                 first few below, by how much; one mail for the run, each one \
+                 a `sealed_state_drop` event in the run log). Each shrink is \
+                 mailed once: one found again at a later start, unchanged, is \
+                 not mailed again, and a further shrink is. Each agent was \
                  told and runs as usual: most condensed their own memory. If \
                  one didn't, its earlier versions are sealed and can be \
                  restored. Many at once that didn't run a session is \
