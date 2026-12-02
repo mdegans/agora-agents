@@ -43,10 +43,15 @@
 //! (a 4xx reply, a timeout: [`Transient`]) is sent again at the next window,
 //! [`SEND_ATTEMPTS`] times in all; any other failure is not retried. Either
 //! way the failure is logged per alert and each alert's rate-limit slot is
-//! given back, so its next occurrence can mail.
+//! given back, so its next occurrence can mail. A queued alert claims its
+//! slot only when its mail is sent, so one lost with the process (a hard
+//! exit while it waits) holds no slot.
 //!
-//! An awaited alert ([`Alerter::dispatch`], whose outcome an agent is told)
-//! skips the queue and goes out at once, and the window starts again from
+//! **Awaited alerts are not limited by the window.** An alert whose outcome
+//! an agent is told ([`Alerter::dispatch`]) goes out at once, outside the
+//! queue, and is not retried: the agent is told whether it went out, and
+//! the start's budget ([`Alerter::budgeted`]) bounds how many a start
+//! awaits. Each one starts the window again, so what is queued waits for
 //! it. Its rate-limit slot is claimed as for any other, so a queued copy
 //! under the same key is held by the limit rather than sent twice.
 //!
@@ -89,6 +94,11 @@ pub const SEND_ATTEMPTS: u32 = 3;
 /// Alerts written out in full in one digest. The rest are counted by kind
 /// at its end and named in the run log, where each is an event.
 pub const DIGEST_MAX: usize = 40;
+
+/// Of each kind in a digest, this many are written out before any kind's
+/// rest, so one kind's burst can't push a rarer kind's details out. With
+/// many kinds this may take a digest past [`DIGEST_MAX`].
+pub const DIGEST_PER_KIND: usize = 3;
 
 /// An event worth a human's attention now. Named as the runner's
 /// `event_type`, which is also how `[alerts] events` spells them.
@@ -953,20 +963,30 @@ fn render_digest(alerts: &[&Alert], ctx: &RenderContext<'_>) -> (String, String)
         alerts.len(),
         human_duration(BATCH_WINDOW)
     );
-    let mut written = 0;
+    // Each kind's first few are written out before any kind's rest, so a
+    // burst of one kind can't push a rarer one's details out
+    let mut allowance: Vec<usize> = kinds
+        .iter()
+        .map(|(_, n)| (*n).min(DIGEST_PER_KIND))
+        .collect();
+    let mut room = DIGEST_MAX.saturating_sub(allowance.iter().sum());
+    for ((_, n), allow) in kinds.iter().zip(allowance.iter_mut()) {
+        let more = (n - *allow).min(room);
+        *allow += more;
+        room -= more;
+    }
     let mut left_out: Vec<(AlertKind, usize)> = Vec::new();
-    for (kind, n) in &kinds {
+    for ((kind, n), allow) in kinds.iter().zip(&allowance) {
         let _ = writeln!(body, "== {kind} \u{d7}{n} ==\n");
         let _ = writeln!(body, "{}\n", kind.meaning());
-        for alert in alerts.iter().filter(|a| a.kind == *kind) {
-            if written == DIGEST_MAX {
+        for (i, alert) in alerts.iter().filter(|a| a.kind == *kind).enumerate() {
+            if i >= *allow {
                 match left_out.iter_mut().find(|(k, _)| k == kind) {
                     Some((_, m)) => *m += 1,
                     None => left_out.push((*kind, 1)),
                 }
                 continue;
             }
-            written += 1;
             let _ = writeln!(body, "- {}", alert.summary);
             alert.write_fields(&mut body, ctx, "  ");
             body.push('\n');
@@ -976,9 +996,10 @@ fn render_digest(alerts: &[&Alert], ctx: &RenderContext<'_>) -> (String, String)
         let n: usize = left_out.iter().map(|(_, n)| n).sum();
         let _ = writeln!(
             body,
-            "Left out of this mail: {n} more ({}), past the {DIGEST_MAX} written out. Each is an \
+            "Left out of this mail: {n} more ({}); the {} above are written out. Each is an \
              event in the run log, under its event_type.\n",
-            tally(&left_out).join(", ")
+            tally(&left_out).join(", "),
+            allowance.iter().sum::<usize>()
         );
     }
     if let Some(log) = ctx.log_path {
@@ -1337,6 +1358,16 @@ struct Inner {
     window: Duration,
 }
 
+/// What came of a batch ([`Inner::send_batch`]).
+enum Sent {
+    /// Every alert inside its rate limit: no mail.
+    Nothing,
+    /// Mailed, or given up.
+    Done,
+    /// A temporary failure: kept for the next window.
+    Retry,
+}
+
 /// What the queue's task is handed.
 enum Queued {
     Alert(Alert),
@@ -1572,8 +1603,10 @@ impl Inner {
     /// The queue's task: gather what arrives until the window opens, send
     /// it as one mail, start the window again.
     async fn run_queue(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<Queued>) {
-        // Admitted, with when each claimed its rate-limit slot
-        let mut batch: Vec<(Alert, DateTime<Utc>)> = Vec::new();
+        // Queued, their rate-limit slots not yet claimed: a slot is claimed
+        // only when its mail is sent, so a process that dies with a batch
+        // waiting holds no slot for an alert that never went out
+        let mut batch: Vec<Alert> = Vec::new();
         let mut attempts = 0;
         loop {
             let mut flushes = Vec::new();
@@ -1584,38 +1617,48 @@ impl Inner {
                         let _ = done.send(()); // the flusher may have timed out
                         continue;
                     }
-                    Some(Queued::Alert(alert)) => self.admit_into(&mut batch, alert).await,
+                    Some(Queued::Alert(alert)) => batch.push(alert),
                 }
             }
-            // Until the window opens (an awaited send may move it), or a
-            // flush: what arrives meanwhile joins
+            // Until the window opens, or a flush: what arrives meanwhile
+            // joins. An awaited send may move the window while this waits,
+            // so the time is read again when the sleep ends
             let mut closed = false;
             while flushes.is_empty() && !closed {
                 tokio::select! {
                     biased;
                     msg = rx.recv() => match msg {
-                        Some(Queued::Alert(alert)) => self.admit_into(&mut batch, alert).await,
+                        Some(Queued::Alert(alert)) => batch.push(alert),
                         Some(Queued::Flush(done)) => flushes.push(done),
                         None => closed = true,
                     },
-                    _ = tokio::time::sleep_until(self.next_free()) => break,
+                    _ = tokio::time::sleep_until(self.next_free()) => {
+                        if tokio::time::Instant::now() >= self.next_free() {
+                            break;
+                        }
+                    }
                 }
             }
             // A flush takes what is queued behind it too
             while let Ok(msg) = rx.try_recv() {
                 match msg {
-                    Queued::Alert(alert) => self.admit_into(&mut batch, alert).await,
+                    Queued::Alert(alert) => batch.push(alert),
                     Queued::Flush(done) => flushes.push(done),
                 }
             }
             if !batch.is_empty() {
                 attempts += 1;
                 let last_try = attempts >= SEND_ATTEMPTS || !flushes.is_empty() || closed;
-                if self.send_batch(&mut batch, attempts, last_try).await {
-                    attempts = 0;
+                match self.send_batch(&mut batch, attempts, last_try).await {
+                    // All inside their rate limits: nothing sent, the
+                    // window as it was
+                    Sent::Nothing => attempts = 0,
+                    Sent::Done => {
+                        attempts = 0;
+                        self.start_window();
+                    }
+                    Sent::Retry => self.start_window(),
                 }
-                *self.next_free.lock().expect("window lock") =
-                    tokio::time::Instant::now() + self.window;
             }
             for done in flushes {
                 let _ = done.send(()); // the flusher may have timed out
@@ -1626,36 +1669,38 @@ impl Inner {
         }
     }
 
-    /// Admit `alert` into `batch`, or count it out of the queue.
-    async fn admit_into(&self, batch: &mut Vec<(Alert, DateTime<Utc>)>, alert: Alert) {
-        let now = Utc::now();
-        if self.admit(&alert, now).await {
-            batch.push((alert, now));
-        } else {
-            self.queued.fetch_sub(1, Ordering::SeqCst);
-        }
+    fn start_window(&self) {
+        *self.next_free.lock().expect("window lock") = tokio::time::Instant::now() + self.window;
     }
 
-    /// Send `batch` as one mail. `true` when it is done with: sent, or
-    /// given up (logged per alert, slots given back), and emptied. `false`:
-    /// a temporary failure, kept for the next window.
-    async fn send_batch(
-        &self,
-        batch: &mut Vec<(Alert, DateTime<Utc>)>,
-        attempt: u32,
-        last_try: bool,
-    ) -> bool {
-        let alerts: Vec<&Alert> = batch.iter().map(|(a, _)| a).collect();
+    /// Claim the rate-limit slots of `batch` and send what is admitted as
+    /// one mail. Done: sent, or given up (logged per alert, slots given
+    /// back); `batch` emptied. Retry: a temporary failure; the slots are
+    /// given back and `batch` kept for the next window.
+    async fn send_batch(&self, batch: &mut Vec<Alert>, attempt: u32, last_try: bool) -> Sent {
+        let now = Utc::now();
+        let mut claimed: Vec<(Alert, DateTime<Utc>)> = Vec::new();
+        for alert in batch.drain(..) {
+            if self.admit(&alert, now).await {
+                claimed.push((alert, now));
+            } else {
+                self.queued.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        if claimed.is_empty() {
+            return Sent::Nothing;
+        }
+        let alerts: Vec<&Alert> = claimed.iter().map(|(a, _)| a).collect();
         let result = match self.digest(&alerts) {
             Ok(message) => tokio::time::timeout(self.send_timeout, self.mailer.send(message))
                 .await
                 .unwrap_or_else(|_| Err(Transient(anyhow::anyhow!("timed out")).into())),
             Err(e) => Err(e),
         };
-        let n = batch.len();
+        let n = claimed.len();
         match result {
             Ok(()) => {
-                for (alert, _) in batch.iter() {
+                for (alert, _) in &claimed {
                     tracing::info!(
                         event_type = "alert_sent",
                         alert = %alert.kind,
@@ -1664,33 +1709,38 @@ impl Inner {
                         "alert sent"
                     );
                 }
-            }
-            Err(e) if is_transient(&e) && !last_try => {
-                tracing::warn!(
-                    event_type = "alert_send_retrying",
-                    alerts = n,
-                    attempt,
-                    of = SEND_ATTEMPTS,
-                    retry_in_secs = self.window.as_secs(),
-                    error = %format!("{e:#}"),
-                    "a temporary mail error; sent again at the next window"
-                );
-                return false;
+                self.queued.fetch_sub(n, Ordering::SeqCst);
+                Sent::Done
             }
             Err(e) => {
+                let retry = is_transient(&e) && !last_try;
                 let error = format!("{e:#}");
-                for (alert, at) in batch.iter() {
-                    let key = alert.rate_key();
-                    tracing::error!(
-                        event_type = "alert_send_failed",
-                        alert = %alert.kind,
-                        key = %key,
-                        attempts = attempt,
+                if retry {
+                    tracing::warn!(
+                        event_type = "alert_send_retrying",
+                        alerts = n,
+                        attempt,
+                        of = SEND_ATTEMPTS,
+                        retry_in_secs = self.window.as_secs(),
                         error = %error,
-                        "alert not sent"
+                        "a temporary mail error; sent again at the next window"
                     );
-                    // Let the next occurrence try again
-                    if let Err(e) = self.release(&key, *at).await {
+                }
+                for (alert, at) in claimed {
+                    let key = alert.rate_key();
+                    if !retry {
+                        tracing::error!(
+                            event_type = "alert_send_failed",
+                            alert = %alert.kind,
+                            key = %key,
+                            attempts = attempt,
+                            error = %error,
+                            "alert not sent"
+                        );
+                    }
+                    // Given back: claimed again at the retry, or free for the
+                    // next occurrence
+                    if let Err(e) = self.release(&key, at).await {
                         tracing::warn!(
                             event_type = "alert_state_unavailable",
                             path = %self.state_path.display(),
@@ -1698,12 +1748,18 @@ impl Inner {
                             "could not release the rate-limit slot of an unsent alert"
                         );
                     }
+                    if retry {
+                        batch.push(alert);
+                    }
+                }
+                if retry {
+                    Sent::Retry
+                } else {
+                    self.queued.fetch_sub(n, Ordering::SeqCst);
+                    Sent::Done
                 }
             }
         }
-        self.queued.fetch_sub(n, Ordering::SeqCst);
-        batch.clear();
-        true
     }
 
     /// One mail for `alerts`: the alert's own when there is one; else a
@@ -2483,6 +2539,29 @@ mod tests {
         assert_eq!(sent.sent().len(), 2);
     }
 
+    /// The review of 2026-12-02: an awaited mail sent while a digest waits
+    /// moves its window; the digest doesn't follow it out at the old time.
+    #[tokio::test(start_paused = true)]
+    async fn an_awaited_alert_while_a_digest_waits_moves_its_window() {
+        let dir = temp_dir("awaited-while-waiting");
+        let sent = Recorder::default();
+        let alerter = Alerter::with_mailer(&unlimited_config(), Box::new(sent.clone()), &dir, None);
+        alerter.notify(slow("first"));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        alerter.notify(slow("queued"));
+        tokio::time::sleep(Duration::from_secs(57)).await;
+        assert!(
+            alerter
+                .dispatch(slow("told"), Duration::from_secs(10))
+                .await
+        );
+        assert_eq!(sent.sent().len(), 2);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(sent.sent().len(), 2, "not at the old window's end");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(sent.sent().len(), 3, "at the new one's");
+    }
+
     /// Gmail's 421 is retried at the next window; a permanent error isn't.
     #[tokio::test(start_paused = true)]
     async fn a_temporary_error_is_retried_and_a_permanent_one_is_not() {
@@ -2554,10 +2633,15 @@ mod tests {
             "{subject}"
         );
         assert_eq!(body.matches("\n- ").count(), DIGEST_MAX);
+        // The review of 2026-12-02: the rarer kind, arriving last, keeps
+        // its details; the burst's last are left out
+        for i in 0..3 {
+            assert!(body.contains(&format!("model:    s{i}")), "{body}");
+        }
         assert!(
             body.contains(&format!(
-                "Left out of this mail: 3 more (session_failed \u{d7}3), past the {DIGEST_MAX} \
-                 written out."
+                "Left out of this mail: 3 more (schedule_ceiling_hit \u{d7}3); the {DIGEST_MAX} \
+                 above are written out."
             )),
             "{body}"
         );
