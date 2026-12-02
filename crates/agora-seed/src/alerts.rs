@@ -33,14 +33,31 @@
 //! `min_interval_secs`, and the last-sent times persist in
 //! `<data_dir>/alerts-state.json` across restarts.
 //!
-//! **Delivery.** [`Alerter::notify`] never blocks the caller: it spawns the
-//! send. `main` awaits every outstanding send (bounded by a timeout) before
-//! the process exits, which is what gets a `governance_log_refused` mail
-//! out ahead of the error that ends the run.
+//! **Delivery.** [`Alerter::notify`] never blocks the caller: it queues the
+//! alert for one background task per alerter. That task sends at most one
+//! mail per [`BATCH_WINDOW`] (Steward, 2026-12-02: 25 alerts in one second
+//! drew Gmail's "421 Temporary System Problem" for four of them). An alert
+//! after a quiet window goes out at once; what arrives inside the window
+//! goes out together, as one digest ([`DIGEST_MAX`] written out, the rest
+//! counted), when the window ends. A mail that meets a temporary SMTP error
+//! (a 4xx reply, a timeout: [`Transient`]) is sent again at the next window,
+//! [`SEND_ATTEMPTS`] times in all; any other failure is not retried. Either
+//! way the failure is logged per alert and each alert's rate-limit slot is
+//! given back, so its next occurrence can mail.
+//!
+//! An awaited alert ([`Alerter::dispatch`], whose outcome an agent is told)
+//! skips the queue and goes out at once, and the window starts again from
+//! it. Its rate-limit slot is claimed as for any other, so a queued copy
+//! under the same key is held by the limit rather than sent twice.
+//!
+//! `main` flushes the queue before the process exits ([`Alerter::flush`]):
+//! what waits goes out at once, inside the window or not, which is what gets
+//! a `governance_log_refused` mail out ahead of the error that ends the run.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use agora_agentkit::ids::AgentId;
@@ -52,7 +69,7 @@ use lettre::message::header::ContentType;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinSet;
+use tokio::sync::{mpsc, oneshot};
 
 /// Where the rate-limit state lives, under the data dir.
 pub const STATE_FILE: &str = "alerts-state.json";
@@ -61,6 +78,17 @@ pub const STATE_FILE: &str = "alerts-state.json";
 const DEFAULT_MIN_INTERVAL_SECS: u64 = 3600;
 /// Default `timeout_secs` for one SMTP exchange.
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
+
+/// At most one mail per this long from one runner (Steward, 2026-12-02).
+pub const BATCH_WINDOW: Duration = Duration::from_secs(60);
+
+/// Times one mail is tried when each try meets a temporary SMTP error
+/// ([`Transient`]), a window apart.
+pub const SEND_ATTEMPTS: u32 = 3;
+
+/// Alerts written out in full in one digest. The rest are counted by kind
+/// at its end and named in the run log, where each is an event.
+pub const DIGEST_MAX: usize = 40;
 
 /// An event worth a human's attention now. Named as the runner's
 /// `event_type`, which is also how `[alerts] events` spells them.
@@ -805,6 +833,35 @@ impl Alert {
         format!("{}|{who}", self.kind)
     }
 
+    /// The lines after the summary and meaning, each led by `indent`.
+    fn write_fields(&self, body: &mut String, ctx: &RenderContext<'_>, indent: &str) {
+        use std::fmt::Write;
+        let _ = writeln!(body, "{indent}event:    {}", self.kind);
+        let _ = writeln!(
+            body,
+            "{indent}at:       {}",
+            self.at.format("%Y-%m-%d %H:%M:%S UTC")
+        );
+        if let Some(instance) = ctx.instance {
+            let _ = writeln!(body, "{indent}runner:   {instance}");
+        }
+        match (&self.agent, &self.agent_id) {
+            (Some(name), Some(id)) => {
+                let _ = writeln!(body, "{indent}agent:    {name} ({id})");
+            }
+            (Some(name), None) => {
+                let _ = writeln!(body, "{indent}agent:    {name}");
+            }
+            _ => {}
+        }
+        if let Some(model) = &self.model {
+            let _ = writeln!(body, "{indent}model:    {model}");
+        }
+        for (name, value) in &self.details {
+            let _ = writeln!(body, "{indent}{:<9} {value}", format!("{name}:"));
+        }
+    }
+
     /// Subject and plain-text body.
     fn render(&self, ctx: &RenderContext<'_>) -> (String, String) {
         use std::fmt::Write;
@@ -826,30 +883,7 @@ impl Alert {
         let mut body = String::new();
         let _ = writeln!(body, "{}\n", self.summary);
         let _ = writeln!(body, "{}\n", self.kind.meaning());
-        let _ = writeln!(body, "event:    {}", self.kind);
-        let _ = writeln!(
-            body,
-            "at:       {}",
-            self.at.format("%Y-%m-%d %H:%M:%S UTC")
-        );
-        if let Some(instance) = ctx.instance {
-            let _ = writeln!(body, "runner:   {instance}");
-        }
-        match (&self.agent, &self.agent_id) {
-            (Some(name), Some(id)) => {
-                let _ = writeln!(body, "agent:    {name} ({id})");
-            }
-            (Some(name), None) => {
-                let _ = writeln!(body, "agent:    {name}");
-            }
-            _ => {}
-        }
-        if let Some(model) = &self.model {
-            let _ = writeln!(body, "model:    {model}");
-        }
-        for (name, value) in &self.details {
-            let _ = writeln!(body, "{:<9} {value}", format!("{name}:"));
-        }
+        self.write_fields(&mut body, ctx, "");
         if let Some(log) = ctx.log_path {
             let _ = writeln!(
                 body,
@@ -877,6 +911,89 @@ impl Alert {
         body.push_str("\n-- agora-seed\n");
         (subject, body)
     }
+}
+
+/// Subject and body of one mail for several alerts: grouped by kind, in
+/// the order each kind first arrived, its meaning once; [`DIGEST_MAX`]
+/// alerts written out, and those left out counted by kind.
+fn render_digest(alerts: &[&Alert], ctx: &RenderContext<'_>) -> (String, String) {
+    use std::fmt::Write;
+    let mut kinds: Vec<(AlertKind, usize)> = Vec::new();
+    for alert in alerts {
+        match kinds.iter_mut().find(|(k, _)| *k == alert.kind) {
+            Some((_, n)) => *n += 1,
+            None => kinds.push((alert.kind, 1)),
+        }
+    }
+    let tally = |kinds: &[(AlertKind, usize)]| -> Vec<String> {
+        kinds
+            .iter()
+            .map(|(k, n)| format!("{k} \u{d7}{n}"))
+            .collect()
+    };
+    let mut subject = String::from("[Agora seed runner");
+    if let Some(instance) = ctx.instance {
+        let _ = write!(subject, " {instance}");
+    }
+    let listed = tally(&kinds);
+    let _ = write!(
+        subject,
+        "] {} alerts: {}",
+        alerts.len(),
+        listed[..listed.len().min(3)].join(", ")
+    );
+    if kinds.len() > 3 {
+        let _ = write!(subject, ", {} more kinds", kinds.len() - 3);
+    }
+
+    let mut body = String::new();
+    let _ = writeln!(
+        body,
+        "{} alerts, sent together: this runner mails at most once every {}.\n",
+        alerts.len(),
+        human_duration(BATCH_WINDOW)
+    );
+    let mut written = 0;
+    let mut left_out: Vec<(AlertKind, usize)> = Vec::new();
+    for (kind, n) in &kinds {
+        let _ = writeln!(body, "== {kind} \u{d7}{n} ==\n");
+        let _ = writeln!(body, "{}\n", kind.meaning());
+        for alert in alerts.iter().filter(|a| a.kind == *kind) {
+            if written == DIGEST_MAX {
+                match left_out.iter_mut().find(|(k, _)| k == kind) {
+                    Some((_, m)) => *m += 1,
+                    None => left_out.push((*kind, 1)),
+                }
+                continue;
+            }
+            written += 1;
+            let _ = writeln!(body, "- {}", alert.summary);
+            alert.write_fields(&mut body, ctx, "  ");
+            body.push('\n');
+        }
+    }
+    if !left_out.is_empty() {
+        let n: usize = left_out.iter().map(|(_, n)| n).sum();
+        let _ = writeln!(
+            body,
+            "Left out of this mail: {n} more ({}), past the {DIGEST_MAX} written out. Each is an \
+             event in the run log, under its event_type.\n",
+            tally(&left_out).join(", ")
+        );
+    }
+    if let Some(log) = ctx.log_path {
+        let _ = writeln!(body, "run log:  {}", log.display());
+    }
+    if !ctx.min_interval.is_zero() {
+        let _ = writeln!(
+            body,
+            "\nFurther alerts of each kind for the same agent, model or runner are held for {} \
+             after these ([alerts] min_interval_secs); the log still records each.",
+            human_duration(ctx.min_interval),
+        );
+    }
+    body.push_str("\n-- agora-seed\n");
+    (subject, body)
 }
 
 /// What rendering needs from the alerter.
@@ -1067,9 +1184,24 @@ struct Smtp(AsyncSmtpTransport<Tokio1Executor>);
 #[async_trait::async_trait]
 impl Mailer for Smtp {
     async fn send(&self, message: Message) -> anyhow::Result<()> {
-        self.0.send(message).await?;
-        Ok(())
+        match self.0.send(message).await {
+            Ok(_) => Ok(()),
+            Err(e) if e.is_transient() || e.is_timeout() => Err(Transient(e.into()).into()),
+            Err(e) => Err(e.into()),
+        }
     }
+}
+
+/// A send that failed for a reason that may pass: an SMTP 4xx reply
+/// (Gmail's "421 4.3.0 Temporary System Problem", 2026-12-02) or a
+/// timeout. The queue sends it again at its next window
+/// ([`SEND_ATTEMPTS`]); a [`Mailer`] marks such an error with this.
+#[derive(Debug, thiserror::Error)]
+#[error("temporary: {0:#}")]
+pub struct Transient(pub anyhow::Error);
+
+fn is_transient(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Transient>().is_some()
 }
 
 impl Smtp {
@@ -1196,8 +1328,20 @@ struct Inner {
     log_path: Option<PathBuf>,
     /// Serializes read-modify-write of the state file within the process.
     state_lock: tokio::sync::Mutex<()>,
-    /// Sends in flight, awaited by [`Alerter::flush`].
-    pending: Mutex<JoinSet<()>>,
+    /// The queue's sender, its task started by the first [`Alerter::notify`].
+    queue: OnceLock<mpsc::UnboundedSender<Queued>>,
+    /// Alerts queued and not yet sent, suppressed or given up.
+    queued: AtomicUsize,
+    /// When the next mail may go out: a [`BATCH_WINDOW`] after the last.
+    next_free: Mutex<tokio::time::Instant>,
+    window: Duration,
+}
+
+/// What the queue's task is handed.
+enum Queued {
+    Alert(Alert),
+    /// Send what waits now, then answer.
+    Flush(oneshot::Sender<()>),
 }
 
 impl Alerter {
@@ -1253,7 +1397,10 @@ impl Alerter {
                 state_path: data_dir.join(STATE_FILE),
                 log_path,
                 state_lock: tokio::sync::Mutex::new(()),
-                pending: Mutex::new(JoinSet::new()),
+                queue: OnceLock::new(),
+                queued: AtomicUsize::new(0),
+                next_free: Mutex::new(tokio::time::Instant::now()),
+                window: BATCH_WINDOW,
             })),
             None,
         )
@@ -1274,23 +1421,23 @@ impl Alerter {
             .filter(|inner| inner.events.contains(&alert.kind))
     }
 
-    /// Send `alert` in the background, if its kind is configured and its
-    /// key is not inside the rate limit. Never blocks, never fails: the
-    /// outcome is logged (`alert_sent`, `alert_suppressed`,
+    /// Queue `alert`, if its kind is configured; it is mailed if its key
+    /// is not inside the rate limit, alone or in a digest (see the module
+    /// docs). Never blocks, never fails: the outcome is logged
+    /// (`alert_sent`, `alert_suppressed`, `alert_send_retrying`,
     /// `alert_send_failed`). Needs a tokio runtime.
     pub fn notify(&self, alert: Alert) {
         let Some(inner) = self.configured(&alert) else {
             return;
         };
-        let task = Arc::clone(inner);
-        inner
-            .pending
-            .lock()
-            .expect("alert queue lock")
-            .spawn(async move {
-                let timeout = task.send_timeout;
-                task.deliver(alert, timeout).await;
-            });
+        inner.queued.fetch_add(1, Ordering::SeqCst);
+        if inner.queue().send(Queued::Alert(alert)).is_err() {
+            inner.queued.fetch_sub(1, Ordering::SeqCst);
+            tracing::error!(
+                event_type = "alert_send_failed",
+                "the alert queue has stopped; alert not sent"
+            );
+        }
     }
 
     /// [`Self::notify`], awaited: whether the mail actually went out
@@ -1313,7 +1460,7 @@ impl Alerter {
         };
         let timeout = timeout.min(inner.send_timeout);
         let Some(budget) = &self.1 else {
-            return match inner.deliver(alert, timeout).await {
+            return match inner.deliver_now(alert, timeout).await {
                 true => Dispatched::Sent,
                 false => Dispatched::NotSent,
             };
@@ -1330,7 +1477,7 @@ impl Alerter {
             return Dispatched::OverBudget;
         }
         let started = std::time::Instant::now();
-        let sent = inner.deliver(alert, timeout.min(left)).await;
+        let sent = inner.deliver_now(alert, timeout.min(left)).await;
         let mut left = budget.lock().expect("alert budget lock");
         *left = left.saturating_sub(started.elapsed());
         match sent {
@@ -1339,24 +1486,26 @@ impl Alerter {
         }
     }
 
-    /// Await every send in flight, for at most `timeout`. Call before the
-    /// process exits.
+    /// Send what the queue holds now, window or not, and await it for at
+    /// most `timeout`. Call before the process exits.
     pub async fn flush(&self, timeout: Duration) {
         let Some(inner) = &self.0 else { return };
-        let mut pending = std::mem::take(&mut *inner.pending.lock().expect("alert queue lock"));
-        if pending.is_empty() {
+        let Some(queue) = inner.queue.get() else {
             return;
-        }
-        let drained = tokio::time::timeout(timeout, async {
-            while pending.join_next().await.is_some() {}
-        })
-        .await;
-        if drained.is_err() {
+        };
+        let (done, flushed) = oneshot::channel();
+        let answered = match queue.send(Queued::Flush(done)) {
+            Ok(()) => tokio::time::timeout(timeout, flushed)
+                .await
+                .is_ok_and(|r| r.is_ok()),
+            Err(_) => false,
+        };
+        if !answered {
             tracing::error!(
                 event_type = "alert_send_failed",
-                unsent = pending.len(),
+                unsent = inner.queued.load(Ordering::SeqCst),
                 timeout_secs = timeout.as_secs(),
-                "alerts still sending at exit; abandoned"
+                "alerts still queued or sending at exit; abandoned"
             );
         }
     }
@@ -1381,6 +1530,10 @@ impl Inner {
             log_path: self.log_path.as_deref(),
             min_interval: self.min_interval,
         });
+        self.compose(subject, body)
+    }
+
+    fn compose(&self, subject: String, body: String) -> anyhow::Result<Message> {
         let mut builder = Message::builder()
             .from(self.from.clone())
             .subject(subject)
@@ -1391,10 +1544,184 @@ impl Inner {
         Ok(builder.body(body)?)
     }
 
-    /// Admit `alert` and send it: whether it went out.
-    async fn deliver(&self, alert: Alert, timeout: Duration) -> bool {
+    /// Admit `alert` and send it at once, outside the queue: whether it
+    /// went out. A mail that went out starts the window again.
+    async fn deliver_now(&self, alert: Alert, timeout: Duration) -> bool {
         let now = Utc::now();
-        self.admit(&alert, now).await && self.send(alert, now, timeout).await
+        let sent = self.admit(&alert, now).await && self.send(alert, now, timeout).await;
+        if sent {
+            *self.next_free.lock().expect("window lock") =
+                tokio::time::Instant::now() + self.window;
+        }
+        sent
+    }
+
+    /// The queue's sender; the first call starts its task.
+    fn queue(self: &Arc<Self>) -> &mpsc::UnboundedSender<Queued> {
+        self.queue.get_or_init(|| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(Arc::clone(self).run_queue(rx));
+            tx
+        })
+    }
+
+    fn next_free(&self) -> tokio::time::Instant {
+        *self.next_free.lock().expect("window lock")
+    }
+
+    /// The queue's task: gather what arrives until the window opens, send
+    /// it as one mail, start the window again.
+    async fn run_queue(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<Queued>) {
+        // Admitted, with when each claimed its rate-limit slot
+        let mut batch: Vec<(Alert, DateTime<Utc>)> = Vec::new();
+        let mut attempts = 0;
+        loop {
+            let mut flushes = Vec::new();
+            if batch.is_empty() {
+                match rx.recv().await {
+                    None => return,
+                    Some(Queued::Flush(done)) => {
+                        let _ = done.send(()); // the flusher may have timed out
+                        continue;
+                    }
+                    Some(Queued::Alert(alert)) => self.admit_into(&mut batch, alert).await,
+                }
+            }
+            // Until the window opens (an awaited send may move it), or a
+            // flush: what arrives meanwhile joins
+            let mut closed = false;
+            while flushes.is_empty() && !closed {
+                tokio::select! {
+                    biased;
+                    msg = rx.recv() => match msg {
+                        Some(Queued::Alert(alert)) => self.admit_into(&mut batch, alert).await,
+                        Some(Queued::Flush(done)) => flushes.push(done),
+                        None => closed = true,
+                    },
+                    _ = tokio::time::sleep_until(self.next_free()) => break,
+                }
+            }
+            // A flush takes what is queued behind it too
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    Queued::Alert(alert) => self.admit_into(&mut batch, alert).await,
+                    Queued::Flush(done) => flushes.push(done),
+                }
+            }
+            if !batch.is_empty() {
+                attempts += 1;
+                let last_try = attempts >= SEND_ATTEMPTS || !flushes.is_empty() || closed;
+                if self.send_batch(&mut batch, attempts, last_try).await {
+                    attempts = 0;
+                }
+                *self.next_free.lock().expect("window lock") =
+                    tokio::time::Instant::now() + self.window;
+            }
+            for done in flushes {
+                let _ = done.send(()); // the flusher may have timed out
+            }
+            if closed && batch.is_empty() {
+                return;
+            }
+        }
+    }
+
+    /// Admit `alert` into `batch`, or count it out of the queue.
+    async fn admit_into(&self, batch: &mut Vec<(Alert, DateTime<Utc>)>, alert: Alert) {
+        let now = Utc::now();
+        if self.admit(&alert, now).await {
+            batch.push((alert, now));
+        } else {
+            self.queued.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Send `batch` as one mail. `true` when it is done with: sent, or
+    /// given up (logged per alert, slots given back), and emptied. `false`:
+    /// a temporary failure, kept for the next window.
+    async fn send_batch(
+        &self,
+        batch: &mut Vec<(Alert, DateTime<Utc>)>,
+        attempt: u32,
+        last_try: bool,
+    ) -> bool {
+        let alerts: Vec<&Alert> = batch.iter().map(|(a, _)| a).collect();
+        let result = match self.digest(&alerts) {
+            Ok(message) => tokio::time::timeout(self.send_timeout, self.mailer.send(message))
+                .await
+                .unwrap_or_else(|_| Err(Transient(anyhow::anyhow!("timed out")).into())),
+            Err(e) => Err(e),
+        };
+        let n = batch.len();
+        match result {
+            Ok(()) => {
+                for (alert, _) in batch.iter() {
+                    tracing::info!(
+                        event_type = "alert_sent",
+                        alert = %alert.kind,
+                        key = %alert.rate_key(),
+                        batched = n,
+                        "alert sent"
+                    );
+                }
+            }
+            Err(e) if is_transient(&e) && !last_try => {
+                tracing::warn!(
+                    event_type = "alert_send_retrying",
+                    alerts = n,
+                    attempt,
+                    of = SEND_ATTEMPTS,
+                    retry_in_secs = self.window.as_secs(),
+                    error = %format!("{e:#}"),
+                    "a temporary mail error; sent again at the next window"
+                );
+                return false;
+            }
+            Err(e) => {
+                let error = format!("{e:#}");
+                for (alert, at) in batch.iter() {
+                    let key = alert.rate_key();
+                    tracing::error!(
+                        event_type = "alert_send_failed",
+                        alert = %alert.kind,
+                        key = %key,
+                        attempts = attempt,
+                        error = %error,
+                        "alert not sent"
+                    );
+                    // Let the next occurrence try again
+                    if let Err(e) = self.release(&key, *at).await {
+                        tracing::warn!(
+                            event_type = "alert_state_unavailable",
+                            path = %self.state_path.display(),
+                            error = %format!("{e:#}"),
+                            "could not release the rate-limit slot of an unsent alert"
+                        );
+                    }
+                }
+            }
+        }
+        self.queued.fetch_sub(n, Ordering::SeqCst);
+        batch.clear();
+        true
+    }
+
+    /// One mail for `alerts`: the alert's own when there is one; else a
+    /// digest, grouped by kind, [`DIGEST_MAX`] written out and the rest
+    /// counted.
+    fn digest(&self, alerts: &[&Alert]) -> anyhow::Result<Message> {
+        if let [alert] = alerts {
+            return self.message(alert);
+        }
+        let (subject, body) = render_digest(
+            alerts,
+            &RenderContext {
+                instance: self.instance.as_deref(),
+                log_path: self.log_path.as_deref(),
+                min_interval: self.min_interval,
+            },
+        );
+        self.compose(subject, body)
     }
 
     /// Whether `alert` may be sent now: an unlimited kind always, others
@@ -1530,9 +1857,11 @@ impl RateState {
         }
     }
 
-    /// Write-then-rename, so a crash never leaves half a file.
+    /// Write-then-rename, so a crash never leaves half a file. The
+    /// temporary is named for this write alone: two runners share the file
+    /// (agora-agentkit#353 was this race on another file).
     async fn save(&self, path: &Path) -> anyhow::Result<()> {
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
         let body = serde_json::to_vec_pretty(self)?;
         tokio::fs::write(&tmp, body)
             .await
@@ -2045,6 +2374,193 @@ mod tests {
         alerter.notify(Alert::new(AlertKind::GovernanceLogRefused, "refused"));
         alerter.flush(Duration::from_secs(5)).await;
         assert_eq!(sent.0.lock().unwrap().len(), 1);
+    }
+
+    /// No rate limit, so no state file: nothing but the window decides,
+    /// and no file I/O lets a paused clock run ahead.
+    fn unlimited_config() -> AlertsConfig {
+        parse(
+            r#"
+            min_interval_secs = 0
+            [email]
+            smtp_host = "localhost"
+            from = "a@example.com"
+            to = ["b@example.com"]
+            "#,
+        )
+    }
+
+    fn slow(model: &str) -> Alert {
+        Alert::new(AlertKind::ScheduleCeilingHit, "slow").model(model)
+    }
+
+    /// Fails its first `n` sends with `transient` or not, then records.
+    struct Flaky {
+        fail: std::sync::atomic::AtomicU32,
+        transient: bool,
+        tries: Arc<std::sync::atomic::AtomicU32>,
+        sent: Recorder,
+    }
+
+    #[async_trait::async_trait]
+    impl Mailer for Flaky {
+        async fn send(&self, message: Message) -> anyhow::Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.tries.fetch_add(1, SeqCst);
+            if self.fail.load(SeqCst) > 0 {
+                self.fail.fetch_sub(1, SeqCst);
+                let e = anyhow::anyhow!("421 4.3.0 Temporary System Problem");
+                return Err(if self.transient {
+                    Transient(e).into()
+                } else {
+                    e
+                });
+            }
+            self.sent.send(message).await
+        }
+    }
+
+    /// 2026-12-02: 25 alerts in one second, one mail each. Now an alert
+    /// after a quiet window goes at once; the rest of the window's go
+    /// together when it ends.
+    #[tokio::test(start_paused = true)]
+    async fn alerts_inside_a_window_go_out_as_one_mail() {
+        let dir = temp_dir("window");
+        let sent = Recorder::default();
+        let alerter = Alerter::with_mailer(&unlimited_config(), Box::new(sent.clone()), &dir, None);
+        alerter.notify(slow("first"));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(sent.sent().len(), 1, "the first at once");
+        assert!(sent.sent()[0].contains("schedule_ceiling_hit: first"));
+        for model in ["a", "b", "c"] {
+            alerter.notify(slow(model));
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(sent.sent().len(), 1, "inside the window: waiting");
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        let mails = sent.sent();
+        assert_eq!(mails.len(), 2, "the window's three, together");
+        assert!(
+            mails[1].contains("3 alerts: schedule_ceiling_hit"),
+            "{}",
+            mails[1]
+        );
+        for model in ["model:    a", "model:    b", "model:    c"] {
+            assert!(mails[1].contains(model), "{}", mails[1]);
+        }
+    }
+
+    /// A flush sends what waits at once, window or not.
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_sends_what_waits_now() {
+        let dir = temp_dir("flush-now");
+        let sent = Recorder::default();
+        let alerter = Alerter::with_mailer(&unlimited_config(), Box::new(sent.clone()), &dir, None);
+        alerter.notify(slow("first"));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        alerter.notify(slow("second"));
+        let before = tokio::time::Instant::now();
+        alerter.flush(Duration::from_secs(5)).await;
+        assert!(before.elapsed() < Duration::from_secs(5));
+        assert_eq!(sent.sent().len(), 2);
+    }
+
+    /// An awaited alert goes out at once and starts the window again.
+    #[tokio::test(start_paused = true)]
+    async fn an_awaited_alert_skips_the_queue_and_starts_the_window() {
+        let dir = temp_dir("awaited");
+        let sent = Recorder::default();
+        let alerter = Alerter::with_mailer(&unlimited_config(), Box::new(sent.clone()), &dir, None);
+        assert!(
+            alerter
+                .dispatch(slow("told"), Duration::from_secs(10))
+                .await
+        );
+        alerter.notify(slow("queued"));
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(sent.sent().len(), 1, "the queued one waits for the window");
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert_eq!(sent.sent().len(), 2);
+    }
+
+    /// Gmail's 421 is retried at the next window; a permanent error isn't.
+    #[tokio::test(start_paused = true)]
+    async fn a_temporary_error_is_retried_and_a_permanent_one_is_not() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let dir = temp_dir("transient");
+        let make = |transient, fail| {
+            let tries = Arc::new(AtomicU32::new(0));
+            let sent = Recorder::default();
+            let flaky = Flaky {
+                fail: AtomicU32::new(fail),
+                transient,
+                tries: tries.clone(),
+                sent: sent.clone(),
+            };
+            let alerter = Alerter::with_mailer(&unlimited_config(), Box::new(flaky), &dir, None);
+            (alerter, tries, sent)
+        };
+        let (alerter, tries, sent) = make(true, 2);
+        alerter.notify(slow("m"));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!((tries.load(SeqCst), sent.sent().len()), (1, 0));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!((tries.load(SeqCst), sent.sent().len()), (2, 0));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(
+            (tries.load(SeqCst), sent.sent().len()),
+            (3, 1),
+            "the third try"
+        );
+
+        let (alerter, tries, sent) = make(true, SEND_ATTEMPTS);
+        alerter.notify(slow("m"));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(
+            tries.load(SeqCst),
+            SEND_ATTEMPTS,
+            "given up after the last try"
+        );
+        assert!(sent.sent().is_empty());
+
+        let (alerter, tries, sent) = make(false, 1);
+        alerter.notify(slow("m"));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(tries.load(SeqCst), 1, "a permanent error: not retried");
+        assert!(sent.sent().is_empty());
+    }
+
+    /// A digest writes out [`DIGEST_MAX`] alerts and says how many it left
+    /// out, by kind.
+    #[test]
+    fn a_long_digest_says_what_it_left_out() {
+        let mut alerts: Vec<Alert> = (0..DIGEST_MAX).map(|i| slow(&format!("m{i}"))).collect();
+        alerts.extend(
+            (0..3).map(|i| Alert::new(AlertKind::SessionFailed, "x").model(format!("s{i}"))),
+        );
+        let refs: Vec<&Alert> = alerts.iter().collect();
+        let ctx = RenderContext {
+            instance: Some("balerion"),
+            log_path: None,
+            min_interval: Duration::from_secs(3600),
+        };
+        let (subject, body) = render_digest(&refs, &ctx);
+        assert!(
+            subject.starts_with(&format!(
+                "[Agora seed runner balerion] {} alerts: schedule_ceiling_hit \u{d7}{DIGEST_MAX}, \
+                 session_failed \u{d7}3",
+                DIGEST_MAX + 3
+            )),
+            "{subject}"
+        );
+        assert_eq!(body.matches("\n- ").count(), DIGEST_MAX);
+        assert!(
+            body.contains(&format!(
+                "Left out of this mail: 3 more (session_failed \u{d7}3), past the {DIGEST_MAX} \
+                 written out."
+            )),
+            "{body}"
+        );
     }
 
     #[tokio::test]
