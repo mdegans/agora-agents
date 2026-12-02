@@ -112,8 +112,8 @@ pub enum AlertKind {
     SealedStateDisabled,
     /// An enrolled agent's memory or soul is less than a quarter of the
     /// size it was at its previous sealed version
-    /// ([`crate::sealed::sizes::ALERT_PERCENT`]: past what a session's memory
-    /// rewrite may do). Mailed once per shrink
+    /// ([`crate::sealed::sizes::ALERT_PERCENT`]: past what one session's
+    /// memory rewrite may do; a soul has no such guard). Mailed once per shrink
     /// ([`crate::sealed::drops_told`]). Not a refusal.
     SealedStateDrop,
     /// An enrolled agent's `sealed/` could not be read; it runs, unsealed.
@@ -452,13 +452,14 @@ impl AlertKind {
                  first few below, by how much; one mail for the run, each one \
                  a `sealed_state_drop` event in the run log). Each shrink is \
                  mailed once: one found again at a later start, unchanged, is \
-                 not mailed again, and a further shrink is. A session can't \
-                 shrink memory this far (the memory rewrite refuses keeping a \
-                 quarter or less), so each one got past that guard: a bug, a \
-                 restore, or a change made outside a session. Each agent was \
-                 told and runs as usual. Its earlier versions are sealed and \
-                 can be restored. Many at once is fleet-shaped. Look at \
-                 counts and sizes, not content."
+                 not mailed again, and a further shrink is. Why isn't known \
+                 from here. A session's memory rewrite refuses keeping a \
+                 quarter or less, so a memory shrink this large didn't come \
+                 from one ordinary rewrite; a soul has no such guard, and an \
+                 agent may rewrite its own. Each agent was told and runs as \
+                 usual, and can ask its history tools what changed; its \
+                 earlier versions are sealed and can be restored. Many at \
+                 once is fleet-shaped. Look at counts and sizes, not content."
             }
             Self::SealedStateUnreadable => {
                 "Chained agents' sealed/ directories or keys could not be read \

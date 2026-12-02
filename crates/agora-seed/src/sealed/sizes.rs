@@ -24,13 +24,13 @@ use serde::{Deserialize, Serialize};
 pub const DROP_THRESHOLD: f64 = 0.5;
 
 /// A drop by more than this many percent is mailed to the operator too
-/// (Steward, 2026-12-02). A session's memory rewrite can't go this far:
+/// (Steward, 2026-12-02). One session's memory rewrite can't go this far:
 /// agentkit's `Memory::update` refuses a rewrite that keeps a quarter or
 /// less, and each start compares with the version recorded at the one
-/// before. So a drop past it got by that guard (a bug, as in May 2026's
-/// loss, or a restore), where one below it is an agent condensing its own
-/// memory: at 50% the mail fired at every start on that, 51% to 73% on the
-/// day this was set.
+/// before. Below it, shrinks are common (51% to 73%, all 33 found the day
+/// this was set) and the mail fired at every start; why any agent shrank
+/// is not known without asking it. A soul has no such guard, so a soul
+/// shrink past this may be the agent's own rewrite.
 pub const ALERT_PERCENT: u32 = 75;
 
 const SIZES: &str = "sizes.json";
