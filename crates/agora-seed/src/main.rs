@@ -4634,6 +4634,9 @@ async fn run(held: &mut Held) -> Result<()> {
             sealed_run.held,
             held.alerts.clone(),
         )
+        // Its own agents' locks are held; any other is drained under its
+        // lock, taken for the drain
+        .with_owned(session_locks.keys().copied())
         .with_anchors(sealed::drain::Anchors {
             api: sealed_api.clone(),
             keys: enrolment.keys_store().clone(),
