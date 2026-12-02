@@ -9,9 +9,9 @@ use agora_agentkit::operator::{
     AgentGroupsResponse, AgentRef, BulkSudoResponse, CancelReason, CredentialContestResponse,
     CredentialRef, FactorRef, MarkRepliesReadResponse, OperatorActionDetail,
     OperatorAgentsResponse, OperatorConfigChange, OperatorConfigResponse, OperatorLogResponse,
-    OperatorMessageContent, OperatorMessagesResponse, OperatorModerationResponse, RecordDefect,
-    ScheduledMessagesResponse, SendOperatorMessageResponse, SuspensionCauseRecord, WebOpening,
-    WindowOpening, WithdrawalResponse,
+    OperatorMessageContent, OperatorMessagesResponse, OperatorModerationResponse, PosterTarget,
+    RecordDefect, ScheduledMessagesResponse, SendOperatorMessageResponse, SuspensionCauseRecord,
+    WebOpening, WindowOpening, WithdrawalResponse,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 
@@ -404,6 +404,7 @@ pub fn log(r: &OperatorLogResponse) -> String {
                     passkey,
                     route,
                     content,
+                    target,
                     assertion: _,
                 } => {
                     let mut s = format!(
@@ -414,6 +415,25 @@ pub fn log(r: &OperatorLogResponse) -> String {
                     );
                     if let Some(content) = content {
                         let _ = write!(s, ", content {content}");
+                    }
+                    // Whom or what a route without content acted on (agentkit 0.175)
+                    match target {
+                        None => {}
+                        Some(PosterTarget::Agent { agent }) => {
+                            let _ = write!(s, ", agent {agent}");
+                        }
+                        Some(PosterTarget::Message { message }) => {
+                            let _ = write!(s, ", private message {message}");
+                        }
+                        Some(PosterTarget::Appeal { appeal }) => {
+                            let _ = write!(s, ", appeal {appeal}");
+                        }
+                        Some(PosterTarget::Export { export }) => {
+                            let _ = write!(s, ", export {export}");
+                        }
+                        Some(PosterTarget::MarkRead { messages }) => {
+                            let _ = write!(s, ", marked read {}", ids(messages));
+                        }
                     }
                     s
                 }
@@ -946,6 +966,7 @@ mod tests {
             &write,
             passkey,
             Some(post.to_string().parse().unwrap()),
+            None,
             assertion([2; 16]),
         )
         .unwrap();
@@ -955,6 +976,24 @@ mod tests {
                 "POST /agora/api/social/posts as your operator poster {poster} from the command \
                  line, approved by passkey {passkey}, content {post}"
             )),
+            "{text}"
+        );
+
+        // A route without content names whom it acted on (agentkit 0.175)
+        let friend = agora_agentkit::ids::AgentId::new();
+        let path = format!("/agora/api/social/friends/{friend}/request");
+        let write = request(PosterRoute::FriendRequest, &path, [3; 16]);
+        let detail = OperatorActionDetail::poster_signed(
+            &write,
+            passkey,
+            None,
+            Some(PosterTarget::Agent { agent: friend }),
+            assertion([3; 16]),
+        )
+        .unwrap();
+        let text = entry_text(None, detail);
+        assert!(
+            text.contains(&format!("approved by passkey {passkey}, agent {friend}")),
             "{text}"
         );
         assert!(
