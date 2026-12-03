@@ -9105,6 +9105,55 @@ mod tests {
         assert!(queue.take().contains(&h.id));
     }
 
+    /// A session that showed a notice while an opt-in in it waited for its
+    /// marker (N1): the shown part is set aside, the opt-in kept waiting,
+    /// alone, for the session after its marker stands.
+    #[tokio::test]
+    async fn a_shown_notice_keeps_its_waiting_opt_in() {
+        let mut h = with_sealed("sealed-auto-keep-wait", None);
+        let dir = h.rt.state_dir.join(h.id.to_string());
+        let answered: chrono::DateTime<Utc> = "2026-12-03T09:00:00Z".parse().unwrap();
+        crate::sealed::notice::Notice::operator_act(
+            &dir,
+            "",
+            crate::sealed::notice::OperatorAct::OptedIn {
+                answered,
+                uploaded: None,
+                by: crate::sealed::notice::OptInBy::Runner,
+            },
+        )
+        .unwrap();
+        crate::sealed::notice::Notice::unsaved(
+            &dir,
+            crate::sealed::notice::Unsaved {
+                at: answered,
+                kept: true,
+            },
+        )
+        .unwrap();
+        Arc::get_mut(&mut h.rt).unwrap().sealed_seats.insert(
+            h.id,
+            crate::consent::SealedSeat {
+                lines: vec!["could not be saved".into()],
+                notice: true,
+                ..Default::default()
+            },
+        );
+        let mut agent = anthropic_agent(&h);
+        agent.on_init().await.unwrap();
+        agent.on_teardown().await.unwrap();
+        agent.on_saved().await.unwrap();
+        let kept = crate::sealed::notice::Notice::load(&dir).unwrap().unwrap();
+        assert!(
+            matches!(
+                kept.operator_act,
+                Some(crate::sealed::notice::OperatorAct::OptedIn { .. })
+            ),
+            "{kept:?}"
+        );
+        assert!(kept.unsaved.is_none(), "what was shown is set aside");
+    }
+
     /// The automatic opt-in held off (`[sealed_state] auto_opt_in = false`,
     /// no queue in the runtime) and on: off, no session's end queues
     /// anything, the drainer gets nothing to act on, and the agent is told
