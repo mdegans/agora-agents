@@ -6,8 +6,9 @@
 //! save sealed and chained, locally, by agentkit's `Mirrored` storage;
 //! whether the chain is also **uploaded** is a separate fact, the agent's
 //! yes to the sealed-state offer ([`crate::consent::sealed_state`]) acted
-//! on: [`uploading`], unless its operator stopped it ([`stop`]), together
-//! [`uploads`]. The [`drain`]er uploads an uploading agent's outbox, away
+//! on (by the runner at the end of the session, [`auto`], or the
+//! operator's `sealed-enroll --opt-in`): [`uploading`], unless its operator
+//! stopped it ([`stop`]), together [`uploads`]. The [`drain`]er uploads an uploading agent's outbox, away
 //! from the reactor's storage lock; nothing of an agent that doesn't
 //! upload leaves the machine (agentkit's drain gate, and
 //! [`api::UploadGuard`] behind it). Before any session,
@@ -46,6 +47,7 @@
 pub mod accept;
 pub mod anchors;
 pub mod api;
+pub mod auto;
 pub mod check;
 pub mod cli;
 pub mod crash;

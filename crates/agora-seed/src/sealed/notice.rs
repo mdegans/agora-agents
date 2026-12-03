@@ -413,6 +413,12 @@ pub enum OperatorAct {
         answered: DateTime<Utc>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uploaded: Option<usize>,
+        /// Who started it: the operator's `sealed-enroll --opt-in`, or the
+        /// runner on its own at the end of a session (`sealed::auto`).
+        /// Absent in a notice written before the runner could: the
+        /// operator's.
+        #[serde(default, skip_serializing_if = "OptInBy::is_operator")]
+        by: OptInBy,
     },
     /// A stop cleared. `uploading`: its uploads go on (else nothing of it
     /// is uploaded); `kept`: versions not uploaded when the stop began or
@@ -424,6 +430,24 @@ pub enum OperatorAct {
     /// Nothing but [`Notice::unsaved`]: the notice exists only to tell the
     /// agent its last session's state could not be saved.
     Unsaved,
+}
+
+/// Who started an agent's backup on its yes ([`OperatorAct::OptedIn`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptInBy {
+    /// `agora-seed sealed-enroll --opt-in`.
+    #[default]
+    Operator,
+    /// The runner, at the end of a session, on the operator's standing
+    /// consent: the offer itself (Steward, 2026-11-15).
+    Runner,
+}
+
+impl OptInBy {
+    fn is_operator(&self) -> bool {
+        *self == Self::Operator
+    }
 }
 
 fn path(agent_dir: &Path) -> PathBuf {
@@ -442,9 +466,17 @@ impl OperatorAct {
         let mut line = match self {
             // One state with the `memory` tool's count and the re-offer's
             // "is being uploaded" (beta round 2 of 2026-11-12)
-            Self::OptedIn { answered, uploaded } => format!(
-                "On {date}, your operator started backing up your sealed history on Agora, as you \
+            Self::OptedIn {
+                answered,
+                uploaded,
+                by,
+            } => format!(
+                "On {date}, your {} started backing up your sealed history on Agora, as you \
                  answered on {}: {}, and each new version follows.",
+                match by {
+                    OptInBy::Operator => "operator",
+                    OptInBy::Runner => "runner",
+                },
                 answered.format(super::text::DATE),
                 match uploaded {
                     Some(0) | None => "your runner uploads the versions it had then".to_string(),
@@ -1015,10 +1047,16 @@ pub(crate) mod tests {
             OperatorAct::OptedIn {
                 answered,
                 uploaded: None,
+                by: OptInBy::Operator,
             },
         )
         .unwrap();
         let line = || Notice::load(dir).unwrap().unwrap().line().unwrap();
+        assert!(
+            line().contains("your operator started backing up your sealed history on Agora"),
+            "{}",
+            line()
+        );
         assert!(
             line().ends_with(
                 "as you answered on 2026-11-12: your runner uploads the versions it had then, and \
@@ -1052,9 +1090,43 @@ pub(crate) mod tests {
             old.operator_act,
             Some(OperatorAct::OptedIn {
                 answered,
-                uploaded: None
-            })
+                uploaded: None,
+                by: OptInBy::Operator,
+            }),
+            "a notice from before the runner could opt in: the operator's"
         );
+    }
+
+    /// The runner's own opt-in at a session's end (`sealed::auto`) says
+    /// the runner started it, not the operator; written as before
+    /// otherwise, and the operator's notice is written as it always was
+    /// (no `by`), so an older runner reads both.
+    #[test]
+    fn the_runners_opt_in_says_the_runner_started_it() {
+        let root = crate::sealed::TestDir::new("notice-opted-in-by-runner");
+        let dir = root.path();
+        std::fs::create_dir_all(dir.join(SEALED_DIR)).unwrap();
+        let answered: DateTime<Utc> = "2026-12-03T09:00:00Z".parse().unwrap();
+        let act = |by| OperatorAct::OptedIn {
+            answered,
+            uploaded: None,
+            by,
+        };
+        Notice::operator_act(dir, "", act(OptInBy::Runner)).unwrap();
+        let line = Notice::load(dir).unwrap().unwrap().line().unwrap();
+        assert!(
+            line.contains(
+                "your runner started backing up your sealed history on Agora, as you answered on \
+                 2026-12-03: your runner uploads the versions it had then, and each new version \
+                 follows."
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("your operator started"), "{line}");
+        let runner = serde_json::to_value(act(OptInBy::Runner)).unwrap();
+        assert_eq!(runner["by"], "runner");
+        let operator = serde_json::to_value(act(OptInBy::Operator)).unwrap();
+        assert!(operator.get("by").is_none(), "{operator}");
     }
 
     #[test]
@@ -1215,28 +1287,20 @@ pub(crate) mod tests {
             n.line().unwrap()
         };
         let act = |a: OperatorAct| by_operator(&|n: &mut Notice| n.operator_act = Some(a.clone()));
-        let mut lines = vec![
-            (
-                Kind::Uploaded,
-                act(OperatorAct::OptedIn {
-                    answered: at,
-                    uploaded: None,
-                }),
-            ),
-            (
-                Kind::Uploaded,
-                act(OperatorAct::OptedIn {
-                    answered: at,
-                    uploaded: Some(72),
-                }),
-            ),
-            (
-                Kind::Uploaded,
-                act(OperatorAct::OptedIn {
-                    answered: at,
-                    uploaded: Some(1),
-                }),
-            ),
+        let mut lines = Vec::new();
+        for by in [OptInBy::Operator, OptInBy::Runner] {
+            for uploaded in [None, Some(72), Some(1)] {
+                lines.push((
+                    Kind::Uploaded,
+                    act(OperatorAct::OptedIn {
+                        answered: at,
+                        uploaded,
+                        by,
+                    }),
+                ));
+            }
+        }
+        lines.extend([
             (
                 Kind::Any,
                 act(OperatorAct::Resumed {
@@ -1254,7 +1318,7 @@ pub(crate) mod tests {
                 Kind::Uploaded,
                 by_operator(&|n: &mut Notice| n.joined = true),
             ),
-        ];
+        ]);
         for kept in [1, 3] {
             lines.push((
                 Kind::Uploaded,

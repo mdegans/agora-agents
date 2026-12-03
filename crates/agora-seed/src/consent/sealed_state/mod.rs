@@ -21,8 +21,13 @@
 //!
 //! **Every agent is chained locally whatever it answers** (`sealed-enroll`:
 //! key, genesis, archives, the current state; [`crate::sealed`]); the offer
-//! decides only the upload. **A yes changes nothing by itself**: the
-//! operator opts the agent in (`sealed-enroll --opt-in`), and it is told.
+//! decides only the upload. **A yes is acted on by the runner** (Steward,
+//! 2026-11-15): the offer is the operator's consent, so at the end of the
+//! session that recorded it the runner starts the agent's uploads
+//! ([`crate::sealed::auto`], the same opt-in as `sealed-enroll --opt-in`,
+//! which stays the fallback), and the agent is told. A `decline` from an
+//! agent already uploading is not acted on automatically: the operator is
+//! alerted and stops it (`sealed-stop --note`).
 //!
 //! **Asked once**, only of agents the config lists by id (or of every
 //! agent, with `all = true`: the fleet offer), the siblings' rule: an
@@ -260,6 +265,14 @@ fn meaning(choice: SealChoice) -> &'static str {
 pub const REOFFER_TO_ACT: &str = "Nothing changes by this answer alone: your operator has \
      to act on it, and you are told when it has.";
 
+/// Added to the receipt of a yes to the operator's re-offer from an agent
+/// that doesn't upload and isn't stopped: the runner acts on it at the end
+/// of the session ([`crate::sealed::auto`]). No claim that it will
+/// succeed: it is told when it has.
+pub const REOFFER_RUNNER_ACTS: &str = "Your runner acts on this answer when this session \
+     ends, or a later one if it can't then: it starts backing up your sealed history, and you are \
+     told when it has.";
+
 /// Added to the receipt of an answer to the re-offer that needs nothing.
 pub const REOFFER_NO_ACTION: &str = "Whether your sealed history is backed up already matches this answer, so nothing needs to \
      change.";
@@ -375,6 +388,11 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
         unprompted_line(SealChoice::Decline, true),
     ));
     out.push(Text::new("REOFFER_TO_ACT", To::Any, REOFFER_TO_ACT));
+    out.push(Text::new(
+        "REOFFER_RUNNER_ACTS",
+        To::Any,
+        REOFFER_RUNNER_ACTS,
+    ));
     out.push(Text::new("REOFFER_NO_ACTION", To::Any, REOFFER_NO_ACTION));
     out
 }

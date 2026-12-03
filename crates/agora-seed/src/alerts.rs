@@ -187,6 +187,10 @@ pub enum AlertKind {
     /// re-offer (`sealed-reoffer`), or, a bug, with none pending. Nothing
     /// changed by the answer; the operator acts on it.
     SealedStateAnsweredAgain,
+    /// The runner could not start the uploads of an agent whose yes is in
+    /// force, at the end of its session (`sealed::auto`): nothing changed;
+    /// tried again at its next session's end.
+    SealedStateAutoOptInFailed,
     /// Agents whose uploading marker is contradictory or unreadable after
     /// the start's repair pass: treated as not uploading. One summary a run.
     SealedStateUploadingInDoubt,
@@ -257,7 +261,7 @@ pub enum AlertKind {
 
 impl AlertKind {
     /// Every configurable kind: the default for `[alerts] events`.
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 42] = [
         Self::GovernanceLogRefused,
         Self::ConstitutionRefused,
         Self::ModelReviewNoAnswer,
@@ -284,6 +288,7 @@ impl AlertKind {
         Self::SealedStateServerChainBroken,
         Self::SealedStateKeysWithoutState,
         Self::SealedStateAnsweredAgain,
+        Self::SealedStateAutoOptInFailed,
         Self::SealedStateUploadingInDoubt,
         Self::SealedStateUntrustedKey,
         Self::SealedStateUnchainedAgents,
@@ -343,6 +348,7 @@ impl AlertKind {
             Self::SealedStateServerChainBroken => "sealed_state_server_chain_broken",
             Self::SealedStateKeysWithoutState => "sealed_state_keys_without_state",
             Self::SealedStateAnsweredAgain => "sealed_state_answered_again",
+            Self::SealedStateAutoOptInFailed => "sealed_state_auto_opt_in_failed",
             Self::SealedStateUploadingInDoubt => "sealed_state_uploading_in_doubt",
             Self::SealedStateUntrustedKey => "sealed_state_untrusted_key",
             Self::SealedStateUnchainedAgents => "sealed_state_unchained_agents",
@@ -647,15 +653,30 @@ impl AlertKind {
             Self::SealedStateAnsweredAgain => {
                 "An agent answered the sealed-backups question again, normally \
                  the one you re-opened with `agora-seed sealed-reoffer`; both \
-                 answers are below, with the command that acts on the new one \
-                 (`act`). The answer changed nothing by itself: no upload was \
-                 started or stopped, and the agent was told that you have to act \
-                 on it and that it is told when you have. With `reoffered: false` no re-offer was pending, \
+                 answers are below, with what acts on the new one (`act`). A \
+                 new yes from an agent that doesn't upload and isn't stopped is \
+                 acted on by the runner itself at the end of the session \
+                 (`sealed_state_auto_opt_in_failed` if it can't); anything else \
+                 changed nothing by itself: no upload was stopped or resumed, \
+                 and the agent was told that you have to act on it and that it \
+                 is told when you have. With `reoffered: false` no re-offer was pending, \
                  which the offer's asked-once rule should prevent: a bug to \
                  report. That answer is kept on file but is not in force: no \
                  command acts on it, and the agent was told its earlier \
                  answer stands. To let it change its answer, re-open the \
                  question (`agora-seed sealed-reoffer`)."
+            }
+            Self::SealedStateAutoOptInFailed => {
+                "An agent whose yes to backing up its sealed history is in force \
+                 (its first answer, or its answer to a question you re-opened) \
+                 finished a session, and the runner could not start its \
+                 uploads (`reason` and `error` below say why; every refusal of \
+                 `sealed-enroll --opt-in` applies). Nothing was changed: no \
+                 marker set, nothing of its chain sent, its session's outcome \
+                 and saved state as they were. The runner tries again at the \
+                 end of its next session. To do it now, stop the runner and \
+                 run the `fallback` command; `sealed-enroll --opt-in` without \
+                 `--yes` lists every agent waiting."
             }
             Self::SealedStateUploadingInDoubt => {
                 "The uploading marker of each agent below \

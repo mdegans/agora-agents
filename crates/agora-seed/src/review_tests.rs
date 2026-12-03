@@ -15,6 +15,7 @@ fn enroll_command(dry_run: bool) -> sealed::cli::Command {
     sealed::cli::Command::SealedEnroll {
         agents: Vec::new(),
         opt_in: false,
+        as_runner: false,
         yes: false,
         expect: None,
         dry_run,

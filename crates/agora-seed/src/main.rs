@@ -4419,6 +4419,10 @@ async fn run(held: &mut Held) -> Result<()> {
         );
     }
 
+    // An agent's yes acted on at the end of its session (`sealed::auto`):
+    // its session's end queues it, the drainer opts it in. Not on a dry
+    // run, which runs no session
+    let opt_in_queue = Arc::new(sealed::auto::OptInQueue::default());
     // Shared per-process context. Keep a concrete keyring handle for the
     // E2EE encryption-key backfill below (the trait object can't do it).
     let keyring = FsKeyring::new(data_dir.join("secrets"));
@@ -4439,7 +4443,8 @@ async fn run(held: &mut Held) -> Result<()> {
         .with_role_offer(role_offer)
         .with_cadence_offer(cadence_offer)
         .with_memory_restore_offer(restore_offer)
-        .with_sealed_state(sealed_offer, sealed_run.seats.clone()),
+        .with_sealed_state(sealed_offer, sealed_run.seats.clone())
+        .with_sealed_opt_in(opt_in_queue.clone()),
     );
     let context = consent::agent::ConsentContext {
         inner: SeedContext {
@@ -4707,12 +4712,25 @@ async fn run(held: &mut Held) -> Result<()> {
             sealed_run.held,
             held.alerts.clone(),
         )
-        // Its own agents' locks are held; any other is drained under its
-        // lock, taken for the drain
-        .with_owned(
-            session_locks.keys().copied(),
-            enrolment.keys_store().clone(),
-        )
+        // Its own agents' locks are held, by the drainer from here (dropped
+        // with it, below); any other is drained under its lock, taken for
+        // the drain
+        .with_owned(session_locks, enrolment.keys_store().clone())
+        // A yes acted on at the end of the session, under the session lock
+        // the drainer holds, through the run's one guarded client
+        .with_auto_opt_in(sealed::auto::AutoOptIn {
+            step: Arc::new(sealed::auto::Step {
+                enroller: sealed::enroll::Enroller {
+                    state_dir: state_dir.clone(),
+                    keys: enrolment.keys_store().clone(),
+                    restore: None,
+                },
+                guard: sealed_api.clone(),
+            }),
+            queue: opt_in_queue,
+            state_dir: state_dir.clone(),
+            keys: enrolment.keys_store().clone(),
+        })
         .with_anchors(sealed::drain::Anchors {
             api: sealed_api.clone(),
             keys: enrolment.keys_store().clone(),
@@ -4844,9 +4862,10 @@ async fn run(held: &mut Held) -> Result<()> {
         "run finished"
     );
     held.stopped = stop.draining();
-    // Every agent's state is saved, rescued or told by now: its session
-    // lock goes
-    drop(session_locks);
+    // Every agent's state is saved, rescued or told by now, and the last
+    // drain and opt-ins are done: its session lock goes, with the drainer
+    // that holds it (its task ended in `finish`)
+    drop(drainer);
     // Rejections mean routing and negotiation disagree — that's a bug.
     let rejected: Vec<_> = report.rejected().collect();
     if !rejected.is_empty() {
@@ -5557,6 +5576,7 @@ mod tests {
             sealed::cli::Command::SealedEnroll {
                 agents: Vec::new(),
                 opt_in: false,
+                as_runner: false,
                 yes: false,
                 expect: None,
                 dry_run: false,

@@ -194,8 +194,11 @@ where
     /// impossible. Either way the operator is alerted with both answers,
     /// and nothing changes here: no marker is set or cleared in a session.
     /// An answer to a re-offer becomes the answer in force, and the alert
-    /// names the command that acts on it. One with no question open is
-    /// kept on file and never in force (`SealLedger::in_force`): no
+    /// says what acts on it: a yes from an agent that doesn't upload and
+    /// isn't stopped, the runner at the session's end (`sealed::auto`);
+    /// anything else that needs an act, the operator's command (a stopped
+    /// agent's resume, an uploading agent's stop). One with no question
+    /// open is kept on file and never in force (`SealLedger::in_force`): no
     /// command acts on it, no SOUL line is written for it, and the agent
     /// is told so. The line added to the agent's receipt.
     pub(super) fn sealed_answered_again(&mut self, choice: SealChoice) -> Option<String> {
@@ -219,16 +222,28 @@ where
         let yes = choice != SealChoice::Decline;
         // `publish` against `private` is not the operator's: the agent's own
         // `config` tool changes it
-        let act = match (yes, marked, stopped) {
-            _ if !reoffered => None,
-            (true, false, _) => Some(format!(
-                "agora-seed sealed-enroll --opt-in --agent {id} --yes"
-            )),
-            (true, true, true) => Some(format!("agora-seed sealed-enroll --resume --agent {id}")),
-            (false, true, false) => {
-                Some(format!("agora-seed sealed-stop --agent {id} --note \"…\""))
-            }
-            _ => None,
+        // Who acts: the runner, on a yes it can start at the session's
+        // end (`sealed::auto`); the operator, on a stop to resume or one to
+        // make. `runner` is the runner's
+        let (act, runner) = match (yes, marked, stopped) {
+            _ if !reoffered => (None, false),
+            (true, false, false) => (
+                Some(format!(
+                    "none needed: the runner starts its uploads at the end of this session \
+                     (`sealed_state_auto_opt_in_failed` if it can't; then `agora-seed \
+                     sealed-enroll --opt-in --agent {id} --yes`)"
+                )),
+                true,
+            ),
+            (true, _, true) => (
+                Some(format!("agora-seed sealed-enroll --resume --agent {id}")),
+                false,
+            ),
+            (false, true, false) => (
+                Some(format!("agora-seed sealed-stop --agent {id} --note \"…\"")),
+                false,
+            ),
+            _ => (None, false),
         };
         if reoffered
             && act.is_none()
@@ -282,12 +297,13 @@ where
                 },
             ),
         );
-        match (reoffered, act.is_some()) {
-            (false, _) => Some(sealed_state::unprompted_line(was, was_refusal)),
+        match (reoffered, act.is_some(), runner) {
+            (false, _, _) => Some(sealed_state::unprompted_line(was, was_refusal)),
+            (true, true, true) => Some(sealed_state::REOFFER_RUNNER_ACTS.to_string()),
             // No claim that the operator was told: the alert above is
             // not awaited, and may not be sent at all
-            (true, true) => Some(sealed_state::REOFFER_TO_ACT.to_string()),
-            (true, false) => Some(sealed_state::REOFFER_NO_ACTION.to_string()),
+            (true, true, false) => Some(sealed_state::REOFFER_TO_ACT.to_string()),
+            (true, false, _) => Some(sealed_state::REOFFER_NO_ACTION.to_string()),
         }
     }
 
@@ -817,7 +833,8 @@ where
     /// Take an answer to the memory-restore or sealed-state offer. Nothing
     /// is applied here: the SOUL line and the agent's note are written at
     /// teardown (a `show` is delivered next session; a yes to sealed state
-    /// is acted on by the operator's `sealed-enroll`). Nothing of a
+    /// is acted on by the runner once the session has saved,
+    /// `sealed::auto`). Nothing of a
     /// recovered memory is logged or recorded but its size.
     fn answer_noted<Q: NotedOffer>(
         &mut self,

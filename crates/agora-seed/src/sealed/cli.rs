@@ -36,6 +36,14 @@ pub enum Command {
         /// agent's answer. `--opted-in` is the old spelling.
         #[arg(long, visible_alias = "opted-in")]
         opt_in: bool,
+        /// With `--opt-in --yes`: each agent through the runner's own
+        /// step, as the runner takes it at the end of the agent's session
+        /// (the same list, the agent's session lock, the opt-in under it,
+        /// the runner's notice and its alert, logged here), then drained as
+        /// without it; nothing is chained. For a dry run on a copy of the
+        /// data directory, where the runner can't run a session.
+        #[arg(long, requires = "yes")]
+        as_runner: bool,
         /// With `--opt-in`: do it. With `--agent`, for the agents named;
         /// without, for every agent the dry run lists, and then `--expect`
         /// is required. With `--begin-roster`: adopt as found the agents
@@ -82,9 +90,11 @@ pub enum Command {
         begin_roster: bool,
     },
     /// Re-open the sealed-state question for agents that answered it: put
-    /// again, once, at each one's next session, with the note. Their answer
+    /// again, once, at each one's next session, with the note. A yes from
+    /// an agent that isn't stopped is acted on by the runner at the end of
+    /// that session (`sealed-enroll --opt-in` if it can't); anything else
     /// changes nothing by itself: you are alerted, and act on it
-    /// (`sealed-enroll --opt-in`, `sealed-stop`). Only while no runner runs.
+    /// (`sealed-stop`, `sealed-enroll --resume`). Only while no runner runs.
     SealedReoffer {
         /// The agents, by id.
         #[arg(required = true)]
@@ -271,6 +281,7 @@ pub async fn run(
         Command::SealedEnroll {
             agents,
             opt_in,
+            as_runner,
             yes,
             expect,
             dry_run,
@@ -287,6 +298,7 @@ pub async fn run(
                 expect.is_none() || opt_in,
                 "--expect goes with --opt-in --yes"
             );
+            anyhow::ensure!(!as_runner || opt_in, "--as-runner goes with --opt-in --yes");
             if begin_roster {
                 let note = note.as_deref().map(str::trim).unwrap_or_default();
                 anyhow::ensure!(!note.is_empty(), "--begin-roster needs --note \"<why>\"");
@@ -334,7 +346,7 @@ pub async fn run(
             });
             if opt_in {
                 let outbox = AgoraOutbox::new(client.clone(), &state_dir, enrolment.clone());
-                opt_in_pass(&enroller, &api, &outbox, agents, yes, expect).await?;
+                opt_in_pass(&enroller, &api, &outbox, agents, yes, expect, as_runner).await?;
             } else if resume {
                 resume_pass(&enroller, agents, dry_run, note.as_deref()).await?;
             } else {
@@ -867,11 +879,12 @@ async fn chain_pass(
 /// mismatch touches nothing.
 async fn opt_in_pass(
     enroller: &super::enroll::Enroller,
-    api: &super::api::GuardedClient,
+    api: &Arc<super::api::GuardedClient>,
     outbox: &AgoraOutbox<SealedEnrolment>,
     named: Vec<AgentId>,
     yes: bool,
     expect: Option<usize>,
+    as_runner: bool,
 ) -> anyhow::Result<()> {
     use super::enroll::Skip;
     use crate::consent::offer::Stored as _;
@@ -947,8 +960,80 @@ async fn opt_in_pass(
         ),
         _ => {}
     }
+    // The runner's own step (`--as-runner`), over the same guarded client
+    let runner_step = as_runner.then(|| super::auto::Step {
+        enroller: super::enroll::Enroller {
+            state_dir: enroller.state_dir.clone(),
+            keys: enroller.keys.clone(),
+            restore: None,
+        },
+        guard: api.clone(),
+    });
     for id in ids {
         let dir = enroller.state_dir.join(id.to_string());
+        if let Some(step) = &runner_step {
+            let mut baseline = super::receipts::baseline(&dir, id).await;
+            let session = match super::session::agent_lock(&enroller.state_dir, id) {
+                Ok(s) => s,
+                Err(e) => {
+                    tally.add("busy");
+                    println!("{id}: skipped: {e:#}");
+                    continue;
+                }
+            };
+            let opted = match super::auto::attempt(
+                step,
+                &enroller.state_dir,
+                &enroller.keys,
+                id,
+                &id.to_string(),
+                &session,
+                &crate::alerts::Alerter::off(),
+            )
+            .await
+            {
+                super::auto::Attempt::OptedIn(o) => o,
+                super::auto::Attempt::NotWaiting => {
+                    tally.add("not_opted_in");
+                    println!("{id}: skipped: its uploads may not start now");
+                    continue;
+                }
+                super::auto::Attempt::Left(e) => {
+                    tally.add(e.as_str());
+                    println!("{id}: not opted in (the runner's alert, logged): {e:#}");
+                    continue;
+                }
+            };
+            tally.add(if opted.already {
+                "already_uploading"
+            } else {
+                "opted_in"
+            });
+            let drained = super::receipts::drain(outbox, &dir, id, &mut baseline).await;
+            if let Ok(Drained::Ran(d)) = &drained
+                && !opted.already
+                && d.waiting == 0
+                && d.status == agora_agentkit::state::verify::HeadStatus::Same
+                && let Err(e) = super::notice::Notice::opted_in_uploaded(&dir, opted.versions)
+            {
+                tracing::warn!(
+                    event_type = "sealed_opt_in_notice_count_failed",
+                    agent_id = %id,
+                    error = %e,
+                    "the opt-in's notice wasn't told how many versions went up; it says the runner uploads them"
+                );
+            }
+            drop(session);
+            println!(
+                "{id}: opted in as the runner would; {}",
+                match drained {
+                    Ok(Drained::Ran(d)) => format!("uploaded {}, {:?}", d.uploaded, d.status),
+                    Ok(other) => format!("{other:?}"),
+                    Err(e) => format!("upload failed ({e}); the runner retries"),
+                }
+            );
+            continue;
+        }
         if !super::is_enrolled(&dir) {
             // Never chained for an upload it didn't ask for
             match SealLedger::load_blocking(&dir).map(|l| l.in_force().starts_uploads()) {
@@ -978,7 +1063,7 @@ async fn opt_in_pass(
         // Before the opt-in commits anything: what it commits is this
         // process's own, its upload times recorded
         let mut baseline = super::receipts::baseline(&dir, id).await;
-        let opted = match enroller.opt_in(api, id).await {
+        let opted = match enroller.opt_in(api.as_ref(), id).await {
             Ok(o) => o,
             Err(e @ Skip::Failed(_)) => {
                 tally.add(e.as_str());
@@ -1017,7 +1102,9 @@ async fn opt_in_pass(
                 // is on Agora (else the runner's drainer does it)
                 let published = match enroller.keys.signing(id) {
                     Some(signing) if d.waiting == 0 => {
-                        match super::anchors::publish_if_chosen(&dir, id, &signing, api).await {
+                        match super::anchors::publish_if_chosen(&dir, id, &signing, api.as_ref())
+                            .await
+                        {
                             Ok(true) => "; anchor published (its choice)",
                             Ok(false) => "",
                             Err(e) => {
@@ -1149,6 +1236,7 @@ mod tests {
         Command::SealedEnroll {
             agents,
             opt_in: false,
+            as_runner: false,
             yes: false,
             expect: None,
             dry_run: false,
@@ -1296,6 +1384,7 @@ mod tests {
         Command::SealedEnroll {
             agents,
             opt_in: true,
+            as_runner: false,
             yes,
             expect,
             dry_run: false,
@@ -1401,6 +1490,62 @@ mod tests {
         assert!(e.contains("1 agent(s) failed, 0 not opted in"), "{e}");
         assert!(!seen.lock().unwrap().is_empty(), "it asked Agora");
         assert!(![no_id, reopened].into_iter().any(marked));
+    }
+
+    /// `--opt-in --yes --as-runner` (the dry run on a copy): the runner's
+    /// own step for each agent the list names, needing the runner stopped
+    /// like any `--yes`; against an Agora that answers nothing usable it
+    /// stops at the first question, the agent left as it was, the counts
+    /// said, and it fails; it never chains or acts on an agent whose answer
+    /// isn't a yes.
+    #[tokio::test]
+    async fn opt_in_as_runner_runs_the_runners_step() {
+        let root = crate::sealed::TestDir::new("cli-opt-in-as-runner");
+        let (server, seen) = super::super::api::fake::recording_server().await;
+        let (yes_id, keys, yes_dir) = crate::sealed::check::tests::enrolled_local(&root).await;
+        crate::sealed::uploading::tests::ledger(&yes_dir, true);
+        let (no_id, _, no_dir) = crate::sealed::check::tests::enrolled_local(&root).await;
+        crate::sealed::uploading::tests::ledger(&no_dir, false);
+        let command = |agents: Vec<AgentId>, expect| {
+            let mut c = opt_in(agents, true, expect);
+            if let Command::SealedEnroll { as_runner, .. } = &mut c {
+                *as_runner = true;
+            }
+            c
+        };
+        let ledger = |dir: &std::path::Path| std::fs::read(SealLedger::path(dir)).unwrap();
+        let before = (ledger(&yes_dir), ledger(&no_dir));
+        {
+            let _runner = super::super::session::runner_shared(&root).unwrap();
+            let e = run(command(vec![], Some(1)), &root, server.clone(), None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("stop the runner"), "{e}");
+        }
+        let e = run(command(vec![no_id], None), &root, server.clone(), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("1 not opted in"), "{e}");
+        assert!(seen.lock().unwrap().is_empty(), "nothing asked of a no");
+        let e = run(command(vec![], Some(1)), &root, server.clone(), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("1 agent(s) failed, 0 not opted in"), "{e}");
+        assert!(!seen.lock().unwrap().is_empty(), "it asked Agora");
+        for (id, dir) in [(yes_id, &yes_dir), (no_id, &no_dir)] {
+            assert_eq!(
+                crate::sealed::uploading::state(dir, &keys, id),
+                crate::sealed::uploading::Marker::Absent
+            );
+            assert!(
+                crate::sealed::notice::Notice::load(dir).unwrap().is_none(),
+                "no notice"
+            );
+        }
+        assert_eq!((ledger(&yes_dir), ledger(&no_dir)), before);
     }
 
     /// `rotate-keys` sends nothing for an agent whose uploading marker is

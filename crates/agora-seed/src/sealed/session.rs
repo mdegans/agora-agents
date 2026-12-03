@@ -17,7 +17,11 @@
 //!   must be told ([`claim`]);
 //! - every operator command that changes an agent takes it for that agent
 //!   before its `sealed/lock` ([`take`], [`agent_lock`]), as does the
-//!   start's promotion of a cut save (`crate::promote`).
+//!   start's promotion of a cut save (`crate::promote`);
+//! - the runner's opt-in of an agent whose session ended with its yes in
+//!   force (`sealed::auto`) runs under the lock the runner already holds
+//!   for it, which the drainer keeps for the run, and checks it is that
+//!   agent's ([`SessionLock::agent`]).
 //!
 //! It is never waited for: a holder elsewhere means the agent is busy, and
 //! the runner leaves it for this sweep ([`Claim::Busy`]); a command is
@@ -168,6 +172,17 @@ pub const SESSION_LOCK: &str = "session.lock";
 #[derive(Debug)]
 pub struct SessionLock {
     _file: Option<std::fs::File>,
+    /// Whose lock it is: what holds it can prove it holds this agent's
+    /// ([`Self::agent`]), as the runner's opt-in at a session's end does
+    /// (`sealed::auto`).
+    agent: AgentId,
+}
+
+impl SessionLock {
+    /// The agent this is the session lock of.
+    pub fn agent(&self) -> AgentId {
+        self.agent
+    }
 }
 
 /// Try `id`'s session lock, never waiting: `Ok(None)` when another holds
@@ -181,7 +196,10 @@ pub fn try_session(state_dir: &Path, id: AgentId) -> std::io::Result<Option<Sess
         .write(true)
         .open(state_dir.join(id.to_string()).join(SESSION_LOCK))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(SessionLock { _file: Some(file) })),
+        Ok(()) => Ok(Some(SessionLock {
+            _file: Some(file),
+            agent: id,
+        })),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
@@ -246,7 +264,10 @@ pub fn agent_lock(state_dir: &Path, id: AgentId) -> anyhow::Result<SessionLock> 
             path: state_dir.join(id.to_string()).join(SESSION_LOCK),
         }
         .into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SessionLock { _file: None }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SessionLock {
+            _file: None,
+            agent: id,
+        }),
         Err(e) => Err(e.into()),
     }
 }

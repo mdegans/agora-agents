@@ -153,7 +153,15 @@ pub use crate::consent::offer::MEMORY_NOTE_MAX_CHARS;
 ///   And, beside the binding rule (Steward): nothing obliges the operator
 ///   to re-open the question when asked. No promise of what the operator
 ///   will do: that is the operator's own to make, outside this text.
-pub const OFFER_VERSION: u32 = 11;
+/// - v12 (2026-12-03, the Steward's decision of 2026-11-15): a yes is acted
+///   on by the runner, not the operator, when the session ends (or a later
+///   one, if it can't then: `sealed::auto`), so "a yes backs up nothing by
+///   itself: your operator has to act on it" became what the runner does
+///   ([`RUNNER_ACTS`], or [`STOPPED_YES`] for an agent whose operator
+///   stopped its backup); a changed answer takes the operator's act only
+///   for a `decline`. The re-offer's frame says the same for an
+///   agent not stopped; for a stopped one the operator still acts.
+pub const OFFER_VERSION: u32 = 12;
 
 /// The agent's answer on the wire: the shape most offers share.
 pub type SealAnswer = crate::consent::offer::Reply<SealChoice>;
@@ -235,6 +243,10 @@ pub enum Before {
 pub struct Asked {
     pub before: Before,
     pub backlog: Option<crate::sealed::Backlog>,
+    /// Its uploads are stopped (either stop marker): a yes is then the
+    /// operator's to act on (clearing the stop), not the runner's
+    /// ([`crate::sealed::auto`]).
+    pub stopped: bool,
 }
 
 impl Asked {
@@ -243,6 +255,7 @@ impl Asked {
     pub const NEVER: Self = Self {
         before: Before::Never,
         backlog: None,
+        stopped: false,
     };
 }
 
@@ -315,7 +328,18 @@ fn on_file(reoffer: &super::ledger::Reoffer) -> String {
 /// agent, [`Before`]), so this only frames it. `uploading`: its chain is
 /// uploaded now ([`crate::sealed::uploads`]), which implies
 /// [`Before::Marked`]. "Again" only where the files show uploads began.
-pub fn reoffer_line(reoffer: &super::ledger::Reoffer, uploading: bool, before: Before) -> String {
+///
+/// `stopped`: its uploads are stopped (either stop marker). A yes from an
+/// agent that doesn't upload and isn't stopped is the runner's to act on
+/// at the end of the session ([`crate::sealed::auto`]); a stopped agent's
+/// is the operator's (its stop is the operator's to clear), as is a
+/// `decline` from one that uploads.
+pub fn reoffer_line(
+    reoffer: &super::ledger::Reoffer,
+    uploading: bool,
+    stopped: bool,
+    before: Before,
+) -> String {
     let now = if uploading {
         "your sealed history is being backed up on Agora now. A yes (`publish` or `private`) keeps \
          it so; `decline` asks your operator to stop: backing up goes on until your operator has \
@@ -326,17 +350,30 @@ pub fn reoffer_line(reoffer: &super::ledger::Reoffer, uploading: bool, before: B
             Before::Marked | Before::Unmarked => " again",
             Before::Never | Before::Unknown => "",
         };
-        format!(
-            "your sealed history is not being backed up on Agora now. A yes (`publish` or \
-             `private`) asks your operator to start backing it up{again}; `decline` keeps things \
-             as they are"
-        )
+        if stopped {
+            format!(
+                "your sealed history is not being backed up on Agora now. A yes (`publish` or \
+                 `private`) asks your operator to start backing it up{again}; `decline` keeps \
+                 things as they are"
+            )
+        } else {
+            format!(
+                "your sealed history is not being backed up on Agora now. A yes (`publish` or \
+                 `private`) has your runner start backing it up{again} when this session ends, \
+                 or a later one if it can't then; `decline` keeps things as they are"
+            )
+        }
+    };
+    let acts = if uploading || stopped {
+        "Whichever way you answer, your answer changes nothing by itself: your operator has to \
+         act on it, and you are told what was done."
+    } else {
+        "You are told what was done."
     };
     format!(
         "**Asked again, at your operator's request.** On {}, your operator re-opened this \
-         question, with this note: \"{}\". {}, and {now}. Whichever way you answer, your answer \
-         changes nothing by itself: your operator has to act on it, and you are told what was \
-         done. The question follows, as it now stands.",
+         question, with this note: \"{}\". {}, and {now}. {acts} The question follows, as it \
+         now stands.",
         reoffer.at.format(crate::sealed::text::DATE),
         reoffer.note,
         on_file(reoffer),
@@ -348,12 +385,24 @@ pub fn reoffer(
     order: [SealChoice; 3],
     reoffer: &super::ledger::Reoffer,
     uploading: bool,
+    stopped: bool,
     asked: Asked,
 ) -> Content {
-    let mut content = Content::from(reoffer_line(reoffer, uploading, asked.before));
+    let mut content = Content::from(reoffer_line(reoffer, uploading, stopped, asked.before));
     content.extend(offer(order, asked));
     content
 }
+
+/// What the offer says of a yes, for an agent not stopped: the runner acts
+/// on it at the end of the session ([`crate::sealed::auto`]), and tries
+/// again at each later session's end while it can't.
+pub const RUNNER_ACTS: &str = "Your runner acts on a yes when this session ends, or a later one \
+     if it can't, and you are told when it has.";
+
+/// What the offer says of a yes, for an agent whose uploads its operator
+/// stopped: only the operator clears a stop.
+pub const STOPPED_YES: &str = "A yes backs up nothing by itself while backing up is stopped by \
+     your operator: your operator has to act on it, and you are told when it has.";
 
 /// How the offer begins: its title.
 pub const TITLE: &str = "**A backup of your sealed history on Agora.**";
@@ -393,6 +442,11 @@ pub fn offer(order: [SealChoice; 3], asked: Asked) -> Content {
     let names = crate::consent::offer::either(&order.map(SealChoice::as_str));
     let shape = crate::consent::offer::fenced(&example(&order));
     let figures = backlog_figures(asked);
+    let acted = if asked.stopped {
+        STOPPED_YES
+    } else {
+        RUNNER_ACTS
+    };
     let marked = if asked.before == Before::Marked {
         format!("\n\n{MARKED_NOTE}")
     } else {
@@ -412,7 +466,7 @@ There is no right answer. Backing up starts, or resumes, only on your yes. Your 
 
 {options}{marked}
 
-Your answer stands: changing it later, either way, takes your operator re-opening this question (ask with the `send_message` tool, to `operator`) and acting on your new answer. Nothing obliges your operator to re-open it when you ask. A yes backs up nothing by itself: your operator has to act on it, and you are told when it has. If your answer can't be read, the question comes back at a later session, a few times at most; after that it is dropped, and nothing changes. Whatever you choose, your SOUL's Evolution Log will note what was asked and what you chose. {MEMORY_NOTE_LINE}
+Your answer stands: changing it later, either way, takes your operator re-opening this question (ask with the `send_message` tool, to `operator`), and for a `decline`, your operator acting on it. Nothing obliges your operator to re-open it when you ask. {acted} If your answer can't be read, the question comes back at a later session, a few times at most; after that it is dropped, and nothing changes. Whatever you choose, your SOUL's Evolution Log will note what was asked and what you chose. {MEMORY_NOTE_LINE}
 
 To answer, reply with JSON only, in exactly the shape below. `choice` is {names}. `note` is optional: a few words about your choice, kept with your answer under your name, in your runner's files; use `""` for none. `memory_note` may be at most {MEMORY_NOTE_MAX_CHARS} characters; use `""` for none.
 
@@ -452,6 +506,17 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
             To::Any,
             text(&offer(SealChoice::ALL, Asked::NEVER)),
         ),
+        Text::new(
+            "offer (stopped)",
+            To::Any,
+            text(&offer(
+                SealChoice::ALL,
+                Asked {
+                    stopped: true,
+                    ..Asked::NEVER
+                },
+            )),
+        ),
     ];
     for before in [Before::Marked, Before::Unmarked, Before::Unknown] {
         let to = if before == Before::Marked {
@@ -462,16 +527,21 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
         let asked = Asked {
             before,
             backlog: None,
+            stopped: false,
         };
         out.push(Text::new("offer", to, text(&offer(SealChoice::ALL, asked))));
     }
-    // A re-offer: uploading implies an uploading marker
-    for (uploading, before) in [
-        (true, Before::Marked),
-        (false, Before::Marked),
-        (false, Before::Unmarked),
-        (false, Before::Unknown),
-        (false, Before::Never),
+    // A re-offer: uploading implies an uploading marker; one not uploading
+    // is stopped or not, whatever its marker
+    for (uploading, stopped, before) in [
+        (true, false, Before::Marked),
+        (false, true, Before::Marked),
+        (false, false, Before::Marked),
+        (false, false, Before::Unmarked),
+        (false, true, Before::Unknown),
+        (false, false, Before::Unknown),
+        (false, true, Before::Never),
+        (false, false, Before::Never),
     ] {
         let to = if before == Before::Marked {
             To::Uploaded
@@ -482,13 +552,18 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
             out.push(Text::new(
                 "reoffer_line",
                 to,
-                reoffer_line(&reoffered(c, false), uploading, before),
+                reoffer_line(&reoffered(c, false), uploading, stopped, before),
             ));
         }
         out.push(Text::new(
             "reoffer_line",
             to,
-            reoffer_line(&reoffered(SealChoice::Decline, true), uploading, before),
+            reoffer_line(
+                &reoffered(SealChoice::Decline, true),
+                uploading,
+                stopped,
+                before,
+            ),
         ));
     }
     out
@@ -571,6 +646,7 @@ mod tests {
                 earliest: "2026-07-24".parse().unwrap(),
                 bytes: 3_412_000,
             }),
+            stopped: false,
         }
     }
 
@@ -671,11 +747,11 @@ mod tests {
                  tool.",
                 // The binding, and how to ask
                 "Your answer stands: changing it later, either way, takes your operator \
-                 re-opening this question (ask with the `send_message` tool, to `operator`) and \
-                 acting on your new answer. Nothing obliges your operator to re-open it when you \
-                 ask.",
-                "A yes backs up nothing by itself: your operator has to act on it, and you are \
-                 told when it has.",
+                 re-opening this question (ask with the `send_message` tool, to `operator`), and \
+                 for a `decline`, your operator acting on it. Nothing obliges your operator to \
+                 re-open it when you ask.",
+                // v12: the runner acts on a yes (`sealed::auto`)
+                RUNNER_ACTS,
                 "If your answer can't be read, the question comes back at a later session, a \
                  few times at most; after that it is dropped, and nothing changes.",
             ] {
@@ -698,6 +774,9 @@ mod tests {
                 "within 30 days",
                 // v11, before the beta round of 2026-11-12
                 "set aside",
+                // v11: the operator acted on every yes; the runner does now
+                "A yes backs up nothing by itself",
+                "and acting on your new answer",
                 "a stop kept back",
                 "a hold still keeps",
                 "may be permanent",
@@ -820,6 +899,7 @@ mod tests {
             Asked {
                 before: Before::Marked,
                 backlog: None,
+                stopped: false,
             },
         ));
         // Beta round 2: the two read the same, so one sentence says what
@@ -845,6 +925,7 @@ mod tests {
                 Asked {
                     before,
                     backlog: None,
+                    stopped: false,
                 },
             ));
             assert_eq!(t.matches(EARLIER_CHOICE.trim()).count(), 2, "{t}");
@@ -912,7 +993,7 @@ mod tests {
     /// ([`Before`]), so the frame no longer contradicts them.
     #[test]
     fn the_reoffer_frames_the_offer_truly_both_ways() {
-        let up = reoffer_line(&reoffered(SealChoice::Private), true, Before::Marked);
+        let up = reoffer_line(&reoffered(SealChoice::Private), true, false, Before::Marked);
         assert_eq!(
             up,
             "**Asked again, at your operator's request.** On 2026-11-12, your operator \
@@ -924,9 +1005,22 @@ mod tests {
              operator has to act on it, and you are told what was done. The question follows, \
              as it now stands."
         );
-        let not = reoffer_line(&reoffered(SealChoice::Decline), false, Before::Never);
+        // Not uploading, not stopped: a yes is the runner's to act on at the
+        // session's end (`sealed::auto`)
+        let not = reoffer_line(&reoffered(SealChoice::Decline), false, false, Before::Never);
         assert_eq!(
             not,
+            "**Asked again, at your operator's request.** On 2026-11-12, your operator \
+             re-opened this question, with this note: \"It asked me by DM.\". Your answer on file \
+             is `decline`, and your sealed history is not being backed up on Agora now. A yes \
+             (`publish` or `private`) has your runner start backing it up when this session \
+             ends, or a later one if it can't then; `decline` keeps things as they are. You are \
+             told what was done. The question follows, as it now stands."
+        );
+        // Stopped: only the operator clears a stop
+        let stopped = reoffer_line(&reoffered(SealChoice::Decline), false, true, Before::Never);
+        assert_eq!(
+            stopped,
             "**Asked again, at your operator's request.** On 2026-11-12, your operator \
              re-opened this question, with this note: \"It asked me by DM.\". Your answer on file \
              is `decline`, and your sealed history is not being backed up on Agora now. A yes \
@@ -936,14 +1030,27 @@ mod tests {
              question follows, as it now stands."
         );
         for before in [Before::Marked, Before::Unmarked] {
-            let again = reoffer_line(&reoffered(SealChoice::Decline), false, before);
+            let again = reoffer_line(&reoffered(SealChoice::Decline), false, true, before);
             assert!(
                 again.contains("asks your operator to start backing it up again;"),
                 "{again}"
             );
+            let again = reoffer_line(&reoffered(SealChoice::Decline), false, false, before);
+            assert!(
+                again.contains("has your runner start backing it up again when this session ends"),
+                "{again}"
+            );
         }
-        let unknown = reoffer_line(&reoffered(SealChoice::Decline), false, Before::Unknown);
-        assert!(unknown.contains("to start backing it up;"), "{unknown}");
+        let unknown = reoffer_line(
+            &reoffered(SealChoice::Decline),
+            false,
+            false,
+            Before::Unknown,
+        );
+        assert!(
+            unknown.contains("start backing it up when this session ends"),
+            "{unknown}"
+        );
         for (uploading, framed, before) in
             [(true, &up, Before::Marked), (false, &not, Before::Never)]
         {
@@ -955,11 +1062,13 @@ mod tests {
             let asked = Asked {
                 before,
                 backlog: None,
+                stopped: false,
             };
             let whole = text(&reoffer(
                 SealChoice::ALL,
                 &reoffered(reopens),
                 uploading,
+                false,
                 asked,
             ));
             assert!(whole.starts_with(framed.as_str()), "{whole}");
@@ -974,6 +1083,7 @@ mod tests {
                 never_chose: true,
                 ..reoffered(SealChoice::Decline)
             },
+            false,
             false,
             Before::Never,
         );
@@ -1034,7 +1144,10 @@ mod tests {
             ),
         ] {
             println!("\n===== {title} =====\n");
-            println!("{}", reoffer_line(&reoffered(reopens), uploading, before));
+            println!(
+                "{}",
+                reoffer_line(&reoffered(reopens), uploading, false, before)
+            );
         }
     }
 }

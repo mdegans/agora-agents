@@ -40,7 +40,10 @@
 //!
 //! The caller (`sealed-enroll`) holds the runner lock exclusively for the
 //! whole command. `--dry-run` reads sizes and markers and prints counts and
-//! sizes only: no writes, no network.
+//! sizes only: no writes, no network. The one step a runner takes beside
+//! its sessions is the opt-in, at the end of the session of an agent whose
+//! yes is in force ([`super::auto`], [`Enroller::opt_in_holding`]), under
+//! the agent's session lock, which the runner holds; never the chaining.
 
 use crate::consent::offer::Stored;
 use std::path::{Path, PathBuf};
@@ -719,6 +722,35 @@ fn resuming_path(agent_dir: &Path) -> PathBuf {
         .join(RESUMING)
 }
 
+/// Whether the agent's uploads may start now: a yes in force in its
+/// sealed-state ledger with no re-offer waiting ([`SealLedger::in_force`]),
+/// not uploading yet (no uploading marker, or one in doubt), and not
+/// stopped (either copy of the stop marker): chained or not. The one
+/// reading behind `sealed-enroll --opt-in`'s list ([`Enroller::opted_in`])
+/// and the runner's opt-in at a session's end (`sealed::auto`), so the
+/// operator's dry run lists exactly the agents the runner would act on.
+/// [`Enroller::opt_in`] checks each of these again under its locks.
+pub fn awaits_opt_in(state_dir: &Path, keys: &KeyStore, id: AgentId) -> bool {
+    let dir = state_dir.join(id.to_string());
+    if super::stop::is_stopped(&dir) || super::stop::durable(keys, id).map_or(true, |d| d.is_some())
+    {
+        return false;
+    }
+    if matches!(
+        super::uploading::state(&dir, keys, id),
+        super::uploading::Marker::Uploading(_)
+    ) {
+        return false;
+    }
+    match SealLedger::load_blocking(&dir) {
+        Ok(l) => l.in_force().starts_uploads().is_ok(),
+        Err(e) => {
+            tracing::warn!(agent_id = %id, error = %e, "sealed-state ledger unreadable; not opted in");
+            false
+        }
+    }
+}
+
 impl Enroller {
     fn data_dir(&self) -> anyhow::Result<&Path> {
         self.state_dir
@@ -737,32 +769,15 @@ impl Enroller {
         Ok(out)
     }
 
-    /// The agents the operator may start uploading now: a yes in force
-    /// in the sealed-state ledger with no re-offer waiting
-    /// ([`SealLedger::in_force`]), who don't upload yet (no uploading
-    /// marker, or one in doubt), and aren't stopped: chained or not.
+    /// The agents whose uploads may start now ([`awaits_opt_in`]): what
+    /// `sealed-enroll --opt-in` lists, and what the runner acts on at the
+    /// end of each one's session (`sealed::auto`).
     pub fn opted_in(&self) -> anyhow::Result<Vec<AgentId>> {
-        let mut out = Vec::new();
-        for id in self.agents()? {
-            let dir = self.state_dir.join(id.to_string());
-            if super::stop::is_stopped(&dir) {
-                continue;
-            }
-            if matches!(
-                super::uploading::state(&dir, &self.keys, id),
-                super::uploading::Marker::Uploading(_)
-            ) {
-                continue;
-            }
-            match SealLedger::load_blocking(&dir) {
-                Ok(l) if l.in_force().starts_uploads().is_ok() => out.push(id),
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(agent_id = %id, error = %e, "sealed-state ledger unreadable; not opted in")
-                }
-            }
-        }
-        Ok(out)
+        Ok(self
+            .agents()?
+            .into_iter()
+            .filter(|id| awaits_opt_in(&self.state_dir, &self.keys, *id))
+            .collect())
     }
 
     /// Chain `id` locally from the memory-restore record, or with `dry_run`
@@ -1537,6 +1552,12 @@ impl Enroller {
     /// answer it gave with no question open. Nothing overrides that: the
     /// operator re-opens the question (`sealed-reoffer`) and the agent
     /// answers.
+    ///
+    /// The operator's command (`sealed-enroll --opt-in`, which holds
+    /// `runner.lock` exclusively): the agent's session lock is taken here
+    /// first, and a holder elsewhere is [`Skip::Busy`]. The runner, which
+    /// already holds it for the agent whose session just ended, calls
+    /// [`Self::opt_in_holding`].
     pub async fn opt_in<A, E>(
         &self,
         guard: &UploadGuard<A, E>,
@@ -1546,7 +1567,46 @@ impl Enroller {
         A: SealedApi,
         E: super::api::UploadGate,
     {
+        // The agent's session lock for the whole opt-in, whatever its
+        // session journal says (`session::take_idle`'s reasoning): the lock
+        // alone shows no session is live, and a journal an interrupted
+        // session left is not state (left untouched; the agent is still
+        // told at its next session). Its `sealed/lock` is taken where each
+        // write needs it. First, in the lock order (`session` docs)
+        let session =
+            super::session::agent_lock(&self.state_dir, id).map_err(|e| match e
+                .downcast_ref::<super::session::Busy>()
+            {
+                Some(_) => Skip::Busy,
+                None => Skip::Failed(e.context("taking the agent's session lock")),
+            })?;
+        self.opt_in_holding(guard, id, &session, super::notice::OptInBy::Operator)
+            .await
+    }
+
+    /// [`Self::opt_in`], by a caller that holds the agent's session lock
+    /// already (`session`, which must be `id`'s): the runner, at the end of
+    /// the session that recorded the agent's yes (`sealed::auto`). Every
+    /// step and refusal is [`Self::opt_in`]'s; `by` is who the agent's
+    /// notice says started its backup.
+    pub async fn opt_in_holding<A, E>(
+        &self,
+        guard: &UploadGuard<A, E>,
+        id: AgentId,
+        session: &super::session::SessionLock,
+        by: super::notice::OptInBy,
+    ) -> Result<OptedIn, Skip>
+    where
+        A: SealedApi,
+        E: super::api::UploadGate,
+    {
         use super::uploading::{self, Marker};
+        if session.agent() != id {
+            return Err(Skip::Failed(anyhow::anyhow!(
+                "the session lock held is {}'s, not {id}'s: nothing done",
+                session.agent()
+            )));
+        }
         let agent_dir = self.state_dir.join(id.to_string());
         let seal = AgentSeal::new(&agent_dir, id);
         if !seal
@@ -1578,6 +1638,7 @@ impl Enroller {
         let act = super::notice::OperatorAct::OptedIn {
             answered,
             uploaded: None,
+            by,
         };
         let signing = self
             .keys
@@ -1615,19 +1676,8 @@ impl Enroller {
                  first; nothing was sent"
             )));
         }
-        // The agent's session lock for the rest of the opt-in, whatever its
-        // session journal says (`session::take_idle`'s reasoning): this
-        // command holds `runner.lock` exclusively, so the lock alone shows
-        // no session is live, and a journal an interrupted session left is
-        // not state (left untouched; the agent is still told at its next
-        // session). Its `sealed/lock` is taken where each write needs it
-        let _session =
-            super::session::agent_lock(&self.state_dir, id).map_err(|e| match e
-                .downcast_ref::<super::session::Busy>()
-            {
-                Some(_) => Skip::Busy,
-                None => Skip::Failed(e.context("taking the agent's session lock")),
-            })?;
+        // The agent's session lock is held (the caller's): no session of
+        // it is live
         let head = seal
             .head()
             .await
