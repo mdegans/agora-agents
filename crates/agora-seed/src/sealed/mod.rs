@@ -321,6 +321,28 @@ pub fn sent_any(agent_dir: &Path) -> Option<bool> {
     }
 }
 
+/// Tests: a directory's mode set for a while, put back to 0700 on drop,
+/// even when the test fails, so its scratch directory can be removed.
+#[cfg(test)]
+pub struct ModeGuard(PathBuf);
+
+#[cfg(test)]
+impl ModeGuard {
+    pub fn set(dir: &Path, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        Self(dir.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
 /// A scratch directory for tests, removed on drop. Synthetic state only.
 #[cfg(test)]
 pub struct TestDir(PathBuf);

@@ -9372,7 +9372,6 @@ mod tests {
     /// on mails nobody.
     #[tokio::test]
     async fn a_yes_left_to_the_operator_is_alerted_at_the_sessions_end() {
-        use std::os::unix::fs::PermissionsExt as _;
         for case in [
             "runner",
             "off",
@@ -9414,6 +9413,8 @@ mod tests {
                 Some(case == "off"),
                 "{case}"
             );
+            // Put back even if the test fails
+            let mut mode: Option<crate::sealed::ModeGuard> = None;
             // Then what leaves it to the operator, before its next session
             match case {
                 "in_doubt" => {
@@ -9433,8 +9434,7 @@ mod tests {
                 .unwrap(),
                 // Listing it fails; reading a file by name doesn't
                 "forget_unreadable" => {
-                    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o300))
-                        .unwrap()
+                    mode = Some(crate::sealed::ModeGuard::set(&secrets, 0o300));
                 }
                 _ => {}
             }
@@ -9450,9 +9450,7 @@ mod tests {
             next.handle(reply("done")).await.unwrap();
             next.on_teardown().await.unwrap();
             next.on_saved().await.unwrap();
-            if case == "forget_unreadable" {
-                std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o700)).unwrap();
-            }
+            drop(mode.take());
             assert_eq!(queue.take().contains(&h.id), runner, "{case}");
             h.rt.alerts.flush(std::time::Duration::from_secs(5)).await;
             let mails: Vec<String> = sent
@@ -9484,6 +9482,63 @@ mod tests {
                     )),
                 "{case}: {}",
                 mails[0]
+            );
+        }
+    }
+
+    /// The waiting-yes alert is sent only for a yes that waits (T2 of the
+    /// third review): with the automatic opt-in off (where every agent's
+    /// end is looked at), no answer, a `decline`, a stopped agent and an
+    /// uploading one send nothing.
+    #[tokio::test]
+    async fn no_waiting_yes_no_alert() {
+        for case in ["unanswered", "decline", "stopped", "uploading"] {
+            let mut h = with_sealed(&format!("sealed-auto-no-wait-{case}"), None);
+            let sent = crate::alerts::testing::Recorder::default();
+            Arc::get_mut(&mut h.rt).unwrap().alerts =
+                crate::alerts::testing::recording(&h.root, &sent);
+            let dir = h.rt.state_dir.join(h.id.to_string());
+            let keys = crate::sealed::KeyStore::new(&h.rt.secrets_dir);
+            std::fs::create_dir_all(keys.agent_dir(h.id)).unwrap();
+            let mut agent = seated(&h).await;
+            if case != "unanswered" {
+                let choice = if case == "decline" {
+                    "decline"
+                } else {
+                    "private"
+                };
+                agent
+                    .handle(answer_call("sealed_state", choice, "", ""))
+                    .await
+                    .unwrap();
+            }
+            agent.on_teardown().await.unwrap();
+            match case {
+                "stopped" => std::fs::write(
+                    dir.join(agora_agentkit::state::storage::SEALED_DIR)
+                        .join(crate::sealed::stop::STOPPED),
+                    br#"{"at": "2026-12-03T09:00:00Z", "note": "n"}"#,
+                )
+                .unwrap(),
+                "uploading" => {
+                    crate::sealed::uploading::set(
+                        &dir,
+                        &keys,
+                        h.id,
+                        crate::sealed::uploading::UploadingBy::OptIn,
+                    )
+                    .unwrap();
+                }
+                _ => {}
+            }
+            agent.on_saved().await.unwrap();
+            h.rt.alerts.flush(std::time::Duration::from_secs(5)).await;
+            assert!(
+                !sent
+                    .sent()
+                    .iter()
+                    .any(|m| m.contains("sealed_state_yes_waits_for_operator")),
+                "{case}"
             );
         }
     }

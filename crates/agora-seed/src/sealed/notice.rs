@@ -655,14 +655,32 @@ impl Notice {
             .accepted
             .as_ref()
             .is_some_and(|a| a.at > self.refused_at);
-        if self.restored.is_some() || accepted_after {
+        if self.restored.is_some() {
             let rest = Notice {
                 operator_act: None,
                 ..self.clone()
             };
             return rest.line();
         }
-        self.unsaved.map(|u| u.line())
+        let unsaved = self.unsaved.map(|u| u.line());
+        if let Some(accepted) = self.accepted.as_ref().filter(|_| accepted_after) {
+            // No session was refused: the notice is the opt-in's, so the
+            // accept is said without "your session … did not run"
+            let mut line = format!(
+                "Your operator accepted your current state with this note: {}",
+                accepted.note
+            );
+            if let Some(diff) = &self.diff {
+                line.push_str("\n\n");
+                line.push_str(&diff.shown());
+            }
+            if let Some(u) = unsaved {
+                line.push_str("\n\n");
+                line.push_str(&u);
+            }
+            return Some(line);
+        }
+        unsaved
     }
 
     /// [`Self::shown`] for a notice seated by [`Self::line_now`]: an
@@ -1254,6 +1272,8 @@ pub(crate) mod tests {
             let line = now().line_now(&dir, &keys, id).expect(case);
             assert!(line.contains(said), "{case}: {line}");
             assert!(!line.contains(started), "{case}: {line}");
+            // No session was refused: never "did not run"
+            assert!(!line.contains("did not run"), "{case}: {line}");
             // Seated and shown: the opt-in stays, alone, waiting
             Notice::shown_keeping_wait(&dir, &keys, id).unwrap();
             assert!(now().waits(&dir, &keys, id), "{case}");

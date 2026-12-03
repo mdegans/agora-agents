@@ -733,6 +733,8 @@ async fn each_condition_of_the_runners_check_refuses_alone() {
     ] {
         let root = crate::sealed::TestDir::new(&format!("auto-cond-{case}"));
         let (id, keys, dir, e) = chained(&root).await;
+        // Put back even if the test fails
+        let mut mode: Option<crate::sealed::ModeGuard> = None;
         record(&dir, answered(SealChoice::Private));
         match case {
             "none" => {}
@@ -774,12 +776,7 @@ async fn each_condition_of_the_runners_check_refuses_alone() {
             // Its secrets can't be listed (so its forget records can't be
             // read), each file in it still can (n02b)
             "forget_unreadable" => {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(
-                    keys.agent_dir(id),
-                    std::fs::Permissions::from_mode(0o300),
-                )
-                .unwrap();
+                mode = Some(crate::sealed::ModeGuard::set(&keys.agent_dir(id), 0o300));
                 assert!(crate::sealed::uploading::forgotten_at(&keys, id).is_err());
                 assert!(crate::sealed::enroll::awaits_opt_in(
                     &root.join("state"),
@@ -827,11 +824,7 @@ async fn each_condition_of_the_runners_check_refuses_alone() {
                 "{case}: nothing to alert"
             );
         }
-        if case == "forget_unreadable" {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(keys.agent_dir(id), std::fs::Permissions::from_mode(0o700))
-                .unwrap();
-        }
+        drop(mode);
     }
 }
 
@@ -868,6 +861,60 @@ async fn the_runner_never_settles_doubt_but_the_operator_still_does() {
     ));
     e.opt_in(&guard, id).await.unwrap();
     assert!(crate::sealed::uploads(&dir, &keys, id));
+}
+
+/// The refusals `opt_in_holding` makes under the agent's locks, called
+/// directly with its session lock held as the runner calls it (T1 of the
+/// third review): what holds when the state changes between the first
+/// look and the lock (a `sealed-stop` meanwhile, a re-offer). A `decline`,
+/// a waiting re-offer, the local stop and the secrets copy of the stop:
+/// each refused, nothing asked of Agora, not uploading; for the runner and
+/// for the operator's command alike.
+#[tokio::test]
+async fn the_refusals_under_the_lock_hold_by_themselves() {
+    for case in ["decline", "reoffer_waiting", "local_stop", "durable_stop"] {
+        for by in [OptInBy::Runner, OptInBy::Operator] {
+            let root = crate::sealed::TestDir::new(&format!("auto-locked-{case}"));
+            let (id, keys, dir, e) = chained(&root).await;
+            match case {
+                "decline" => record(&dir, answered(SealChoice::Decline)),
+                "reoffer_waiting" => {
+                    record(&dir, answered(SealChoice::Private));
+                    reopen(&dir);
+                }
+                "local_stop" => {
+                    record(&dir, answered(SealChoice::Private));
+                    stop_file(
+                        &dir.join(SEALED_DIR).join(crate::sealed::stop::STOPPED),
+                        STOP,
+                    );
+                }
+                "durable_stop" => {
+                    record(&dir, answered(SealChoice::Private));
+                    stop_file(&keys.agent_dir(id).join(crate::sealed::stop::DURABLE), STOP);
+                }
+                _ => unreachable!(),
+            }
+            let guard = fake::guarded(&root);
+            let lock = session(&root, id);
+            let skip = e.opt_in_holding(&guard, id, &lock, by).await.unwrap_err();
+            let expected = match case {
+                "decline" | "reoffer_waiting" => matches!(skip, Skip::NotOptedIn(_)),
+                _ => matches!(skip, Skip::Stopped),
+            };
+            assert!(expected, "{case} {by:?}: {skip:?}");
+            assert!(
+                guard.calls.lock().unwrap().is_empty(),
+                "{case}: nothing asked"
+            );
+            assert!(!crate::sealed::uploads(&dir, &keys, id), "{case}");
+            assert_eq!(
+                crate::sealed::uploading::state(&dir, &keys, id),
+                crate::sealed::uploading::Marker::Absent,
+                "{case}"
+            );
+        }
+    }
 }
 
 /// What a cut opt-in leaves, at each point: what the operator is told

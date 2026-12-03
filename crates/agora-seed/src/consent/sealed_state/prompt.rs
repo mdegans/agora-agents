@@ -410,8 +410,8 @@ pub fn reoffer(
 /// alerted and it tries again (in the run, then at each later session's
 /// end).
 pub const RUNNER_ACTS: &str = "Your runner acts on a yes after this session and tells you; if it \
-     can't, it tries again later. A `decline`, or a yes after your backup was stopped, waits for \
-     your operator.";
+     can't, it tries again later. A later `decline`, or a yes after your backup was stopped, waits \
+     for your operator.";
 
 /// What the offer says of a yes where the operator acts on it
 /// ([`Asked::operator_acts`]): v11's sentence, word for word.
