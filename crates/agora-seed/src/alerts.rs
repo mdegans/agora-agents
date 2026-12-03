@@ -656,9 +656,11 @@ impl AlertKind {
                 "An agent answered the sealed-backups question again, normally \
                  the one you re-opened with `agora-seed sealed-reoffer`; both \
                  answers are below, with what acts on the new one (`act`). A \
-                 new yes from an agent that doesn't upload and isn't stopped is \
-                 acted on by the runner itself at the end of the session \
-                 (`sealed_state_auto_opt_in_failed` if it can't); anything else \
+                 new yes from an agent that doesn't upload, isn't stopped, \
+                 whose marker isn't in doubt and that was never forgotten is \
+                 acted on by the runner itself at the end of the session, \
+                 unless `auto_opt_in = false` (`sealed_state_auto_opt_in_failed` \
+                 if it can't); anything else \
                  changed nothing by itself: no upload was stopped or resumed, \
                  and the agent was told that you have to act on it and that it \
                  is told when you have. With `reoffered: false` no re-offer was pending, \
@@ -673,12 +675,17 @@ impl AlertKind {
                  (its first answer, or its answer to a question you re-opened) \
                  finished a session, and the runner could not start its \
                  uploads (`reason` and `error` below say why; every refusal of \
-                 `sealed-enroll --opt-in` applies). Nothing was changed: no \
-                 marker set, nothing of its chain sent, its session's outcome \
-                 and saved state as they were. The runner tries again at the \
-                 end of its next session. To do it now, stop the runner and \
-                 run the `fallback` command; `sealed-enroll --opt-in` without \
-                 `--yes` lists every agent waiting."
+                 `sealed-enroll --opt-in` applies). `uploading` is the agent's \
+                 state read after the failure: false, nothing of its chain was \
+                 sent (its state key record may have been, if the failure came \
+                 after its post; a retry posts no second one); true, the opt-in \
+                 was cut after its marker and it uploads. A failure that may \
+                 pass (Agora unreachable, a 5xx) was tried `tries` times in the \
+                 run first. The runner tries again at the end of the agent's \
+                 next session. To do it now, stop the runner and run the \
+                 `fallback` command; `sealed-enroll --opt-in` without `--yes` \
+                 lists every agent waiting. `auto_opt_in = false` under \
+                 `[sealed_state]` holds the runner's own opt-in off."
             }
             Self::SealedStateUploadingInDoubt => {
                 "The uploading marker of each agent below \

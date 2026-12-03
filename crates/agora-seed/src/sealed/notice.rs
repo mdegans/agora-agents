@@ -614,6 +614,25 @@ impl Notice {
         Ok(carried)
     }
 
+    /// Whether this notice waits rather than being shown now: an opt-in's
+    /// notice is written just before the agent is marked uploading, so a
+    /// cut or an error between the two would tell the agent its backup
+    /// started when it hasn't. It is shown only once the marker stands
+    /// (stopped since or not); until then it waits, and the opt-in's rerun
+    /// writes it again.
+    pub fn waits(
+        &self,
+        agent_dir: &Path,
+        keys: &super::KeyStore,
+        id: agora_agentkit::ids::AgentId,
+    ) -> bool {
+        matches!(self.operator_act, Some(OperatorAct::OptedIn { .. }))
+            && !matches!(
+                super::uploading::state(agent_dir, keys, id),
+                super::uploading::Marker::Uploading(_)
+            )
+    }
+
     /// The opt-in's notice, not yet shown, told that all `versions` it
     /// found were uploaded by the command that wrote it. Anything else
     /// waiting (another act, or none) is left alone. One atomic write.

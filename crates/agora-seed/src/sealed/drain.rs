@@ -146,6 +146,10 @@ pub struct Drainer {
     owned: std::collections::BTreeMap<AgentId, super::session::SessionLock>,
     /// The runner's opt-in at the end of a session ([`super::auto`]).
     auto: Option<super::auto::AutoOptIn>,
+    /// Each queued opt-in's failed tries this run.
+    tries: Mutex<HashMap<AgentId, u32>>,
+    /// [`Self::finish`] began: a failed opt-in is reported, not retried.
+    finishing: std::sync::atomic::AtomicBool,
     /// To tell an agent that uploads ([`super::uploads`]) before taking its
     /// lock: one that doesn't has nothing to drain. `None`: every agent not
     /// owned is locked for its drain.
@@ -179,6 +183,8 @@ impl Drainer {
             held: Mutex::new(held.into_iter().collect()),
             owned: Default::default(),
             auto: None,
+            tries: Mutex::new(HashMap::new()),
+            finishing: std::sync::atomic::AtomicBool::new(false),
             keys: None,
             last: Mutex::new(HashMap::new()),
             unhealable_alerted: Mutex::new(HashMap::new()),
@@ -202,8 +208,8 @@ impl Drainer {
     /// Act on a yes at the end of each session ([`super::auto`]): before
     /// each pass, the agents queued are opted in, each only under its
     /// session lock, which this drainer holds ([`Self::with_owned`]).
-    pub fn with_auto_opt_in(mut self, auto: super::auto::AutoOptIn) -> Self {
-        self.auto = Some(auto);
+    pub fn with_auto_opt_in(mut self, auto: Option<super::auto::AutoOptIn>) -> Self {
+        self.auto = auto;
         self
     }
 
@@ -354,13 +360,21 @@ impl Drainer {
     /// The agents queued at their sessions' ends: each opted in under its
     /// session lock, which this process holds ([`Self::with_owned`]), then
     /// drained at once, as `sealed-enroll --opt-in` drains after its
-    /// opt-in. One attempt each: a failure is alerted (`auto::attempt`) and
-    /// tried again at the agent's next session's end, never here.
+    /// opt-in. Taken one at a time, so a panic in one leaves the rest
+    /// queued. A failure that may pass by itself (Agora unreachable, a
+    /// 5xx) is tried again at the next passes of this run, up to
+    /// [`super::auto::TRIES_IN_RUN`] in all and not after [`Self::finish`]
+    /// began; any other failure, or the last try, is reported to the
+    /// operator once ([`super::auto::report_left`]). The agent's next
+    /// session's end tries again either way.
     async fn opt_in_queued(&self) {
         let Some(auto) = &self.auto else {
             return;
         };
-        for id in auto.queue.take() {
+        // Retries due this pass: queued again only after the pass, so one
+        // pass makes one try each
+        let mut retry = Vec::new();
+        while let Some(id) = auto.queue.pop() {
             let Some(session) = self.owned.get(&id) else {
                 // Queued only by a session this process ran: can't happen.
                 // Never opted in without its lock; the agent's next
@@ -378,9 +392,9 @@ impl Drainer {
                 .find(|(a, _)| *a == id)
                 .map_or_else(|| id.to_string(), |(_, n)| n.clone());
             if self.held(id) {
-                // The start check (or a drain) held it: its local chain
-                // and Agora are to be settled first. Not alerted again:
-                // the hold was. Its next session's end tries again
+                // The start check (or a drain) held it, and alerted that:
+                // its local chain and Agora are to be settled first. Its
+                // next session's end tries again
                 tracing::warn!(
                     event_type = "sealed_auto_opt_in_held",
                     agent_id = %id,
@@ -389,9 +403,17 @@ impl Drainer {
                 continue;
             }
             let dir = self.state_dir.join(id.to_string());
+            if !super::enroll::awaits_runner_opt_in(&auto.state_dir, &auto.keys, id) {
+                tracing::info!(
+                    event_type = "sealed_auto_opt_in_not_waiting",
+                    agent_id = %id,
+                    "queued, but the runner may no longer start its uploads: nothing done"
+                );
+                continue;
+            }
             // Before the opt-in commits anything, as `sealed-enroll` does:
             // what follows it is this process's own, its upload times
-            // recorded (`receipts`)
+            // recorded (`receipts`; this may write `sealed/receipts.json`)
             let baseline = super::receipts::baseline(&dir, id).await;
             self.baselines
                 .lock()
@@ -405,12 +427,38 @@ impl Drainer {
                 id,
                 &name,
                 session,
-                &self.alerts,
             )
             .await
             {
-                super::auto::Attempt::OptedIn(opted) => opted,
-                super::auto::Attempt::NotWaiting | super::auto::Attempt::Left(_) => continue,
+                super::auto::Attempt::OptedIn(opted) => {
+                    self.tries.lock().expect("tries lock").remove(&id);
+                    opted
+                }
+                super::auto::Attempt::NotWaiting => continue,
+                super::auto::Attempt::Left(skip) => {
+                    let tries = {
+                        let mut tries = self.tries.lock().expect("tries lock");
+                        let n = tries.entry(id).or_insert(0);
+                        *n += 1;
+                        *n
+                    };
+                    let finishing = self.finishing.load(std::sync::atomic::Ordering::SeqCst);
+                    if skip.transient() && tries < super::auto::TRIES_IN_RUN && !finishing {
+                        retry.push(id);
+                    } else {
+                        self.tries.lock().expect("tries lock").remove(&id);
+                        super::auto::report_left(
+                            &auto.state_dir,
+                            &auto.keys,
+                            id,
+                            &name,
+                            &skip,
+                            tries,
+                            &self.alerts,
+                        );
+                    }
+                    continue;
+                }
             };
             self.drain_one(id, &name).await;
             // Everything it had is on Agora: its notice says how many
@@ -429,6 +477,11 @@ impl Drainer {
                     "the opt-in's notice wasn't told how many versions went up; it says the runner uploads them"
                 );
             }
+        }
+        // Not woken for them: they wait for the next pass (a commit's
+        // wake, the interval, or the finish)
+        for id in retry {
+            auto.queue.requeue(id);
         }
     }
 
@@ -631,6 +684,8 @@ impl Drainer {
     /// Stop the background loop, then drain once more, then the anchor
     /// work.
     pub async fn finish(self: &Arc<Self>, task: tokio::task::JoinHandle<()>) {
+        self.finishing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.stop.notify_one();
         if let Err(e) = task.await {
             tracing::error!(error = %e, "sealed-state drainer task failed");
@@ -1005,7 +1060,7 @@ mod tests {
                 Alerter::off(),
             )
             .with_owned(owned, keys.clone())
-            .with_auto_opt_in(AutoOptIn {
+            .with_auto_opt_in(Some(AutoOptIn {
                 step: Arc::new(Step {
                     enroller: crate::sealed::enroll::tests::enroller(&root, &keys),
                     guard: guard.clone(),
@@ -1013,7 +1068,7 @@ mod tests {
                 queue,
                 state_dir: root.join("state"),
                 keys: keys.clone(),
-            })
+            }))
         };
         // Another runner holds the agent's lock: this one never opts it in.
         // Tried for a moment: the chaining just let it go, and a child
@@ -1044,6 +1099,369 @@ mod tests {
         assert!(hits.load(Ordering::SeqCst) > 0, "and drained at once");
         assert_eq!(drainer.last(id), Some(DrainOutcome::Failed));
         assert!(queue.take().is_empty(), "taken");
+    }
+
+    /// A chained agent whose yes is in force and who doesn't upload yet.
+    async fn yes_agent(root: &std::path::Path) -> (AgentId, KeyStore, PathBuf) {
+        use crate::consent::sealed_state::{ledger, prompt::SealChoice};
+        let (id, keys, dir) = crate::sealed::enroll::tests::agent(root, &["a", "b"]).await;
+        crate::sealed::enroll::tests::enroller(root, &keys)
+            .chain(id, false)
+            .await
+            .unwrap();
+        keys.ring().ensure_encryption_key(id).unwrap();
+        let mut l = ledger::SealLedger::default();
+        l.record(ledger::SealAsk {
+            at: chrono::Utc::now(),
+            offer_version: 12,
+            model: "m".into(),
+            order: SealChoice::ALL,
+            order_seed: 0,
+            constrained: true,
+            attempts: 1,
+            outcome: ledger::SealOutcome::Answered {
+                choice: SealChoice::Private,
+                reason: String::new(),
+                memory_note_written: false,
+                note_dropped: None,
+                apply_failed: None,
+            },
+        });
+        std::fs::write(
+            <ledger::SealLedger as crate::consent::offer::Stored>::path(&dir),
+            serde_json::to_vec(&l).unwrap(),
+        )
+        .unwrap();
+        (id, keys, dir)
+    }
+
+    /// The session lock, tried for a moment (a child another test forked
+    /// may hold one just let go until its exec).
+    fn claim_now(root: &std::path::Path, id: AgentId) -> crate::sealed::session::SessionLock {
+        (0..200)
+            .find_map(
+                |_| match crate::sealed::session::claim(&root.join("state"), id).unwrap() {
+                    crate::sealed::session::Claim::Run(lock) => Some(lock),
+                    crate::sealed::session::Claim::Busy => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        None
+                    }
+                },
+            )
+            .expect("the lock comes free")
+    }
+
+    /// A drainer that runs `id`'s session (its lock held), acting on
+    /// `queue` through the fake Agora, its uploads going to `url`.
+    #[allow(clippy::too_many_arguments)]
+    fn auto_drainer(
+        root: &std::path::Path,
+        url: &url::Url,
+        keys: &KeyStore,
+        guard: &Arc<crate::sealed::api::fake::Guarded>,
+        agents: Vec<(AgentId, String)>,
+        held: Vec<AgentId>,
+        owned: Vec<(AgentId, crate::sealed::session::SessionLock)>,
+        queue: Arc<crate::sealed::auto::OptInQueue>,
+        alerts: Alerter,
+    ) -> Drainer {
+        let outbox = AgoraOutbox::new(
+            agora_agentkit::client::Client::new(url.clone()).unwrap(),
+            root.join("state"),
+            Arc::new(SealedEnrolment::new(
+                root.join("state"),
+                root.join("secrets"),
+            )),
+        );
+        Drainer::new(
+            outbox,
+            root.join("state"),
+            HashMap::new(),
+            agents,
+            held,
+            alerts,
+        )
+        .with_owned(owned, keys.clone())
+        .with_auto_opt_in(Some(crate::sealed::auto::AutoOptIn {
+            step: Arc::new(crate::sealed::auto::Step {
+                enroller: crate::sealed::enroll::tests::enroller(root, keys),
+                guard: guard.clone(),
+            }),
+            queue,
+            state_dir: root.join("state"),
+            keys: keys.clone(),
+        }))
+    }
+
+    fn recorder(root: &std::path::Path) -> (Alerter, crate::alerts::testing::Recorder) {
+        let sent = crate::alerts::testing::Recorder::default();
+        (crate::alerts::testing::recording(root, &sent), sent)
+    }
+
+    async fn opt_in_mails(alerts: &Alerter, sent: &crate::alerts::testing::Recorder) -> usize {
+        alerts.flush(Duration::from_secs(5)).await;
+        sent.sent()
+            .iter()
+            .filter(|m| m.contains("sealed_state_auto_opt_in_failed"))
+            .count()
+    }
+
+    /// An opt-in that fails because Agora can't be reached is tried again
+    /// at the drainer's next passes of the same run, with no alert per
+    /// try: here the second try succeeds and nobody is mailed. One that
+    /// keeps failing is reported once, after the last of
+    /// `auto::TRIES_IN_RUN` tries.
+    #[tokio::test]
+    async fn a_transient_failure_is_retried_in_the_run_and_alerted_once() {
+        for heals in [true, false] {
+            let root = crate::sealed::TestDir::new("drain-auto-retry");
+            let (id, keys, dir) = yes_agent(&root).await;
+            let (url, _) = rejecting().await;
+            let guard = Arc::new(crate::sealed::api::fake::guarded(&root));
+            *guard.fail.lock().unwrap() = Some("chain");
+            *guard.fail_message.lock().unwrap() =
+                Some("http: error sending request for url".into());
+            let queue = Arc::new(crate::sealed::auto::OptInQueue::default());
+            let (alerts, sent) = recorder(&root);
+            let d = auto_drainer(
+                &root,
+                &url,
+                &keys,
+                &guard,
+                vec![(id, "tarn".into())],
+                vec![],
+                vec![(id, claim_now(&root, id))],
+                queue.clone(),
+                alerts.clone(),
+            );
+            assert!(queue.offer(&root.join("state"), &keys, id));
+            d.drain_all().await;
+            assert!(!crate::sealed::uploads(&dir, &keys, id));
+            assert_eq!(opt_in_mails(&alerts, &sent).await, 0, "not after one try");
+            if heals {
+                *guard.fail.lock().unwrap() = None;
+                d.drain_all().await;
+                assert!(crate::sealed::uploads(&dir, &keys, id), "the second try");
+                assert_eq!(opt_in_mails(&alerts, &sent).await, 0, "healed: no mail");
+            } else {
+                for _ in 1..crate::sealed::auto::TRIES_IN_RUN {
+                    d.drain_all().await;
+                }
+                assert!(!crate::sealed::uploads(&dir, &keys, id));
+                assert_eq!(
+                    opt_in_mails(&alerts, &sent).await,
+                    1,
+                    "once, at the last try"
+                );
+                let chain_reads = guard
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|c| *c == "chain")
+                    .count();
+                assert_eq!(chain_reads, crate::sealed::auto::TRIES_IN_RUN as usize);
+                // Given up for this run: no more tries
+                d.drain_all().await;
+                assert_eq!(opt_in_mails(&alerts, &sent).await, 1);
+            }
+        }
+    }
+
+    /// A refusal that won't pass by itself (another chain on Agora) is
+    /// reported at once and not tried again in the run; a transient one
+    /// still waiting when the run finishes gets its last try then, and is
+    /// reported if it fails.
+    #[tokio::test]
+    async fn a_refusal_is_reported_at_once_and_the_finish_gives_the_last_try() {
+        // Another chain on Agora
+        let root = crate::sealed::TestDir::new("drain-auto-refused");
+        let (id, keys, _) = yes_agent(&root).await;
+        let (other, _, other_dir) = crate::sealed::check::tests::enrolled(&root).await;
+        let foreign = crate::sealed::check::local_entries(&AgentSeal::new(&other_dir, other))
+            .await
+            .unwrap();
+        let (url, _) = rejecting().await;
+        let guard = Arc::new(crate::sealed::api::fake::guarded(&root));
+        *guard.chain.lock().unwrap() = Ok(foreign);
+        let queue = Arc::new(crate::sealed::auto::OptInQueue::default());
+        let (alerts, sent) = recorder(&root);
+        let d = auto_drainer(
+            &root,
+            &url,
+            &keys,
+            &guard,
+            vec![(id, "tarn".into())],
+            vec![],
+            vec![(id, claim_now(&root, id))],
+            queue.clone(),
+            alerts.clone(),
+        );
+        assert!(queue.offer(&root.join("state"), &keys, id));
+        d.drain_all().await;
+        assert_eq!(opt_in_mails(&alerts, &sent).await, 1);
+        d.drain_all().await;
+        let reads = guard.calls.lock().unwrap().len();
+        assert_eq!(
+            reads,
+            1,
+            "not tried again: {:?}",
+            guard.calls.lock().unwrap()
+        );
+        // Transient, then the run finishes
+        let root = crate::sealed::TestDir::new("drain-auto-finish");
+        let (id, keys, dir) = yes_agent(&root).await;
+        let guard = Arc::new(crate::sealed::api::fake::guarded(&root));
+        *guard.fail.lock().unwrap() = Some("state_keys");
+        *guard.fail_message.lock().unwrap() = Some("HTTP 503 Service Unavailable: busy".into());
+        let queue = Arc::new(crate::sealed::auto::OptInQueue::default());
+        let (alerts, sent) = recorder(&root);
+        let d = Arc::new(auto_drainer(
+            &root,
+            &url,
+            &keys,
+            &guard,
+            vec![(id, "tarn".into())],
+            vec![],
+            vec![(id, claim_now(&root, id))],
+            queue.clone(),
+            alerts.clone(),
+        ));
+        assert!(queue.offer(&root.join("state"), &keys, id));
+        d.drain_all().await;
+        assert_eq!(opt_in_mails(&alerts, &sent).await, 0);
+        let task = d.spawn();
+        d.finish(task).await;
+        assert_eq!(
+            opt_in_mails(&alerts, &sent).await,
+            1,
+            "reported at the finish"
+        );
+        assert!(!crate::sealed::uploads(&dir, &keys, id));
+    }
+
+    /// A held agent is not opted in (m11), and an agent whose yes no longer
+    /// stands when the pass comes is left without a write: no
+    /// `receipts.json` (the baseline comes after the check).
+    #[tokio::test]
+    async fn a_held_or_no_longer_waiting_agent_is_not_opted_in() {
+        let root = crate::sealed::TestDir::new("drain-auto-held");
+        let (id, keys, dir) = yes_agent(&root).await;
+        let (url, hits) = rejecting().await;
+        let guard = Arc::new(crate::sealed::api::fake::guarded(&root));
+        let queue = Arc::new(crate::sealed::auto::OptInQueue::default());
+        let d = auto_drainer(
+            &root,
+            &url,
+            &keys,
+            &guard,
+            vec![(id, "tarn".into())],
+            vec![id],
+            vec![(id, claim_now(&root, id))],
+            queue.clone(),
+            Alerter::off(),
+        );
+        assert!(queue.offer(&root.join("state"), &keys, id));
+        d.drain_all().await;
+        assert!(
+            guard.calls.lock().unwrap().is_empty(),
+            "held: nothing asked"
+        );
+        assert!(!crate::sealed::uploads(&dir, &keys, id));
+        drop(d);
+        // Not held, but its answer changed before the pass
+        let queue = Arc::new(crate::sealed::auto::OptInQueue::default());
+        let d = auto_drainer(
+            &root,
+            &url,
+            &keys,
+            &guard,
+            vec![(id, "tarn".into())],
+            vec![],
+            vec![(id, claim_now(&root, id))],
+            queue.clone(),
+            Alerter::off(),
+        );
+        assert!(queue.offer(&root.join("state"), &keys, id));
+        std::fs::write(
+            dir.join(agora_agentkit::state::storage::SEALED_DIR)
+                .join(crate::sealed::stop::STOPPED),
+            br#"{"at": "2026-12-03T09:00:00Z", "note": "n"}"#,
+        )
+        .unwrap();
+        d.drain_all().await;
+        assert!(guard.calls.lock().unwrap().is_empty(), "nothing asked");
+        assert!(
+            !dir.join(agora_agentkit::state::storage::SEALED_DIR)
+                .join("receipts.json")
+                .exists()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// The opted-in agent is drained by the opt-in step itself (m16): here
+    /// it isn't among the pass's agents, and its versions still reach
+    /// Agora at once.
+    #[tokio::test]
+    async fn an_opted_in_agent_is_drained_at_once() {
+        let root = crate::sealed::TestDir::new("drain-auto-at-once");
+        let (id, keys, dir) = yes_agent(&root).await;
+        let (url, hits) = rejecting().await;
+        let guard = Arc::new(crate::sealed::api::fake::guarded(&root));
+        let queue = Arc::new(crate::sealed::auto::OptInQueue::default());
+        let d = auto_drainer(
+            &root,
+            &url,
+            &keys,
+            &guard,
+            vec![],
+            vec![],
+            vec![(id, claim_now(&root, id))],
+            queue.clone(),
+            Alerter::off(),
+        );
+        assert!(queue.offer(&root.join("state"), &keys, id));
+        d.drain_all().await;
+        assert!(crate::sealed::uploads(&dir, &keys, id));
+        assert!(
+            hits.load(Ordering::SeqCst) > 0,
+            "drained by the opt-in step"
+        );
+    }
+
+    /// A queued opt-in wakes the running drainer (m17): it is made within
+    /// moments, not at the next interval (a minute).
+    #[tokio::test]
+    async fn a_queued_opt_in_wakes_the_drainer() {
+        let root = crate::sealed::TestDir::new("drain-auto-wake");
+        let (id, keys, dir) = yes_agent(&root).await;
+        let (url, _) = rejecting().await;
+        let guard = Arc::new(crate::sealed::api::fake::guarded(&root));
+        let queue = Arc::new(crate::sealed::auto::OptInQueue::default());
+        let d = Arc::new(auto_drainer(
+            &root,
+            &url,
+            &keys,
+            &guard,
+            vec![(id, "tarn".into())],
+            vec![],
+            vec![(id, claim_now(&root, id))],
+            queue.clone(),
+            Alerter::off(),
+        ));
+        let task = d.spawn();
+        // Let the task reach its wait first
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(queue.offer(&root.join("state"), &keys, id));
+        let woke = tokio::time::timeout(Duration::from_secs(20), async {
+            while !crate::sealed::uploads(&dir, &keys, id) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(woke.is_ok(), "not woken: it would wait for the interval");
+        assert!(INTERVAL > Duration::from_secs(20));
+        d.finish(task).await;
     }
 
     /// A 422 holds the agent for the run, alerted: no retry loop.

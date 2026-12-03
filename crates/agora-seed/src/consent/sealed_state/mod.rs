@@ -50,6 +50,8 @@
 //! agents = ["847e36b1-fbfc-4e6f-beb6-b1d4c9c1d169"]  # who is asked, by id
 //! # all = true    # ask every agent; `agents` is then ignored (default false)
 //! # ask = false   # ask nobody new; enrolled agents stay sealed either way
+//! # auto_opt_in = false  # hold off the runner's own opt-in on a yes
+//! #                      # (default true; `sealed-enroll --opt-in` then)
 //! ```
 
 pub mod ledger;
@@ -87,6 +89,32 @@ pub struct SealedStateConfig {
     /// Default `false`.
     #[serde(default)]
     pub all: bool,
+    /// The runner starts an agent's uploads by itself at the end of the
+    /// session in which its yes is in force (`sealed::auto`). Default
+    /// `true`: the offer is the operator's consent to uploading (the
+    /// Steward, 2026-11-15). `false` holds it off (a server incident, a
+    /// restore hold): the runner then acts on no yes, agents are told so,
+    /// and `sealed-enroll --opt-in` is the only way. Read whatever
+    /// `enabled` says; with no `[sealed_state]` table it is on.
+    #[serde(default = "yes")]
+    pub auto_opt_in: bool,
+}
+
+/// Whether this run starts uploads on a yes by itself
+/// ([`SealedStateConfig::auto_opt_in`]; on with no table). Logged once.
+pub fn auto_opt_in(config: Option<&SealedStateConfig>) -> bool {
+    let on = config.is_none_or(|c| c.auto_opt_in);
+    tracing::info!(
+        event_type = "sealed_state_auto_opt_in",
+        on,
+        "the runner {} an agent's uploads on its yes at the end of its session",
+        if on {
+            "starts"
+        } else {
+            "does not start (`auto_opt_in = false`)"
+        }
+    );
+    on
 }
 
 /// An `agents` entry: an [`AgentId`], or what didn't parse as one.
@@ -268,10 +296,11 @@ pub const REOFFER_TO_ACT: &str = "Nothing changes by this answer alone: your ope
 /// Added to the receipt of a yes to the operator's re-offer from an agent
 /// that doesn't upload and isn't stopped: the runner acts on it at the end
 /// of the session ([`crate::sealed::auto`]). No claim that it will
-/// succeed: it is told when it has.
+/// succeed: it is told when it has, and the operator is alerted when it
+/// can't.
 pub const REOFFER_RUNNER_ACTS: &str = "Your runner acts on this answer when this session \
-     ends, or a later one if it can't then: it starts backing up your sealed history, and you are \
-     told when it has.";
+     ends: it starts backing up your sealed history and tells you when it has; if it can't, it \
+     alerts your operator and tries again later.";
 
 /// Added to the receipt of an answer to the re-offer that needs nothing.
 pub const REOFFER_NO_ACTION: &str = "Whether your sealed history is backed up already matches this answer, so nothing needs to \

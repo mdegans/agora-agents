@@ -8,40 +8,60 @@
 //! the next drain uploads.
 //!
 //! **When.** At the end of every session that completed and saved
-//! (agentkit's `on_saved`, after the session's own notices are set aside),
+//! (agentkit's `on_saved`, after the session's own notice is set aside),
 //! the agent is offered to this process's [`OptInQueue`] if
-//! [`awaits_opt_in`] says its uploads may start: a yes in force, no
-//! re-offer waiting, not uploading, not stopped. So the session that
-//! recorded a yes starts it, and an agent whose yes is in force but not
-//! acted on (an opt-in that failed, a crash between the answer and the
-//! opt-in, a session that ended failed) is picked up at the end of its next
-//! session: no manual run, and at most one attempt a session.
+//! [`awaits_runner_opt_in`] says the runner may start its uploads: a yes
+//! in force, no re-offer waiting, not uploading, not stopped (either copy),
+//! no uploading marker in doubt, never forgotten and put back. So the
+//! session that recorded a yes starts it, and an agent whose yes is in
+//! force but not acted on (an opt-in that failed, a crash between the
+//! answer and the opt-in, a session that ended failed) is picked up at the
+//! end of its next complete session, with no manual run.
 //!
 //! **Who.** The drainer, which serializes it with the drains
-//! (`sealed::drain`): it takes the queue at its next pass, and opts in only
-//! an agent whose session lock this process holds (the one whose session
-//! just ended), through [`Enroller::opt_in_holding`] with that lock: the
-//! same steps and refusals as the operator's command, under the upload
-//! guard's hold, with no runner stop. Another runner can't act on the agent
-//! meanwhile (it can't take the lock), and `sealed-enroll` can't run beside
-//! a runner at all. Then it drains the agent at once.
+//! (`sealed::drain`): it takes the queue one agent at a time before each
+//! pass, and opts in only an agent whose session lock this process holds
+//! (the one whose session just ended), through
+//! [`Enroller::opt_in_holding`] with that lock: the same steps and
+//! refusals as the operator's command, under the upload guard's hold, with
+//! no runner stop, and the doubt and forget checks again under the
+//! marker's lock. Another runner can't act on the agent meanwhile (it
+//! can't take the lock), and `sealed-enroll` can't run beside a runner at
+//! all. Then it drains the agent at once.
 //!
-//! **On anything else** (a refusal, a skip, an error) the agent is left as
-//! it is, the session's outcome and its saved state are what they were, and
-//! the operator is alerted ([`AlertKind::SealedStateAutoOptInFailed`],
-//! batched and rate-limited per agent like every alert), with the
-//! fallback: `sealed-enroll --opt-in --agent <id> --yes`, with the runner
-//! stopped. The runner tries again at the end of the agent's next session,
-//! never more often: sessions are hours to days apart, and every failure
-//! is told.
+//! **On a failure.** One that may pass by itself (Agora unreachable, a
+//! 5xx: [`Skip::transient`]) is tried again at the drainer's next passes
+//! of the same run, up to [`TRIES_IN_RUN`] in all and once more at the
+//! run's finish; any other, or the last try, is reported once
+//! ([`report_left`], [`AlertKind::SealedStateAutoOptInFailed`], batched and
+//! rate-limited per agent), saying the agent's state as read after the
+//! failure, with the fallback: `sealed-enroll --opt-in --agent <id> --yes`,
+//! with the runner stopped. The agent's next session's end tries again. Up
+//! to the key record's post nothing has changed; after it, Agora holds the
+//! record (a retry posts no second one); once the marker is set the opt-in
+//! has happened, and nothing after it is reported as its failure. The
+//! notice written just before the marker is shown only once the marker
+//! stands (`notice::Notice::waits`). A successful opt-in mails nobody
+//! (`sealed_auto_opted_in` is logged).
+//!
+//! **Held off** with `[sealed_state] auto_opt_in = false`
+//! (`consent::sealed_state::auto_opt_in`): no queue, so no session's end
+//! queues anything and the drainer opts nobody in; the runner then behaves
+//! as before it could, agents are told their operator acts, and
+//! `sealed-enroll --opt-in` is the only way. With it on, the offer is the
+//! operator's consent (the Steward, 2026-11-15), and `sealed-stop` can't
+//! pre-empt an agent whose yes waits (a stop needs an uploading marker):
+//! switching this off is how to hold it.
 //!
 //! **What it never does**: start an upload on anything but a yes in force
 //! (no answer, a `decline`, an answer given with no question open, a yes
-//! with a re-offer waiting, a stopped agent: [`awaits_opt_in`], checked
-//! again by `opt_in` under its locks), chain an agent (`sealed-enroll`'s,
-//! with the runner stopped), or act on a `decline` from an agent already
-//! uploading: that stays the operator's (`sealed-stop --note`), who is
-//! alerted when the agent answers (`consent::agent::answers`).
+//! with a re-offer waiting, a stopped agent: checked again by `opt_in`
+//! under its locks), settle an uploading marker in doubt or mark an agent
+//! forgotten and put back (the operator's, `sealed-enroll --opt-in`),
+//! chain an agent (`sealed-enroll`'s, with the runner stopped), or act on
+//! a `decline` from an agent already uploading: that stays the operator's
+//! (`sealed-stop --note`), who is alerted when the agent answers
+//! (`consent::agent::answers`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -51,42 +71,81 @@ use agora_agentkit::ids::AgentId;
 
 use super::KeyStore;
 use super::api::{SealedApi, UploadGate, UploadGuard};
-use super::enroll::{Enroller, OptedIn, Skip, awaits_opt_in};
+use super::enroll::{Enroller, OptedIn, Skip, awaits_runner_opt_in};
 use super::notice::OptInBy;
 use super::session::SessionLock;
 use crate::alerts::{Alert, AlertKind, Alerter};
 
 /// The agents whose sessions ended in this process with their uploads
-/// waiting to start ([`awaits_opt_in`]): filled at each session's end,
-/// taken by the drainer.
+/// waiting to start ([`awaits_runner_opt_in`]): filled at each session's
+/// end, taken one at a time by the drainer.
 #[derive(Debug, Default)]
 pub struct OptInQueue {
     pending: Mutex<BTreeSet<AgentId>>,
     wake: tokio::sync::Notify,
+    /// Tests: whether the agent's notice file was there at each offer
+    /// (the session's own notice is set aside first).
+    #[cfg(test)]
+    pub notice_at_offer: Mutex<Vec<bool>>,
 }
 
 impl OptInQueue {
-    /// At the end of `id`'s session (its state saved): queued if its
-    /// uploads may start now ([`awaits_opt_in`]), and the drainer woken.
-    /// `true` if queued.
+    /// At the end of `id`'s session (its state saved): queued if the
+    /// runner may start its uploads now ([`awaits_runner_opt_in`]), and the
+    /// drainer woken. `true` if queued.
     pub fn offer(&self, state_dir: &Path, keys: &KeyStore, id: AgentId) -> bool {
-        if !awaits_opt_in(state_dir, keys, id) {
-            return false;
-        }
-        self.pending
+        #[cfg(test)]
+        self.notice_at_offer
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id);
+            .push(
+                state_dir
+                    .join(id.to_string())
+                    .join(agora_agentkit::state::storage::SEALED_DIR)
+                    .join("notice.json")
+                    .exists(),
+            );
+        if !awaits_runner_opt_in(state_dir, keys, id) {
+            return false;
+        }
+        self.push(id);
         tracing::info!(
             event_type = "sealed_auto_opt_in_queued",
             agent_id = %id,
             "the agent's yes is in force and its uploads haven't started: the runner starts them now"
         );
-        self.wake.notify_one();
         true
     }
 
+    /// Queue `id` (again), and wake the drainer.
+    pub fn push(&self, id: AgentId) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id);
+        self.wake.notify_one();
+    }
+
+    /// Queue `id` again for the drainer's next pass, without waking it:
+    /// a retry waits for a pass that comes anyway.
+    pub fn requeue(&self, id: AgentId) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id);
+    }
+
+    /// The next agent queued, taken off the queue: one at a time, so an
+    /// opt-in that panics leaves the rest queued for the next pass.
+    pub fn pop(&self) -> Option<AgentId> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_first()
+    }
+
     /// Everything queued, emptied.
+    #[cfg(test)]
     pub fn take(&self) -> BTreeSet<AgentId> {
         std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -135,25 +194,47 @@ pub struct AutoOptIn {
     pub keys: KeyStore,
 }
 
+impl AutoOptIn {
+    /// The drainer's side of the consent runtime's queue (the one every
+    /// session's end fills, [`crate::consent::ConsentRuntime::sealed_opt_in`]),
+    /// so the two can't be wired to different queues. `None` when the
+    /// automatic opt-in is held off: the drainer then opts nobody in.
+    pub fn of(rt: &crate::consent::ConsentRuntime, step: Arc<dyn OptInStep>) -> Option<Self> {
+        Some(Self {
+            step,
+            queue: rt.sealed_opt_in.clone()?,
+            state_dir: rt.state_dir.clone(),
+            keys: rt.key_store.clone(),
+        })
+    }
+}
+
+/// How many times one run tries an opt-in that failed in a way that may
+/// pass by itself ([`Skip::transient`]: Agora unreachable, or a 5xx),
+/// the first included, a drainer pass apart.
+pub const TRIES_IN_RUN: u32 = 3;
+
 /// What one attempt came to.
 #[derive(Debug)]
 pub enum Attempt {
-    /// Its uploads may not start now ([`awaits_opt_in`], read again):
-    /// nothing done, nothing alerted (a `decline`, no answer, a re-offer
-    /// waiting, stopped, or already uploading since it was queued).
+    /// The runner may not start its uploads now ([`awaits_runner_opt_in`],
+    /// read again): nothing done, nothing alerted (a `decline`, no answer,
+    /// a re-offer waiting, stopped, already uploading, or left to the
+    /// operator since it was queued).
     NotWaiting,
     /// Opted in: marked uploading, its key record on Agora. The caller
     /// drains it.
     OptedIn(OptedIn),
-    /// `opt_in` refused or failed: the agent left as it is, the operator
-    /// alerted.
+    /// `opt_in` refused or failed. The caller retries a transient failure
+    /// or reports it ([`report_left`]).
     Left(Skip),
 }
 
 /// Opt `id` in under `session` (its session lock, which the caller holds),
-/// if its uploads may start now: the one attempt a session's end makes. A
-/// refusal or failure is logged and alerted, never returned as an error:
-/// nothing about the session depends on it.
+/// if the runner may start its uploads now. A refusal or failure is logged
+/// and returned, never alerted here: the caller decides whether this run
+/// tries again ([`TRIES_IN_RUN`]) or reports it ([`report_left`]). Nothing
+/// about the session depends on it.
 pub async fn attempt(
     step: &dyn OptInStep,
     state_dir: &Path,
@@ -161,13 +242,12 @@ pub async fn attempt(
     id: AgentId,
     name: &str,
     session: &SessionLock,
-    alerts: &Alerter,
 ) -> Attempt {
-    if !awaits_opt_in(state_dir, keys, id) {
+    if !awaits_runner_opt_in(state_dir, keys, id) {
         tracing::info!(
             event_type = "sealed_auto_opt_in_not_waiting",
             agent_id = %id,
-            "queued, but its uploads may no longer start (answer, stop or marker changed): nothing done"
+            "queued, but the runner may no longer start its uploads (answer, stop or marker changed): nothing done"
         );
         return Attempt::NotWaiting;
     }
@@ -186,39 +266,79 @@ pub async fn attempt(
             Attempt::OptedIn(opted)
         }
         Err(skip) => {
-            tracing::error!(
-                event_type = "sealed_auto_opt_in_failed",
+            tracing::warn!(
+                event_type = "sealed_auto_opt_in_attempt_failed",
                 agent = %name,
                 agent_id = %id,
                 reason = skip.as_str(),
-                error = %skip,
-                "the runner could not start the agent's uploads on its yes; nothing changed, the operator is alerted"
+                transient = skip.transient(),
+                error = %format!("{skip:#}"),
+                "an opt-in by the runner failed"
             );
-            alerts.notify(alert(id, name, &skip));
             Attempt::Left(skip)
         }
     }
 }
 
-/// The operator's mail for an opt-in the runner couldn't make.
-pub fn alert(id: AgentId, name: &str, skip: &Skip) -> Alert {
-    Alert::new(
-        AlertKind::SealedStateAutoOptInFailed,
-        format!(
-            "{name}: its yes to backing up its sealed history on Agora could not be acted on: \
-             nothing was changed"
-        ),
+/// The fallback the operator runs, for `id`.
+pub fn fallback(id: AgentId) -> String {
+    format!(
+        "agora-seed sealed-enroll --opt-in --agent {id} --yes (with the runner stopped); the \
+         runner also tries again at the end of the agent's next session"
     )
-    .agent(name, id)
-    .detail("reason", skip.as_str())
-    .detail("error", format!("{skip:#}"))
-    .detail(
-        "fallback",
+}
+
+/// An opt-in the runner gives up on for this run, after `tries`: logged
+/// with the fallback, and alerted once. What the alert says of the agent is
+/// read now, after the failure: whether it uploads (a failure can come
+/// after its key record was posted, and a cut after its marker was set).
+pub fn report_left(
+    state_dir: &Path,
+    keys: &KeyStore,
+    id: AgentId,
+    name: &str,
+    skip: &Skip,
+    tries: u32,
+    alerts: &Alerter,
+) {
+    let uploading = super::uploads(&state_dir.join(id.to_string()), keys, id);
+    tracing::error!(
+        event_type = "sealed_auto_opt_in_failed",
+        agent = %name,
+        agent_id = %id,
+        reason = skip.as_str(),
+        error = %format!("{skip:#}"),
+        tries,
+        uploading,
+        fallback = %fallback(id),
+        "the runner could not start the agent's uploads on its yes; the operator is alerted"
+    );
+    alerts.notify(alert(id, name, skip, uploading, tries));
+}
+
+/// The operator's mail for an opt-in the runner couldn't make. Says the
+/// agent's state as read after the failure, never "nothing changed": its
+/// key record may be on Agora.
+pub fn alert(id: AgentId, name: &str, skip: &Skip, uploading: bool, tries: u32) -> Alert {
+    let summary = if uploading {
         format!(
-            "agora-seed sealed-enroll --opt-in --agent {id} --yes (with the runner stopped); \
-             the runner also tries again at the end of the agent's next session"
-        ),
-    )
+            "{name}: the runner's opt-in ended in an error after the agent was marked uploading: \
+             it uploads now"
+        )
+    } else {
+        format!(
+            "{name}: its yes to backing up its sealed history on Agora could not be acted on: it \
+             is not uploading, and nothing of its chain was sent (its state key record may have \
+             been, if the failure came after its post; a retry posts no second one)"
+        )
+    };
+    Alert::new(AlertKind::SealedStateAutoOptInFailed, summary)
+        .agent(name, id)
+        .detail("reason", skip.as_str())
+        .detail("error", format!("{skip:#}"))
+        .detail("uploading", uploading)
+        .detail("tries", tries)
+        .detail("fallback", fallback(id))
 }
 
 #[cfg(test)]

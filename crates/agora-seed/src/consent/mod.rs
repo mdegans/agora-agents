@@ -325,8 +325,14 @@ impl ConsentRuntime {
     /// At the end of each session that saved, offer the agent to `queue`,
     /// for the runner to start its uploads if its yes is in force and they
     /// haven't started ([`crate::sealed::auto`]).
-    pub fn with_sealed_opt_in(mut self, queue: Arc<crate::sealed::auto::OptInQueue>) -> Self {
-        self.sealed_opt_in = Some(queue);
+    /// `None`: the automatic opt-in is held off
+    /// ([`sealed_state::SealedStateConfig::auto_opt_in`]): no session's
+    /// end queues anything, and agents are told their operator acts.
+    pub fn with_sealed_opt_in(
+        mut self,
+        queue: Option<Arc<crate::sealed::auto::OptInQueue>>,
+    ) -> Self {
+        self.sealed_opt_in = queue;
         self
     }
 }

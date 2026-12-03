@@ -225,9 +225,17 @@ where
         // Who acts: the runner, on a yes it can start at the session's
         // end (`sealed::auto`); the operator, on a stop to resume or one to
         // make. `runner` is the runner's
+        // A marker in doubt is the operator's to settle, never the
+        // runner's: an opt-in by hand does it
+        let in_doubt = matches!(
+            crate::sealed::uploading::state(&dir, &keys, id),
+            crate::sealed::uploading::Marker::Contradictory(_)
+                | crate::sealed::uploading::Marker::Unreadable(_)
+        );
+        let runner_acts = self.runner_acts();
         let (act, runner) = match (yes, marked, stopped) {
             _ if !reoffered => (None, false),
-            (true, false, false) => (
+            (true, false, false) if runner_acts => (
                 Some(format!(
                     "none needed: the runner starts its uploads at the end of this session \
                      (`sealed_state_auto_opt_in_failed` if it can't; then `agora-seed \
@@ -235,8 +243,21 @@ where
                 )),
                 true,
             ),
+            (true, false, false) => (
+                Some(format!(
+                    "agora-seed sealed-enroll --opt-in --agent {id} --yes"
+                )),
+                false,
+            ),
             (true, _, true) => (
                 Some(format!("agora-seed sealed-enroll --resume --agent {id}")),
+                false,
+            ),
+            (true, true, false) if in_doubt => (
+                Some(format!(
+                    "agora-seed sealed-enroll --opt-in --agent {id} --yes (its uploading marker \
+                     is in doubt: the opt-in settles it)"
+                )),
                 false,
             ),
             (false, true, false) => (

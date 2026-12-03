@@ -281,6 +281,10 @@ pub enum Skip {
     NotOptedIn(crate::consent::sealed_state::ledger::NotNow),
     #[error("its uploads are stopped; `sealed-enroll --agent <id>` resumes them")]
     Stopped,
+    /// The runner leaves it to the operator ([`left_to_operator`]): only
+    /// `sealed-enroll --opt-in` acts on it.
+    #[error("left to the operator: {0}; `sealed-enroll --opt-in --agent <id> --yes` acts on it")]
+    LeftToOperator(&'static str),
     /// Another process holds the agent (an operator's command; a runner's
     /// session in a dry run): not chained this time, a rerun chains it.
     #[error("held by another process; run `sealed-enroll` again when it has finished")]
@@ -298,6 +302,22 @@ pub enum Skip {
 }
 
 impl Skip {
+    /// A failure that may pass by itself: Agora couldn't be reached, or
+    /// answered 5xx (agentkit's client: `http: …`, `HTTP 5xx: …`). The
+    /// runner tries such an opt-in again later in the same run
+    /// (`sealed::auto`); a refusal that won't change by itself isn't.
+    pub fn transient(&self) -> bool {
+        let Self::Failed(e) = self else {
+            return false;
+        };
+        let root = e.root_cause().to_string();
+        root.starts_with("http: ")
+            || root
+                .strip_prefix("HTTP ")
+                .and_then(|r| r.get(..3))
+                .is_some_and(|c| c.starts_with('5') && c.bytes().all(|b| b.is_ascii_digit()))
+    }
+
     /// A short name for the count table and the structured events.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -306,6 +326,7 @@ impl Skip {
             Self::NotChained => "not_chained",
             Self::NotOptedIn(_) => "not_opted_in",
             Self::Stopped => "stopped",
+            Self::LeftToOperator(_) => "left_to_operator",
             Self::Busy => "busy",
             Self::Cannot { class, .. } => class.as_str(),
             Self::Failed(_) => "failed",
@@ -725,11 +746,10 @@ fn resuming_path(agent_dir: &Path) -> PathBuf {
 /// Whether the agent's uploads may start now: a yes in force in its
 /// sealed-state ledger with no re-offer waiting ([`SealLedger::in_force`]),
 /// not uploading yet (no uploading marker, or one in doubt), and not
-/// stopped (either copy of the stop marker): chained or not. The one
-/// reading behind `sealed-enroll --opt-in`'s list ([`Enroller::opted_in`])
-/// and the runner's opt-in at a session's end (`sealed::auto`), so the
-/// operator's dry run lists exactly the agents the runner would act on.
-/// [`Enroller::opt_in`] checks each of these again under its locks.
+/// stopped (either copy of the stop marker): chained or not. What
+/// `sealed-enroll --opt-in` lists ([`Enroller::opted_in`]); the runner acts
+/// on fewer ([`awaits_runner_opt_in`]). [`Enroller::opt_in`] checks each of
+/// these again under its locks.
 pub fn awaits_opt_in(state_dir: &Path, keys: &KeyStore, id: AgentId) -> bool {
     let dir = state_dir.join(id.to_string());
     if super::stop::is_stopped(&dir) || super::stop::durable(keys, id).map_or(true, |d| d.is_some())
@@ -745,10 +765,44 @@ pub fn awaits_opt_in(state_dir: &Path, keys: &KeyStore, id: AgentId) -> bool {
     match SealLedger::load_blocking(&dir) {
         Ok(l) => l.in_force().starts_uploads().is_ok(),
         Err(e) => {
-            tracing::warn!(agent_id = %id, error = %e, "sealed-state ledger unreadable; not opted in");
+            tracing::warn!(
+                event_type = "sealed_state_ledger_unreadable",
+                agent_id = %id,
+                error = %e,
+                "sealed-state ledger unreadable; not opted in"
+            );
             false
         }
     }
+}
+
+/// Why the runner leaves a waiting yes to the operator, if it does: an
+/// uploading marker in doubt (contradictory or unreadable: settling it is
+/// the operator's, as `sealed_state_uploading_in_doubt` says), or an agent
+/// forgotten and put back (`sealed-forget` set its markers aside so that
+/// only an explicit opt-in marks it again), or one whose forget record
+/// can't be read. `None`: the runner may act on its yes.
+pub fn left_to_operator(state_dir: &Path, keys: &KeyStore, id: AgentId) -> Option<&'static str> {
+    let dir = state_dir.join(id.to_string());
+    match super::uploading::state(&dir, keys, id) {
+        super::uploading::Marker::Absent | super::uploading::Marker::Uploading(_) => {}
+        super::uploading::Marker::Contradictory(_) | super::uploading::Marker::Unreadable(_) => {
+            return Some("its uploading marker is in doubt");
+        }
+    }
+    match super::uploading::forgotten_at(keys, id) {
+        Ok(None) => None,
+        Ok(Some(_)) => Some("it was forgotten (`sealed-forget`) and put back"),
+        Err(_) => Some("its forget record can't be read"),
+    }
+}
+
+/// What the runner acts on at the end of a session (`sealed::auto`):
+/// [`awaits_opt_in`], with no uploading marker at all (not one in doubt)
+/// and never forgotten ([`left_to_operator`]). The rest stay the operator's
+/// (`sealed-enroll --opt-in`).
+pub fn awaits_runner_opt_in(state_dir: &Path, keys: &KeyStore, id: AgentId) -> bool {
+    awaits_opt_in(state_dir, keys, id) && left_to_operator(state_dir, keys, id).is_none()
 }
 
 impl Enroller {
@@ -1644,10 +1698,17 @@ impl Enroller {
             .keys
             .signing(id)
             .context("the agent has no signing key")?;
+        // The runner never settles doubt nor marks a forgotten agent: the
+        // operator's command does (read again here, under the marker lock)
+        if by == super::notice::OptInBy::Runner
+            && let Some(why) = left_to_operator(&self.state_dir, &self.keys, id)
+        {
+            return Err(Skip::LeftToOperator(why));
+        }
         match uploading::state(&agent_dir, &self.keys, id) {
             Marker::Uploading(_) => {
                 drop(marker_lock);
-                let held_by_agora = self.file_as_sent(guard, &seal, id, &signing).await?;
+                let held_by_agora = self.file_as_sent_or_log(guard, &seal, id, &signing).await;
                 return Ok(OptedIn {
                     already: true,
                     held_by_agora,
@@ -1799,8 +1860,10 @@ impl Enroller {
         .context("marking it uploading")?;
         drop(marker_lock);
         drop(hold);
+        // From here the opt-in has happened: it is marked uploading, and
+        // nothing after this undoes it or is reported as its failure
         super::crash::point("opt_in:marked")?;
-        let held_by_agora = self.file_as_sent(guard, &seal, id, &signing).await?;
+        let held_by_agora = self.file_as_sent_or_log(guard, &seal, id, &signing).await;
         tracing::warn!(
             event_type = "sealed_opted_in",
             agent_id = %id,
@@ -1817,6 +1880,35 @@ impl Enroller {
                 .filter(|e| e.entry.kind == agora_agentkit::enums::StateEntryKind::Snapshot)
                 .count(),
         })
+    }
+
+    /// [`Self::file_as_sent`] after the agent is marked uploading: a
+    /// failure is logged with its fields and counts as nothing filed (the
+    /// drain sends those entries, and Agora takes an entry it holds), never
+    /// as the opt-in's failure, which has happened.
+    async fn file_as_sent_or_log<A, E>(
+        &self,
+        guard: &UploadGuard<A, E>,
+        seal: &AgentSeal,
+        id: AgentId,
+        signing: &agora_agentkit::crypto::SigningKey,
+    ) -> usize
+    where
+        A: SealedApi,
+        E: super::api::UploadGate,
+    {
+        match self.file_as_sent(guard, seal, id, signing).await {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(
+                    event_type = "sealed_opt_in_filing_failed",
+                    agent_id = %id,
+                    error = %format!("{e:#}"),
+                    "opted in; the entries Agora already holds couldn't be filed as sent: the drain sends them"
+                );
+                0
+            }
+        }
     }
 
     /// The outbox entries Agora already holds (the same entry hash), filed

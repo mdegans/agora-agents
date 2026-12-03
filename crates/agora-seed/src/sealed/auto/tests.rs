@@ -143,6 +143,24 @@ fn files(root: &Path, id: AgentId) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
+/// One try, as the drainer's last one makes it: [`super::attempt`], and a
+/// failure reported ([`report_left`]) to `alerts`.
+async fn attempt(
+    step: &dyn OptInStep,
+    state_dir: &Path,
+    keys: &KeyStore,
+    id: AgentId,
+    name: &str,
+    session: &SessionLock,
+    alerts: &Alerter,
+) -> Attempt {
+    let out = super::attempt(step, state_dir, keys, id, name, session).await;
+    if let Attempt::Left(skip) = &out {
+        report_left(state_dir, keys, id, name, skip, 1, alerts);
+    }
+    out
+}
+
 fn recorder(root: &Path) -> (Alerter, crate::alerts::testing::Recorder) {
     let sent = crate::alerts::testing::Recorder::default();
     (crate::alerts::testing::recording(root, &sent), sent)
@@ -228,6 +246,7 @@ async fn every_refusal_leaves_the_agent_as_it_is_and_alerts() {
         "post_fails",
         "rotating",
         "wrong_lock",
+        "notice_fails",
     ] {
         let root = crate::sealed::TestDir::new(&format!("auto-refused-{case}"));
         let (id, keys, dir) = agent(&root, &["a", "b"]).await;
@@ -254,6 +273,13 @@ async fn every_refusal_leaves_the_agent_as_it_is_and_alerts() {
             }
             _ => {}
         }
+        // The notice can't be written (its directory read-only): the
+        // opt-in stops there, before the marker, never silently on
+        let read_only = |mode| {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir.join(SEALED_DIR), std::fs::Permissions::from_mode(mode))
+                .unwrap()
+        };
         let other = AgentId::new();
         std::fs::create_dir_all(root.join("state").join(other.to_string())).unwrap();
         let lock = if case == "wrong_lock" {
@@ -263,7 +289,10 @@ async fn every_refusal_leaves_the_agent_as_it_is_and_alerts() {
         };
         let before = files(&root, id);
         let (alerts, sent) = recorder(&root);
-        let skip = match attempt(
+        if case == "notice_fails" {
+            read_only(0o500);
+        }
+        let out = attempt(
             &step,
             &root.join("state"),
             &keys,
@@ -272,12 +301,22 @@ async fn every_refusal_leaves_the_agent_as_it_is_and_alerts() {
             &lock,
             &alerts,
         )
-        .await
-        {
+        .await;
+        if case == "notice_fails" {
+            read_only(0o700);
+        }
+        let skip = match out {
             Attempt::Left(skip) => skip,
             other => panic!("{case}: {other:?}"),
         };
-        assert_eq!(files(&root, id), before, "{case}: {skip:#}");
+        if case == "notice_fails" {
+            assert!(
+                format!("{skip:#}").contains("writing the notice"),
+                "{skip:#}"
+            );
+        } else {
+            assert_eq!(files(&root, id), before, "{case}: {skip:#}");
+        }
         assert!(!crate::sealed::uploads(&dir, &keys, id), "{case}");
         assert!(
             guard
@@ -285,7 +324,7 @@ async fn every_refusal_leaves_the_agent_as_it_is_and_alerts() {
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|c| c != "post_state_key" || case == "post_fails"),
+                .all(|c| c != "post_state_key" || case == "post_fails" || case == "notice_fails"),
             "{case}: no key record posted"
         );
         let mails = mails(&alerts, &sent).await;
@@ -295,12 +334,17 @@ async fn every_refusal_leaves_the_agent_as_it_is_and_alerts() {
                 && mails[0].contains(&format!(
                     "agora-seed sealed-enroll --opt-in --agent {id} --yes"
                 ))
-                && mails[0].contains(skip.as_str()),
+                && mails[0].contains(skip.as_str())
+                && mails[0].contains("it is not uploading")
+                && !mails[0].contains("nothing was changed"),
             "{case}: {}",
             mails[0]
         );
         // Still waiting: the next session's end tries again
-        assert!(awaits_opt_in(&root.join("state"), &keys, id), "{case}");
+        assert!(
+            awaits_runner_opt_in(&root.join("state"), &keys, id),
+            "{case}"
+        );
     }
 }
 
@@ -399,7 +443,10 @@ async fn nothing_starts_against_the_agents_answer() {
         assert!(guard.calls.lock().unwrap().is_empty(), "{case}: no call");
         assert!(mails(&alerts, &sent).await.is_empty(), "{case}");
         assert!(!crate::sealed::uploads(&dir, &keys, id), "{case}");
-        assert!(!awaits_opt_in(&root.join("state"), &keys, id), "{case}");
+        assert!(
+            !awaits_runner_opt_in(&root.join("state"), &keys, id),
+            "{case}"
+        );
     }
 }
 
@@ -516,7 +563,7 @@ async fn an_opt_in_cut_short_is_finished_by_the_next_session_or_the_operator() {
         }
         assert!(crate::sealed::uploads(&dir, &keys, id), "{point}");
         assert_eq!(guard.keys.lock().unwrap().len(), 1, "{point}: one record");
-        assert!(!awaits_opt_in(&root.join("state"), &keys, id));
+        assert!(!awaits_runner_opt_in(&root.join("state"), &keys, id));
     }
 }
 
@@ -653,4 +700,275 @@ async fn the_sessions_state_is_the_same_whether_or_not_the_opt_in_succeeds() {
         v
     };
     assert_eq!(memory(&dir), memory(&dir_b));
+}
+
+/// Write a stop record by hand (its local copy, its secrets copy, or a
+/// secrets copy that doesn't parse), for an agent with no uploading
+/// marker: each condition of the runner's check alone.
+fn stop_file(path: &Path, body: &[u8]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, body).unwrap();
+}
+
+const STOP: &[u8] = br#"{"at": "2026-12-03T09:00:00Z", "note": "n"}"#;
+
+/// Each condition of the runner's check (`awaits_runner_opt_in`), alone,
+/// on an agent whose yes is otherwise in force and acted on: the local
+/// stop, the secrets copy of the stop, a secrets copy that can't be read,
+/// an unreadable ledger, a marker in doubt, an agent forgotten and put
+/// back. Each refuses the runner (not queued, nothing asked), and the
+/// unaltered agent is queued.
+#[tokio::test]
+async fn each_condition_of_the_runners_check_refuses_alone() {
+    for case in [
+        "none",
+        "local_stop",
+        "durable_stop",
+        "durable_unreadable",
+        "ledger_unreadable",
+        "in_doubt",
+        "forgotten",
+    ] {
+        let root = crate::sealed::TestDir::new(&format!("auto-cond-{case}"));
+        let (id, keys, dir, e) = chained(&root).await;
+        record(&dir, answered(SealChoice::Private));
+        match case {
+            "none" => {}
+            "local_stop" => stop_file(
+                &dir.join(SEALED_DIR).join(crate::sealed::stop::STOPPED),
+                STOP,
+            ),
+            "durable_stop" => {
+                stop_file(&keys.agent_dir(id).join(crate::sealed::stop::DURABLE), STOP)
+            }
+            "durable_unreadable" => {
+                stop_file(&keys.agent_dir(id).join(crate::sealed::stop::DURABLE), b"{")
+            }
+            "ledger_unreadable" => std::fs::write(SealLedger::path(&dir), b"{ not json").unwrap(),
+            "in_doubt" => {
+                // Opted in by the operator, then one copy of its marker lost
+                e.opt_in(&fake::guarded(&root), id).await.unwrap();
+                std::fs::remove_file(keys.agent_dir(id).join(crate::sealed::uploading::DURABLE))
+                    .unwrap();
+                assert!(matches!(
+                    crate::sealed::uploading::state(&dir, &keys, id),
+                    crate::sealed::uploading::Marker::Contradictory(_)
+                ));
+            }
+            "forgotten" => {
+                // Forgotten while its state was away, then put back
+                let away = root.join("away");
+                std::fs::rename(&dir, &away).unwrap();
+                crate::sealed::forget::forget(&root.join("state"), &keys, id, "it left")
+                    .await
+                    .unwrap();
+                std::fs::rename(&away, &dir).unwrap();
+                assert!(
+                    crate::sealed::uploading::forgotten_at(&keys, id)
+                        .unwrap()
+                        .is_some()
+                );
+            }
+            _ => unreachable!(),
+        }
+        let expect = case == "none";
+        assert_eq!(
+            awaits_runner_opt_in(&root.join("state"), &keys, id),
+            expect,
+            "{case}"
+        );
+        let queue = OptInQueue::default();
+        assert_eq!(
+            queue.offer(&root.join("state"), &keys, id),
+            expect,
+            "{case}"
+        );
+        if !expect {
+            let (step, guard) = step(&root, &keys);
+            let lock = session(&root, id);
+            let (alerts, sent) = recorder(&root);
+            assert!(
+                matches!(
+                    attempt(
+                        &step,
+                        &root.join("state"),
+                        &keys,
+                        id,
+                        "tarn",
+                        &lock,
+                        &alerts
+                    )
+                    .await,
+                    Attempt::NotWaiting
+                ),
+                "{case}"
+            );
+            assert!(guard.calls.lock().unwrap().is_empty(), "{case}: no call");
+            assert!(
+                mails(&alerts, &sent).await.is_empty(),
+                "{case}: nothing to alert"
+            );
+        }
+    }
+}
+
+/// A marker in doubt and a forgotten agent stay the operator's even past
+/// the check: `opt_in_holding` refuses them for the runner under its
+/// lock (`left_to_operator`), sends nothing, and the operator's command
+/// still settles the doubt on the agent's yes.
+#[tokio::test]
+async fn the_runner_never_settles_doubt_but_the_operator_still_does() {
+    let root = crate::sealed::TestDir::new("auto-doubt");
+    let (id, keys, dir, e) = chained(&root).await;
+    record(&dir, answered(SealChoice::Private));
+    let (step, guard) = step(&root, &keys);
+    e.opt_in(&guard, id).await.unwrap();
+    std::fs::remove_file(keys.agent_dir(id).join(crate::sealed::uploading::DURABLE)).unwrap();
+    assert!(
+        !crate::sealed::uploads(&dir, &keys, id),
+        "in doubt: fails closed"
+    );
+    let calls = guard.calls.lock().unwrap().len();
+    {
+        let lock = session(&root, id);
+        let skip = step.opt_in(id, &lock).await.unwrap_err();
+        assert!(matches!(skip, Skip::LeftToOperator(_)), "{skip:?}");
+        assert!(!skip.transient());
+    }
+    assert_eq!(guard.calls.lock().unwrap().len(), calls, "nothing asked");
+    assert!(!crate::sealed::uploads(&dir, &keys, id), "still in doubt");
+    // The operator's command, on the agent's yes, settles it
+    assert!(crate::sealed::enroll::awaits_opt_in(
+        &root.join("state"),
+        &keys,
+        id
+    ));
+    e.opt_in(&guard, id).await.unwrap();
+    assert!(crate::sealed::uploads(&dir, &keys, id));
+}
+
+/// What a cut opt-in leaves, at each point: what the operator is told
+/// (read after the failure, never "nothing was changed"), and what the
+/// agent reads at its next session. After the post and after the notice
+/// it doesn't upload and is told nothing of a backup (the notice written
+/// before the marker waits until the marker stands); after the marker it
+/// uploads, and its notice says so.
+#[tokio::test]
+async fn a_cut_opt_in_tells_the_operator_and_the_agent_only_what_is_true() {
+    for point in ["opt_in:posted", "opt_in:noticed", "opt_in:marked"] {
+        let root = crate::sealed::TestDir::new("auto-cut-told");
+        let (id, keys, dir, _) = chained(&root).await;
+        record(&dir, answered(SealChoice::Private));
+        let (step, _) = step(&root, &keys);
+        let (alerts, sent) = recorder(&root);
+        {
+            let lock = session(&root, id);
+            crate::sealed::crash::at(point);
+            assert!(matches!(
+                attempt(
+                    &step,
+                    &root.join("state"),
+                    &keys,
+                    id,
+                    "tarn",
+                    &lock,
+                    &alerts
+                )
+                .await,
+                Attempt::Left(Skip::Failed(_))
+            ));
+        }
+        let uploading = crate::sealed::uploads(&dir, &keys, id);
+        assert_eq!(uploading, point == "opt_in:marked", "{point}");
+        let mails = mails(&alerts, &sent).await;
+        assert_eq!(mails.len(), 1, "{point}: {mails:?}");
+        assert!(
+            !mails[0].contains("nothing was changed"),
+            "{point}: {}",
+            mails[0]
+        );
+        assert!(
+            mails[0].contains(if uploading {
+                "it uploads now"
+            } else {
+                "it is not uploading"
+            }),
+            "{point}: {}",
+            mails[0]
+        );
+        // What its next session's start check seats
+        let hash = crate::sealed::check::tests::local_hash(&root, id).await;
+        let seat = match crate::sealed::check::check(
+            &dir,
+            id,
+            &hash,
+            Default::default(),
+            &keys,
+            &fake::FakeApi::new(),
+        )
+        .await
+        {
+            crate::sealed::check::Outcome::Run { seat, .. } => seat.join("\n"),
+            other => panic!("{point}: {other:?}"),
+        };
+        let started = "started backing up your sealed history on Agora";
+        assert_eq!(seat.contains(started), uploading, "{point}: {seat}");
+        if point == "opt_in:noticed" {
+            // Written, and waiting for its marker
+            let n = crate::sealed::notice::Notice::load(&dir).unwrap().unwrap();
+            assert!(n.waits(&dir, &keys, id));
+        }
+    }
+}
+
+/// Once the agent is marked uploading the opt-in has happened: a failure
+/// to file what Agora already holds (here its second chain read) is
+/// logged, not reported, and the drain sends those entries.
+#[tokio::test]
+async fn a_failure_after_the_marker_is_not_the_opt_ins() {
+    let root = crate::sealed::TestDir::new("auto-after-marker");
+    let (id, keys, dir, _) = chained(&root).await;
+    record(&dir, answered(SealChoice::Private));
+    let (step, guard) = step(&root, &keys);
+    *guard.fail.lock().unwrap() = Some("chain");
+    *guard.fail_nth.lock().unwrap() = Some(2);
+    let lock = session(&root, id);
+    let (alerts, sent) = recorder(&root);
+    let opted = match attempt(
+        &step,
+        &root.join("state"),
+        &keys,
+        id,
+        "tarn",
+        &lock,
+        &alerts,
+    )
+    .await
+    {
+        Attempt::OptedIn(o) => o,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(opted.held_by_agora, 0);
+    assert!(crate::sealed::uploads(&dir, &keys, id));
+    assert!(mails(&alerts, &sent).await.is_empty());
+}
+
+/// What may pass by itself and what won't: Agora unreachable or a 5xx is
+/// transient; a refusal (another chain, a rotation, a stop, a 4xx) is not.
+#[test]
+fn only_an_unreachable_agora_or_a_5xx_is_transient() {
+    let failed = |root: &str| {
+        Skip::Failed(
+            anyhow::Error::msg(root.to_string()).context("reading the agent's chain on Agora"),
+        )
+    };
+    assert!(failed("http: error sending request for url").transient());
+    assert!(failed("HTTP 503 Service Unavailable: busy").transient());
+    assert!(failed("HTTP 502 Bad Gateway: x").transient());
+    assert!(!failed("HTTP 409 Conflict: x").transient());
+    assert!(!failed("HTTP 5xx: x").transient());
+    assert!(!failed("chain refused").transient());
+    assert!(!Skip::Stopped.transient());
+    assert!(!Skip::LeftToOperator("x").transient());
+    assert!(!Skip::Busy.transient());
 }
