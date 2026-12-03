@@ -1621,6 +1621,10 @@ impl Enroller {
         A: SealedApi,
         E: super::api::UploadGate,
     {
+        // What refuses it whoever holds it, said before the lock is tried
+        // (as before the runner could opt in): a refusal names its reason,
+        // not a busy agent. Each is checked again under the locks
+        self.refused_unlocked(id).await?;
         // The agent's session lock for the whole opt-in, whatever its
         // session journal says (`session::take_idle`'s reasoning): the lock
         // alone shows no session is live, and a journal an interrupted
@@ -1636,6 +1640,47 @@ impl Enroller {
             })?;
         self.opt_in_holding(guard, id, &session, super::notice::OptInBy::Operator)
             .await
+    }
+
+    /// The refusals of [`Self::opt_in_holding`] that need no lock: not
+    /// chained, stopped, not a yes the operator may act on, a key rotation
+    /// in progress. Read only; the opt-in checks each again under its
+    /// locks.
+    async fn refused_unlocked(&self, id: AgentId) -> Result<(), Skip> {
+        let agent_dir = self.state_dir.join(id.to_string());
+        if !AgentSeal::new(&agent_dir, id)
+            .is_enrolled()
+            .await
+            .context("reading the enrolment marker")?
+        {
+            return Err(Skip::NotChained);
+        }
+        if super::stop::is_stopped(&agent_dir)
+            || super::stop::durable(&self.keys, id).map_or(true, |d| d.is_some())
+        {
+            return Err(Skip::Stopped);
+        }
+        SealLedger::load(&agent_dir)
+            .await
+            .context("sealed-state ledger unreadable")?
+            .in_force()
+            .starts_uploads()
+            .map_err(Skip::NotOptedIn)?;
+        if !matches!(
+            super::uploading::state(&agent_dir, &self.keys, id),
+            super::uploading::Marker::Uploading(_)
+        ) && self
+            .keys
+            .next_secrets(id)
+            .context("reading secrets.next.json")?
+            .is_some()
+        {
+            return Err(Skip::Failed(anyhow::anyhow!(
+                "a key rotation is in progress (secrets.next.json): finish it (`rotate-keys`) \
+                 first; nothing was sent"
+            )));
+        }
+        Ok(())
     }
 
     /// [`Self::opt_in`], by a caller that holds the agent's session lock
