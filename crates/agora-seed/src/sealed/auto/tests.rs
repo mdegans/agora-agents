@@ -83,10 +83,29 @@ fn step(
 }
 
 /// The session lock, as the runner holds it from routing to the run's end.
+/// Tried for a moment: a lock this test just let go can still be held by a
+/// child another test thread forked (a `flock` lives with its open file
+/// description, which a fork shares until the child's exec closes it).
 fn session(root: &Path, id: AgentId) -> SessionLock {
-    match claim(&root.join("state"), id).unwrap() {
-        Claim::Run(lock) => lock,
-        Claim::Busy => panic!("free"),
+    for _ in 0..200 {
+        if let Claim::Run(lock) = claim(&root.join("state"), id).unwrap() {
+            return lock;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the session lock of {id} stayed held");
+}
+
+/// `from` copied to `to`, files and permissions, in this process.
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&src, &dst);
+        } else {
+            std::fs::copy(&src, &dst).unwrap();
+        }
     }
 }
 
@@ -565,14 +584,11 @@ async fn the_sessions_state_is_the_same_whether_or_not_the_opt_in_succeeds() {
     let (id, keys, dir, _) = chained(&a).await;
     record(&dir, answered(SealChoice::Private));
     let b = crate::sealed::TestDir::new("auto-same-b");
-    let copied = std::process::Command::new("cp")
-        .arg("-a")
-        .arg(a.join("state"))
-        .arg(a.join("secrets"))
-        .arg(b.path())
-        .status()
-        .unwrap();
-    assert!(copied.success());
+    // Copied in this process: a child (`cp`) would hold, from its fork to
+    // its exec, every lock another test thread has open
+    for tree in ["state", "secrets"] {
+        copy_tree(&a.join(tree), &b.join(tree));
+    }
     let keys_b = KeyStore::new(b.join("secrets"));
     let dir_b = b.join("state").join(id.to_string());
     let read = |dir: &Path| {

@@ -1015,11 +1015,20 @@ mod tests {
                 keys: keys.clone(),
             })
         };
-        // Another runner holds the agent's lock: this one never opts it in
-        let other_runner = match crate::sealed::session::claim(&root.join("state"), id).unwrap() {
-            crate::sealed::session::Claim::Run(lock) => lock,
-            crate::sealed::session::Claim::Busy => panic!("free"),
-        };
+        // Another runner holds the agent's lock: this one never opts it in.
+        // Tried for a moment: the chaining just let it go, and a child
+        // another test thread forked may hold it until its exec
+        let other_runner = (0..200)
+            .find_map(
+                |_| match crate::sealed::session::claim(&root.join("state"), id).unwrap() {
+                    crate::sealed::session::Claim::Run(lock) => Some(lock),
+                    crate::sealed::session::Claim::Busy => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        None
+                    }
+                },
+            )
+            .expect("the lock comes free");
         let queue = Arc::new(OptInQueue::default());
         assert!(queue.offer(&root.join("state"), &keys, id));
         make(vec![], queue.clone()).drain_all().await;
