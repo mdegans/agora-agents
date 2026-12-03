@@ -706,6 +706,7 @@ pub(crate) mod tests {
                 note_dropped: None,
                 apply_failed: None,
             },
+            operator_acts: None,
         });
         l.save(dir).await.unwrap();
     }
@@ -1453,6 +1454,7 @@ pub(crate) mod tests {
                 note_dropped: None,
                 apply_failed: None,
             },
+            operator_acts: None,
         });
         l.save(&dir).await.unwrap();
         assert_eq!(l.choice(), Some(SealChoice::Publish));

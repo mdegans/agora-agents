@@ -193,6 +193,11 @@ pub enum AlertKind {
     /// force, at the end of its session (`sealed::auto`): nothing changed;
     /// tried again at its next session's end.
     SealedStateAutoOptInFailed,
+    /// An agent finished a session with its yes in force and its uploads
+    /// not started, and the runner leaves it to the operator: the automatic
+    /// opt-in is off, its marker is in doubt, or it was forgotten and put
+    /// back (`sealed::auto`). The agent was told its operator acts.
+    SealedStateYesWaitsForOperator,
     /// Agents whose uploading marker is contradictory or unreadable after
     /// the start's repair pass: treated as not uploading. One summary a run.
     SealedStateUploadingInDoubt,
@@ -263,7 +268,7 @@ pub enum AlertKind {
 
 impl AlertKind {
     /// Every configurable kind: the default for `[alerts] events`.
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 43] = [
         Self::GovernanceLogRefused,
         Self::ConstitutionRefused,
         Self::ModelReviewNoAnswer,
@@ -291,6 +296,7 @@ impl AlertKind {
         Self::SealedStateKeysWithoutState,
         Self::SealedStateAnsweredAgain,
         Self::SealedStateAutoOptInFailed,
+        Self::SealedStateYesWaitsForOperator,
         Self::SealedStateUploadingInDoubt,
         Self::SealedStateUntrustedKey,
         Self::SealedStateUnchainedAgents,
@@ -351,6 +357,7 @@ impl AlertKind {
             Self::SealedStateKeysWithoutState => "sealed_state_keys_without_state",
             Self::SealedStateAnsweredAgain => "sealed_state_answered_again",
             Self::SealedStateAutoOptInFailed => "sealed_state_auto_opt_in_failed",
+            Self::SealedStateYesWaitsForOperator => "sealed_state_yes_waits_for_operator",
             Self::SealedStateUploadingInDoubt => "sealed_state_uploading_in_doubt",
             Self::SealedStateUntrustedKey => "sealed_state_untrusted_key",
             Self::SealedStateUnchainedAgents => "sealed_state_unchained_agents",
@@ -685,7 +692,23 @@ impl AlertKind {
                  next session. To do it now, stop the runner and run the \
                  `fallback` command; `sealed-enroll --opt-in` without `--yes` \
                  lists every agent waiting. `auto_opt_in = false` under \
-                 `[sealed_state]` holds the runner's own opt-in off."
+                 `[sealed_state]` holds the runner's own opt-in off; \
+                 `enabled = false` does not (it stops the asking only)."
+            }
+            Self::SealedStateYesWaitsForOperator => {
+                "An agent finished a session with its yes to backing up its \
+                 sealed history in force and its uploads not started, and the \
+                 runner leaves it to you (`why` below): its automatic opt-in \
+                 is off (`auto_opt_in = false` under `[sealed_state]`; \
+                 `enabled = false` does not turn it off), its uploading \
+                 marker is in doubt, or it was forgotten (`sealed-forget`) and \
+                 put back, or its forget record can't be read. The agent was \
+                 told its operator has to act. Run the `command` below with \
+                 the runner stopped (`sealed-enroll --opt-in` without `--yes` \
+                 lists every agent waiting), or re-open the question if the \
+                 yes is no longer what it wants. Sent again at most once per \
+                 rate-limit interval for the agent, at the end of its \
+                 sessions, until acted on."
             }
             Self::SealedStateUploadingInDoubt => {
                 "The uploading marker of each agent below \

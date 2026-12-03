@@ -187,6 +187,13 @@ pub struct SealAsk {
     /// Answers it took, the usable one included.
     pub attempts: u32,
     pub outcome: SealOutcome,
+    /// Which wording of what a yes does the agent was shown (since v12):
+    /// `true`, that its operator acts on it (v11's sentence: the automatic
+    /// opt-in off, or the agent stopped, in doubt or forgotten); `false`,
+    /// that its runner does (`sealed::auto`). Absent before v12, and in
+    /// asks recorded otherwise. An older runner drops it on its next save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_acts: Option<bool>,
 }
 
 /// What came of it.
@@ -449,8 +456,8 @@ impl SealLedger {
                 // The runner's to act on (`sealed::auto`), and it hasn't
                 format!(
                     "{ACK_REOFFER} {}. Nothing has changed yet: your runner starts backing up \
-                     your sealed history when one of your sessions ends, and has not yet (when it \
-                     can't, it alerts your operator); you are told when it has. {ask}",
+                     your sealed history when one of your sessions ends, and has not yet; it \
+                     tries again later, and you are told when it has. {ask}",
                     choice.as_str()
                 )
             } else {
@@ -490,8 +497,8 @@ impl SealLedger {
             // The runner's to act on (`sealed::auto`), and it hasn't
             choice => format!(
                 "{ACK} {}. Your sealed history is not being backed up yet: your runner starts \
-                 backing it up when one of your sessions ends, and has not yet (when it can't, it \
-                 alerts your operator); you are told when it has. {ask}",
+                 backing it up when one of your sessions ends, and has not yet; it tries again \
+                 later, and you are told when it has. {ask}",
                 choice.as_str()
             ),
         })
@@ -581,6 +588,7 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
             note_dropped: None,
             apply_failed: None,
         },
+        operator_acts: None,
     };
     let mut out = Vec::new();
     for choice in SealChoice::ALL {
@@ -670,6 +678,7 @@ mod tests {
             constrained: true,
             attempts: 1,
             outcome,
+            operator_acts: None,
         }
     }
 
@@ -746,9 +755,8 @@ mod tests {
             l.ack_line(false, false, true).unwrap(),
             "Your answer on backing up your sealed history on Agora is on file: publish. Your \
              sealed history is not being backed up yet: your runner starts backing it up when one \
-             of your sessions ends, and has not yet (when it can't, it alerts your operator); you \
-             are told when it has. You can tell your operator (the `send_message` tool, to \
-             `operator`)."
+             of your sessions ends, and has not yet; it tries again later, and you are told when \
+             it has. You can tell your operator (the `send_message` tool, to `operator`)."
         );
         // The operator to act (switched off, in doubt, forgotten): v11's
         // line, word for word

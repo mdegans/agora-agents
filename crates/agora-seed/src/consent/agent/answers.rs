@@ -328,6 +328,22 @@ where
         }
     }
 
+    /// The ask just recorded says which wording of a yes's effect the
+    /// agent was shown (`SealAsk::operator_acts`), so an audit can tell the
+    /// runner's sentence from v11's under one `offer_version`.
+    pub(super) fn note_sealed_wording(&mut self) {
+        let shown = self.sealed_operator_acts;
+        if let Some(ask) = self
+            .sealed
+            .ledger
+            .as_mut()
+            .and_then(|l| l.asks.last_mut())
+            .filter(|a| a.operator_acts.is_none())
+        {
+            ask.operator_acts = shown;
+        }
+    }
+
     /// The mail for an API refusal, with no content.
     pub(super) fn refusal_alert(
         &self,
@@ -720,6 +736,7 @@ impl Offering for OfferQuestion<SealChoice, 3> {
     ) {
         let answered = matches!(outcome, SealOutcome::Answered { .. });
         l.record(SealAsk {
+            operator_acts: None,
             at,
             offer_version: sealed_state::prompt::OFFER_VERSION,
             model,
@@ -1439,7 +1456,9 @@ where
         reply: Reply<SealChoice>,
         asked: &Asked,
     ) -> Result<Next, Rejection<A::Error>> {
-        self.answer_noted(ask, reply, asked)
+        let next = self.answer_noted(ask, reply, asked);
+        self.note_sealed_wording();
+        next
     }
 
     async fn unanswered(
@@ -1448,10 +1467,14 @@ where
         why: Unanswered,
         asked: &Asked,
     ) -> Result<Next, A::Error> {
-        Ok(self.unanswered_offer(ask, why, asked).await)
+        let next = self.unanswered_offer(ask, why, asked).await;
+        self.note_sealed_wording();
+        Ok(next)
     }
 
     fn seated(&mut self, ask: &SealQuestion, _: Mark) {
+        // Who the text it reads says acts on a yes, for its ask's record
+        self.sealed_operator_acts = Some(self.sealed_asked().operator_acts);
         let order = offer::names(&ask.order);
         self.log_seated(
             OfferKind::SealedState,

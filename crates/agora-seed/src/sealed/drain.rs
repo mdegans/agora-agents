@@ -150,6 +150,11 @@ pub struct Drainer {
     tries: Mutex<HashMap<AgentId, u32>>,
     /// [`Self::finish`] began: a failed opt-in is reported, not retried.
     finishing: std::sync::atomic::AtomicBool,
+    /// When each opt-in to retry may be tried again: [`INTERVAL`] after its
+    /// last try, so the tries of one run can't all fall inside one server
+    /// restart (a commit wakes a pass at any moment). [`Self::finish`]
+    /// makes the last try at once.
+    next_try: Mutex<HashMap<AgentId, Instant>>,
     /// To tell an agent that uploads ([`super::uploads`]) before taking its
     /// lock: one that doesn't has nothing to drain. `None`: every agent not
     /// owned is locked for its drain.
@@ -185,6 +190,7 @@ impl Drainer {
             auto: None,
             tries: Mutex::new(HashMap::new()),
             finishing: std::sync::atomic::AtomicBool::new(false),
+            next_try: Mutex::new(HashMap::new()),
             keys: None,
             last: Mutex::new(HashMap::new()),
             unhealable_alerted: Mutex::new(HashMap::new()),
@@ -402,6 +408,20 @@ impl Drainer {
                 );
                 continue;
             }
+            let finishing = self.finishing.load(std::sync::atomic::Ordering::SeqCst);
+            // A retry not yet due waits for a later pass; the finish tries
+            // it at once
+            if !finishing
+                && self
+                    .next_try
+                    .lock()
+                    .expect("next_try lock")
+                    .get(&id)
+                    .is_some_and(|at| Instant::now() < *at)
+            {
+                retry.push(id);
+                continue;
+            }
             let dir = self.state_dir.join(id.to_string());
             if !super::enroll::awaits_runner_opt_in(&auto.state_dir, &auto.keys, id) {
                 tracing::info!(
@@ -442,8 +462,11 @@ impl Drainer {
                         *n += 1;
                         *n
                     };
-                    let finishing = self.finishing.load(std::sync::atomic::Ordering::SeqCst);
                     if skip.transient() && tries < super::auto::TRIES_IN_RUN && !finishing {
+                        self.next_try
+                            .lock()
+                            .expect("next_try lock")
+                            .insert(id, Instant::now() + INTERVAL);
                         retry.push(id);
                     } else {
                         self.tries.lock().expect("tries lock").remove(&id);
@@ -482,6 +505,15 @@ impl Drainer {
         // wake, the interval, or the finish)
         for id in retry {
             auto.queue.requeue(id);
+        }
+    }
+
+    /// Tests: every retry's due time `by` earlier, as if that much time
+    /// had passed (no real sleeping).
+    #[cfg(test)]
+    fn age_retries(&self, by: Duration) {
+        for at in self.next_try.lock().expect("next_try lock").values_mut() {
+            *at = at.checked_sub(by).expect("an instant that far back");
         }
     }
 
@@ -1032,6 +1064,7 @@ mod tests {
                 note_dropped: None,
                 apply_failed: None,
             },
+            operator_acts: None,
         });
         std::fs::write(
             <crate::consent::sealed_state::ledger::SealLedger as crate::consent::offer::Stored>::path(&dir),
@@ -1126,6 +1159,7 @@ mod tests {
                 note_dropped: None,
                 apply_failed: None,
             },
+            operator_acts: None,
         });
         std::fs::write(
             <ledger::SealLedger as crate::consent::offer::Stored>::path(&dir),
@@ -1235,9 +1269,25 @@ mod tests {
                 alerts.clone(),
             );
             assert!(queue.offer(&root.join("state"), &keys, id));
+            let tries = || {
+                guard
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|c| *c == "chain")
+                    .count()
+            };
             d.drain_all().await;
             assert!(!crate::sealed::uploads(&dir, &keys, id));
             assert_eq!(opt_in_mails(&alerts, &sent).await, 0, "not after one try");
+            // A pass before the gap (a commit's wake): not tried yet
+            d.drain_all().await;
+            assert_eq!(tries(), 1, "no second try inside the interval");
+            d.age_retries(INTERVAL - Duration::from_secs(1));
+            d.drain_all().await;
+            assert_eq!(tries(), 1, "a second short of the interval");
+            d.age_retries(Duration::from_secs(1));
             if heals {
                 *guard.fail.lock().unwrap() = None;
                 d.drain_all().await;
@@ -1246,6 +1296,7 @@ mod tests {
             } else {
                 for _ in 1..crate::sealed::auto::TRIES_IN_RUN {
                     d.drain_all().await;
+                    d.age_retries(INTERVAL);
                 }
                 assert!(!crate::sealed::uploads(&dir, &keys, id));
                 assert_eq!(
@@ -1330,8 +1381,20 @@ mod tests {
         assert!(queue.offer(&root.join("state"), &keys, id));
         d.drain_all().await;
         assert_eq!(opt_in_mails(&alerts, &sent).await, 0);
-        let task = d.spawn();
-        d.finish(task).await;
+        // The finish, inside the retry's gap and with tries left: its last
+        // try is made at once, and its failure reported, not requeued (n07)
+        let reads = || {
+            guard
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| *c == "state_keys")
+                .count()
+        };
+        assert_eq!(reads(), 1);
+        d.finish(tokio::spawn(async {})).await;
+        assert_eq!(reads(), 2, "tried at the finish, without waiting");
         assert_eq!(
             opt_in_mails(&alerts, &sent).await,
             1,

@@ -296,11 +296,12 @@ pub const REOFFER_TO_ACT: &str = "Nothing changes by this answer alone: your ope
 /// Added to the receipt of a yes to the operator's re-offer from an agent
 /// that doesn't upload and isn't stopped: the runner acts on it at the end
 /// of the session ([`crate::sealed::auto`]). No claim that it will
-/// succeed: it is told when it has, and the operator is alerted when it
-/// can't.
+/// succeed: it is told when it has; when it can't, the runner tries again
+/// and the agent can tell its operator. No claim that the operator was
+/// alerted: an alert may not be sent at all.
 pub const REOFFER_RUNNER_ACTS: &str = "Your runner acts on this answer when this session \
-     ends: it starts backing up your sealed history and tells you when it has; if it can't, it \
-     alerts your operator and tries again later.";
+     ends: it starts backing up your sealed history and tells you when it has. If it can't, it \
+     tries again later; you can tell your operator (the `send_message` tool, to `operator`).";
 
 /// Added to the receipt of an answer to the re-offer that needs nothing.
 pub const REOFFER_NO_ACTION: &str = "Whether your sealed history is backed up already matches this answer, so nothing needs to \

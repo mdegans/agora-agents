@@ -155,15 +155,18 @@ pub use crate::consent::offer::MEMORY_NOTE_MAX_CHARS;
 ///   will do: that is the operator's own to make, outside this text.
 /// - v12 (2026-12-03, the Steward's decision of 2026-11-15): a yes is acted
 ///   on by the runner, not the operator, when the session ends
-///   (`sealed::auto`): [`RUNNER_ACTS`], which also says that the operator
-///   is alerted when the runner can't and that it tries again (the
-///   Steward's in-run retry, 2026-12-03). Where the runner leaves a yes to
+///   (`sealed::auto`): [`RUNNER_ACTS`], which also says that it tries
+///   again when it can't (the Steward's in-run retry, 2026-12-03; not that
+///   the operator is alerted, which an alert not sent would make false) and
+///   that a `decline`, or a yes after the backup was stopped, waits for the
+///   operator (the second review). Where the runner leaves a yes to
 ///   the operator (the automatic opt-in switched off in `[sealed_state]`,
 ///   a stopped agent, an uploading marker in doubt, an agent forgotten and
 ///   put back: [`Asked::operator_acts`]) the offer says what v11 said,
-///   word for word ([`OPERATOR_ACTS`]). A changed answer takes the
-///   operator's act only for a `decline` when the runner acts on a yes.
-///   The re-offer's frame follows the same split.
+///   word for word ([`OPERATOR_ACTS`]). The re-offer's frame follows the
+///   same split; where the runner can't act it says how to reach the
+///   operator. Which wording each agent was shown is recorded with its ask
+///   (`SealAsk::operator_acts`).
 pub const OFFER_VERSION: u32 = 12;
 
 /// The agent's answer on the wire: the shape most offers share.
@@ -364,8 +367,8 @@ pub fn reoffer_line(
             format!(
                 "your sealed history is not being backed up on Agora now. A yes (`publish` or \
                  `private`) has your runner start backing it up{again} when this session ends \
-                 (if it can't, it alerts your operator and tries again later); `decline` keeps \
-                 things as they are"
+                 (if it can't, it tries again later, and you can tell your operator: the \
+                 `send_message` tool, to `operator`); `decline` keeps things as they are"
             )
         }
     };
@@ -406,8 +409,9 @@ pub fn reoffer(
 /// session ([`crate::sealed::auto`]); when it can't, the operator is
 /// alerted and it tries again (in the run, then at each later session's
 /// end).
-pub const RUNNER_ACTS: &str = "Your runner acts on a yes when this session ends and tells you \
-     when it has; if it can't, it alerts your operator and tries again later.";
+pub const RUNNER_ACTS: &str = "Your runner acts on a yes after this session and tells you; if it \
+     can't, it tries again later. A `decline`, or a yes after your backup was stopped, waits for \
+     your operator.";
 
 /// What the offer says of a yes where the operator acts on it
 /// ([`Asked::operator_acts`]): v11's sentence, word for word.
@@ -454,10 +458,8 @@ pub fn offer(order: [SealChoice; 3], asked: Asked) -> Content {
     let (acted, change) = if asked.operator_acts {
         (OPERATOR_ACTS, " and acting on your new answer")
     } else {
-        (
-            RUNNER_ACTS,
-            ", and for a `decline`, your operator acting on it",
-        )
+        // What waits for the operator is said with the runner's act
+        (RUNNER_ACTS, "")
     };
     let marked = if asked.before == Before::Marked {
         format!("\n\n{MARKED_NOTE}")
@@ -759,9 +761,8 @@ mod tests {
                  tool.",
                 // The binding, and how to ask
                 "Your answer stands: changing it later, either way, takes your operator \
-                 re-opening this question (ask with the `send_message` tool, to `operator`), and \
-                 for a `decline`, your operator acting on it. Nothing obliges your operator to \
-                 re-open it when you ask.",
+                 re-opening this question (ask with the `send_message` tool, to `operator`). \
+                 Nothing obliges your operator to re-open it when you ask.",
                 // v12: the runner acts on a yes (`sealed::auto`)
                 RUNNER_ACTS,
                 "If your answer can't be read, the question comes back at a later session, a \
@@ -1067,9 +1068,9 @@ mod tests {
              re-opened this question, with this note: \"It asked me by DM.\". Your answer on file \
              is `decline`, and your sealed history is not being backed up on Agora now. A yes \
              (`publish` or `private`) has your runner start backing it up when this session \
-             ends (if it can't, it alerts your operator and tries again later); `decline` keeps \
-             things as they are. You are told what was done. The question follows, as it now \
-             stands."
+             ends (if it can't, it tries again later, and you can tell your operator: the \
+             `send_message` tool, to `operator`); `decline` keeps things as they are. You are \
+             told what was done. The question follows, as it now stands."
         );
         // The operator acts (stopped, in doubt, forgotten, or the automatic
         // opt-in switched off): v11's frame, word for word

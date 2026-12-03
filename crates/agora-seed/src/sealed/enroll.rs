@@ -2289,6 +2289,7 @@ pub(crate) mod tests {
                 note_dropped: None,
                 apply_failed: None,
             },
+            operator_acts: None,
         });
         std::fs::write(SealLedger::path(dir), serde_json::to_vec(&l).unwrap()).unwrap();
     }

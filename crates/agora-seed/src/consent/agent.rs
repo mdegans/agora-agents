@@ -439,6 +439,9 @@ pub struct ConsentAgent<A> {
     /// The verdict told that enrolment kept the memory ids: marked told
     /// after the save.
     memory_ids_note: bool,
+    /// Who the sealed-state question seated this session said acts on a
+    /// yes (`Asked::operator_acts`): recorded with its ask in the ledger.
+    sealed_operator_acts: Option<bool>,
     /// The closing questions have been put (or there were none): the inner
     /// session's next `Done` is its epilogue's.
     closed: bool,
@@ -1392,7 +1395,7 @@ where
     /// What the offer may say of this agent ([`sealed_state::prompt::Asked`]):
     /// what its files show of uploads before, and what a yes would upload
     /// of a chain never uploaded. Agora is not asked.
-    fn sealed_asked(&self) -> sealed_state::prompt::Asked {
+    pub(super) fn sealed_asked(&self) -> sealed_state::prompt::Asked {
         use crate::sealed::uploading::Marker;
         use sealed_state::prompt::{Asked, Before};
         let dir = self.agent_dir();
@@ -1942,6 +1945,7 @@ where
             sealed_anchors_told: Vec::new(),
             sealed_healing_told: None,
             memory_ids_note: false,
+            sealed_operator_acts: None,
             closed: false,
             epilogue: false,
         })
@@ -2287,7 +2291,11 @@ where
             );
         }
         if self.sealed_notice
-            && let Err(e) = crate::sealed::notice::Notice::shown(&self.agent_dir())
+            && let Err(e) = crate::sealed::notice::Notice::shown_keeping_wait(
+                &self.agent_dir(),
+                &self.rt.key_store,
+                self.inner.id(),
+            )
         {
             tracing::warn!(
                 agent_id = %self.inner.id(),
@@ -2341,9 +2349,11 @@ where
         // left by an earlier one) is the runner's to act on now
         // (`sealed::auto`), in the drainer, under this agent's session
         // lock, which this process holds until the run ends
-        if let Some(queue) = &self.rt.sealed_opt_in {
-            queue.offer(&self.rt.state_dir, &self.rt.key_store, self.inner.id());
-        }
+        crate::sealed::auto::at_session_end(
+            &self.rt,
+            self.inner.id(),
+            &self.inner.state().soul.name,
+        );
         result
     }
 
@@ -9303,6 +9313,130 @@ mod tests {
         drainer.drain_all().await;
         assert!(crate::sealed::uploads(&dir, &keys, h.id), "opted in");
         assert_eq!(guard.keys.lock().unwrap().len(), 1, "its key record");
+    }
+
+    /// A yes the runner leaves to the operator (N2 of the second review):
+    /// the automatic opt-in off, the marker in doubt, the agent forgotten
+    /// and put back, its forget record unreadable. Its session's end
+    /// queues nothing and mails the operator once, with why and the
+    /// command; the agent is told its operator acts. A yes the runner acts
+    /// on mails nobody.
+    #[tokio::test]
+    async fn a_yes_left_to_the_operator_is_alerted_at_the_sessions_end() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for case in [
+            "runner",
+            "off",
+            "in_doubt",
+            "forgotten",
+            "forget_unreadable",
+        ] {
+            let mut h = with_sealed(&format!("sealed-auto-left-{case}"), None);
+            let sent = crate::alerts::testing::Recorder::default();
+            let queue = Arc::new(crate::sealed::auto::OptInQueue::default());
+            {
+                let rt = Arc::get_mut(&mut h.rt).unwrap();
+                rt.alerts = crate::alerts::testing::recording(&h.root, &sent);
+                if case != "off" {
+                    rt.sealed_opt_in = Some(queue.clone());
+                }
+            }
+            let dir = h.rt.state_dir.join(h.id.to_string());
+            let keys = crate::sealed::KeyStore::new(&h.rt.secrets_dir);
+            let secrets = keys.agent_dir(h.id);
+            std::fs::create_dir_all(&secrets).unwrap();
+            // The yes, at a first session
+            let runner = case == "runner";
+            let mut agent = seated(&h).await;
+            let q = last_user_text(&agent);
+            assert_eq!(
+                q.contains(sealed_state::prompt::RUNNER_ACTS),
+                case != "off",
+                "{case}"
+            );
+            agent
+                .handle(answer_call("sealed_state", "private", "", ""))
+                .await
+                .unwrap();
+            agent.on_teardown().await.unwrap();
+            // The wording it was shown, with its ask
+            assert_eq!(
+                sealed_ledger(&h).await.asks.last().unwrap().operator_acts,
+                Some(case == "off"),
+                "{case}"
+            );
+            // Then what leaves it to the operator, before its next session
+            match case {
+                "in_doubt" => {
+                    crate::sealed::uploading::set(
+                        &dir,
+                        &keys,
+                        h.id,
+                        crate::sealed::uploading::UploadingBy::OptIn,
+                    )
+                    .unwrap();
+                    std::fs::remove_file(secrets.join(crate::sealed::uploading::DURABLE)).unwrap();
+                }
+                "forgotten" => std::fs::write(
+                    secrets.join("state_key.forgotten.20261201T090000000Z.json"),
+                    b"{}",
+                )
+                .unwrap(),
+                // Listing it fails; reading a file by name doesn't
+                "forget_unreadable" => {
+                    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o300))
+                        .unwrap()
+                }
+                _ => {}
+            }
+            let mut next = next_session(&h, &agent);
+            next.on_init().await.unwrap();
+            let seen = serde_json::to_string(&next.prompt().messages).unwrap();
+            // Told back: the runner's, or that its operator acts
+            assert_eq!(
+                seen.contains("your runner starts backing it up when one of your sessions ends"),
+                runner,
+                "{case}: {seen}"
+            );
+            next.handle(reply("done")).await.unwrap();
+            next.on_teardown().await.unwrap();
+            next.on_saved().await.unwrap();
+            if case == "forget_unreadable" {
+                std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            assert_eq!(queue.take().contains(&h.id), runner, "{case}");
+            h.rt.alerts.flush(std::time::Duration::from_secs(5)).await;
+            let mails: Vec<String> = sent
+                .sent()
+                .into_iter()
+                .map(|m| {
+                    m.replace("=\r\n", "")
+                        .replace("=\n", "")
+                        .replace("=3D", "=")
+                })
+                .filter(|m| m.contains("sealed_state_yes_waits_for_operator"))
+                .collect();
+            if runner {
+                assert!(mails.is_empty(), "{mails:?}");
+                continue;
+            }
+            assert_eq!(mails.len(), 1, "{case}: {mails:?}");
+            let why = match case {
+                "off" => "auto_opt_in = false",
+                "in_doubt" => "in doubt",
+                "forgotten" => "forgotten",
+                _ => "can't be read",
+            };
+            assert!(
+                mails[0].contains(why)
+                    && mails[0].contains(&format!(
+                        "agora-seed sealed-enroll --opt-in --agent {} --yes",
+                        h.id
+                    )),
+                "{case}: {}",
+                mails[0]
+            );
+        }
     }
 
     /// The end of a session that saved queues the agent for the runner's

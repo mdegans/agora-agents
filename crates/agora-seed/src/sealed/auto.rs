@@ -156,6 +156,58 @@ impl OptInQueue {
     }
 }
 
+/// Why this run's runner leaves a waiting yes to the operator: the
+/// automatic opt-in off, or [`super::enroll::left_to_operator`].
+pub const SWITCHED_OFF: &str =
+    "the runner's automatic opt-in is off (`[sealed_state] auto_opt_in = false`)";
+
+/// What the end of `id`'s session (its state saved) does about its yes
+/// (`consent::agent`'s `on_saved`, last): nothing unless its uploads may
+/// start ([`super::enroll::awaits_opt_in`]); queued for the runner when it
+/// may act ([`OptInQueue::offer`]); otherwise one alert for the operator
+/// ([`AlertKind::SealedStateYesWaitsForOperator`], rate-limited per agent)
+/// saying why and the command, so that no agent is told its operator acts
+/// while the operator is told nothing.
+pub fn at_session_end(rt: &crate::consent::ConsentRuntime, id: AgentId, name: &str) {
+    let (state_dir, keys) = (&rt.state_dir, &rt.key_store);
+    let why = match &rt.sealed_opt_in {
+        None => Some(SWITCHED_OFF),
+        Some(_) => super::enroll::left_to_operator(state_dir, keys, id),
+    };
+    match (&rt.sealed_opt_in, why) {
+        (Some(queue), None) => {
+            queue.offer(state_dir, keys, id);
+        }
+        (_, Some(why)) => {
+            if !super::enroll::awaits_opt_in(state_dir, keys, id) {
+                return;
+            }
+            let command = format!("agora-seed sealed-enroll --opt-in --agent {id} --yes");
+            tracing::warn!(
+                event_type = "sealed_state_yes_waits_for_operator",
+                agent = %name,
+                agent_id = %id,
+                why,
+                command = %command,
+                "the agent's yes is in force and its uploads haven't started; the runner leaves it to the operator"
+            );
+            rt.alerts.notify(
+                Alert::new(
+                    AlertKind::SealedStateYesWaitsForOperator,
+                    format!(
+                        "{name}: its yes to backing up its sealed history on Agora waits for you: \
+                         {why}"
+                    ),
+                )
+                .agent(name, id)
+                .detail("why", why)
+                .detail("command", format!("{command} (with the runner stopped)")),
+            );
+        }
+        (None, None) => unreachable!("no queue is a reason"),
+    }
+}
+
 /// The opt-in, as the runner makes it: [`Enroller::opt_in_holding`] behind
 /// the process's one guarded client. A trait so the drainer needn't name
 /// the client's type (tests use the fake).

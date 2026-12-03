@@ -27,6 +27,7 @@ fn ask(outcome: SealOutcome) -> SealAsk {
         constrained: true,
         attempts: 1,
         outcome,
+        operator_acts: None,
     }
 }
 
@@ -728,6 +729,7 @@ async fn each_condition_of_the_runners_check_refuses_alone() {
         "ledger_unreadable",
         "in_doubt",
         "forgotten",
+        "forget_unreadable",
     ] {
         let root = crate::sealed::TestDir::new(&format!("auto-cond-{case}"));
         let (id, keys, dir, e) = chained(&root).await;
@@ -769,6 +771,22 @@ async fn each_condition_of_the_runners_check_refuses_alone() {
                         .is_some()
                 );
             }
+            // Its secrets can't be listed (so its forget records can't be
+            // read), each file in it still can (n02b)
+            "forget_unreadable" => {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(
+                    keys.agent_dir(id),
+                    std::fs::Permissions::from_mode(0o300),
+                )
+                .unwrap();
+                assert!(crate::sealed::uploading::forgotten_at(&keys, id).is_err());
+                assert!(crate::sealed::enroll::awaits_opt_in(
+                    &root.join("state"),
+                    &keys,
+                    id
+                ));
+            }
             _ => unreachable!(),
         }
         let expect = case == "none";
@@ -808,6 +826,11 @@ async fn each_condition_of_the_runners_check_refuses_alone() {
                 mails(&alerts, &sent).await.is_empty(),
                 "{case}: nothing to alert"
             );
+        }
+        if case == "forget_unreadable" {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(keys.agent_dir(id), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
         }
     }
 }
