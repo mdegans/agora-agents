@@ -185,8 +185,19 @@ pub enum AlertKind {
     SealedStateKeysWithoutState,
     /// An agent answered the sealed-state question again: its operator's
     /// re-offer (`sealed-reoffer`), or, a bug, with none pending. Nothing
-    /// changed by the answer; the operator acts on it.
+    /// changed by the answer in the session; a yes from an agent not
+    /// uploading and not stopped is the runner's to act on at the
+    /// session's end (`sealed::auto`), anything else the operator's.
     SealedStateAnsweredAgain,
+    /// The runner could not start the uploads of an agent whose yes is in
+    /// force, at the end of its session (`sealed::auto`): nothing changed;
+    /// tried again at its next session's end.
+    SealedStateAutoOptInFailed,
+    /// An agent finished a session with its yes in force and its uploads
+    /// not started, and the runner leaves it to the operator: the automatic
+    /// opt-in is off, its marker is in doubt, or it was forgotten and put
+    /// back (`sealed::auto`). The agent was told its operator acts.
+    SealedStateYesWaitsForOperator,
     /// Agents whose uploading marker is contradictory or unreadable after
     /// the start's repair pass: treated as not uploading. One summary a run.
     SealedStateUploadingInDoubt,
@@ -257,7 +268,7 @@ pub enum AlertKind {
 
 impl AlertKind {
     /// Every configurable kind: the default for `[alerts] events`.
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 43] = [
         Self::GovernanceLogRefused,
         Self::ConstitutionRefused,
         Self::ModelReviewNoAnswer,
@@ -284,6 +295,8 @@ impl AlertKind {
         Self::SealedStateServerChainBroken,
         Self::SealedStateKeysWithoutState,
         Self::SealedStateAnsweredAgain,
+        Self::SealedStateAutoOptInFailed,
+        Self::SealedStateYesWaitsForOperator,
         Self::SealedStateUploadingInDoubt,
         Self::SealedStateUntrustedKey,
         Self::SealedStateUnchainedAgents,
@@ -343,6 +356,8 @@ impl AlertKind {
             Self::SealedStateServerChainBroken => "sealed_state_server_chain_broken",
             Self::SealedStateKeysWithoutState => "sealed_state_keys_without_state",
             Self::SealedStateAnsweredAgain => "sealed_state_answered_again",
+            Self::SealedStateAutoOptInFailed => "sealed_state_auto_opt_in_failed",
+            Self::SealedStateYesWaitsForOperator => "sealed_state_yes_waits_for_operator",
             Self::SealedStateUploadingInDoubt => "sealed_state_uploading_in_doubt",
             Self::SealedStateUntrustedKey => "sealed_state_untrusted_key",
             Self::SealedStateUnchainedAgents => "sealed_state_unchained_agents",
@@ -647,15 +662,53 @@ impl AlertKind {
             Self::SealedStateAnsweredAgain => {
                 "An agent answered the sealed-backups question again, normally \
                  the one you re-opened with `agora-seed sealed-reoffer`; both \
-                 answers are below, with the command that acts on the new one \
-                 (`act`). The answer changed nothing by itself: no upload was \
-                 started or stopped, and the agent was told that you have to act \
-                 on it and that it is told when you have. With `reoffered: false` no re-offer was pending, \
+                 answers are below, with what acts on the new one (`act`). A \
+                 new yes from an agent that doesn't upload, isn't stopped, \
+                 whose marker isn't in doubt and that was never forgotten is \
+                 acted on by the runner itself at the end of the session, \
+                 unless `auto_opt_in = false` (`sealed_state_auto_opt_in_failed` \
+                 if it can't); anything else \
+                 changed nothing by itself: no upload was stopped or resumed, \
+                 and the agent was told that you have to act on it and that it \
+                 is told when you have. With `reoffered: false` no re-offer was pending, \
                  which the offer's asked-once rule should prevent: a bug to \
                  report. That answer is kept on file but is not in force: no \
                  command acts on it, and the agent was told its earlier \
                  answer stands. To let it change its answer, re-open the \
                  question (`agora-seed sealed-reoffer`)."
+            }
+            Self::SealedStateAutoOptInFailed => {
+                "An agent whose yes to backing up its sealed history is in force \
+                 (its first answer, or its answer to a question you re-opened) \
+                 finished a session, and the runner could not start its \
+                 uploads (`reason` and `error` below say why; every refusal of \
+                 `sealed-enroll --opt-in` applies). `uploading` is the agent's \
+                 state read after the failure: false, nothing of its chain was \
+                 sent (its state key record may have been, if the failure came \
+                 after its post; a retry posts no second one); true, the opt-in \
+                 was cut after its marker and it uploads. A failure that may \
+                 pass (Agora unreachable, a 5xx) was tried `tries` times in the \
+                 run first. The runner tries again at the end of the agent's \
+                 next session. To do it now, stop the runner and run the \
+                 `fallback` command; `sealed-enroll --opt-in` without `--yes` \
+                 lists every agent waiting. `auto_opt_in = false` under \
+                 `[sealed_state]` holds the runner's own opt-in off; \
+                 `enabled = false` does not (it stops the asking only)."
+            }
+            Self::SealedStateYesWaitsForOperator => {
+                "An agent finished a session with its yes to backing up its \
+                 sealed history in force and its uploads not started, and the \
+                 runner leaves it to you (`why` below): its automatic opt-in \
+                 is off (`auto_opt_in = false` under `[sealed_state]`; \
+                 `enabled = false` does not turn it off), its uploading \
+                 marker is in doubt, or it was forgotten (`sealed-forget`) and \
+                 put back, or its forget record can't be read. The agent was \
+                 told its operator has to act. Run the `command` below with \
+                 the runner stopped (`sealed-enroll --opt-in` without `--yes` \
+                 lists every agent waiting), or re-open the question if the \
+                 yes is no longer what it wants. Sent again at most once per \
+                 rate-limit interval for the agent, at the end of its \
+                 sessions, until acted on."
             }
             Self::SealedStateUploadingInDoubt => {
                 "The uploading marker of each agent below \

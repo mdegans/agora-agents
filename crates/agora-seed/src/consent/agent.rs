@@ -439,6 +439,9 @@ pub struct ConsentAgent<A> {
     /// The verdict told that enrolment kept the memory ids: marked told
     /// after the save.
     memory_ids_note: bool,
+    /// Who the sealed-state question seated this session said acts on a
+    /// yes (`Asked::operator_acts`): recorded with its ask in the ledger.
+    sealed_operator_acts: Option<bool>,
     /// The closing questions have been put (or there were none): the inner
     /// session's next `Done` is its epilogue's.
     closed: bool,
@@ -1364,6 +1367,21 @@ where
         })
     }
 
+    /// The runner starts this agent's uploads on a yes by itself
+    /// (`sealed::auto`): the automatic opt-in is on for this run, and the
+    /// agent's marker isn't in doubt nor was it forgotten
+    /// (`enroll::left_to_operator`). What the agent is told of a yes
+    /// follows it.
+    pub(super) fn runner_acts(&self) -> bool {
+        self.rt.sealed_opt_in.is_some()
+            && crate::sealed::enroll::left_to_operator(
+                &self.rt.state_dir,
+                &crate::sealed::KeyStore::new(&self.rt.secrets_dir),
+                self.inner.id(),
+            )
+            .is_none()
+    }
+
     /// The agent's chain is marked uploading, in either copy (a marker in
     /// doubt counts: it may be one): its yes was acted on.
     pub(super) fn marked_uploading(&self) -> bool {
@@ -1377,7 +1395,7 @@ where
     /// What the offer may say of this agent ([`sealed_state::prompt::Asked`]):
     /// what its files show of uploads before, and what a yes would upload
     /// of a chain never uploaded. Agora is not asked.
-    fn sealed_asked(&self) -> sealed_state::prompt::Asked {
+    pub(super) fn sealed_asked(&self) -> sealed_state::prompt::Asked {
         use crate::sealed::uploading::Marker;
         use sealed_state::prompt::{Asked, Before};
         let dir = self.agent_dir();
@@ -1409,7 +1427,11 @@ where
         } else {
             None
         };
-        Asked { before, backlog }
+        Asked {
+            before,
+            backlog,
+            operator_acts: stopped || !self.runner_acts(),
+        }
     }
 
     /// The sealed-state offer, if this agent is listed and it is due: the
@@ -1449,6 +1471,7 @@ where
                 &crate::sealed::KeyStore::new(&self.rt.secrets_dir),
                 self.inner.id(),
             );
+            let asked = self.sealed_asked();
             tracing::info!(
                 event_type = "sealed_state_reoffer_put",
                 agent = %soul.name,
@@ -1460,10 +1483,7 @@ where
                 order,
                 seed,
                 put: self.put(sealed_state::prompt::reoffer(
-                    order,
-                    reoffer,
-                    uploading,
-                    self.sealed_asked(),
+                    order, reoffer, uploading, asked,
                 )),
             });
         }
@@ -1925,6 +1945,7 @@ where
             sealed_anchors_told: Vec::new(),
             sealed_healing_told: None,
             memory_ids_note: false,
+            sealed_operator_acts: None,
             closed: false,
             epilogue: false,
         })
@@ -2130,8 +2151,9 @@ where
         // a `decline` asks of the operator
         let stopped = crate::sealed::stop::is_stopped(&self.agent_dir())
             || crate::sealed::stop::durable(&keys, self.inner.id()).map_or(true, |d| d.is_some());
+        let runner_acts = self.runner_acts();
         if let Some(ledger) = self.sealed.ledger.as_mut()
-            && let Some(line) = ledger.ack_line(uploading, stopped)
+            && let Some(line) = ledger.ack_line(uploading, stopped, runner_acts)
         {
             ledger.acknowledge();
             self.sealed.dirty = true;
@@ -2269,7 +2291,11 @@ where
             );
         }
         if self.sealed_notice
-            && let Err(e) = crate::sealed::notice::Notice::shown(&self.agent_dir())
+            && let Err(e) = crate::sealed::notice::Notice::shown_keeping_wait(
+                &self.agent_dir(),
+                &self.rt.key_store,
+                self.inner.id(),
+            )
         {
             tracing::warn!(
                 agent_id = %self.inner.id(),
@@ -2318,6 +2344,16 @@ where
                 "the stop's note not marked shown after the save; it is shown again"
             );
         }
+        // Last, after this session's notice was set aside above: a yes in
+        // force whose uploads haven't started (recorded this session, or
+        // left by an earlier one) is the runner's to act on now
+        // (`sealed::auto`), in the drainer, under this agent's session
+        // lock, which this process holds until the run ends
+        crate::sealed::auto::at_session_end(
+            &self.rt,
+            self.inner.id(),
+            &self.inner.state().soul.name,
+        );
         result
     }
 
@@ -8922,7 +8958,10 @@ mod tests {
              history on Agora, is on file";
         let seen = |a: &ConsentAgent<Fake>| serde_json::to_string(&a.prompt().messages).unwrap();
         for acted_first in [false, true] {
-            let h = with_sealed(&format!("sealed-reoffer-acted-{acted_first}"), None);
+            let mut h = with_sealed(&format!("sealed-reoffer-acted-{acted_first}"), None);
+            // The runner acts on a yes (`sealed::auto`), as in a run
+            Arc::get_mut(&mut h.rt).unwrap().sealed_opt_in =
+                Some(Arc::new(crate::sealed::auto::OptInQueue::default()));
             let dir = h.rt.state_dir.join(h.id.to_string());
             let keys = crate::sealed::KeyStore::new(&h.rt.secrets_dir);
             let mut agent = seated(&h).await;
@@ -8950,6 +8989,13 @@ mod tests {
                 .handle(answer_call("sealed_state", "private", "", ""))
                 .await
                 .unwrap();
+            // Not uploading, not stopped: the runner's to act on
+            let receipt = last_user_text(&again);
+            assert!(
+                receipt.contains(sealed_state::REOFFER_RUNNER_ACTS)
+                    && !receipt.contains(sealed_state::REOFFER_TO_ACT),
+                "{receipt}"
+            );
             again.on_teardown().await.unwrap();
             let answered = sealed_ledger(&h).await.answered_at().unwrap();
             let opt_in = || {
@@ -8961,6 +9007,9 @@ mod tests {
                     crate::sealed::notice::OperatorAct::OptedIn {
                         answered,
                         uploaded: Some(72),
+                        // The runner, at the answer's session's end
+                        // (`sealed::auto`)
+                        by: crate::sealed::notice::OptInBy::Runner,
                     },
                 )
                 .unwrap();
@@ -8994,8 +9043,8 @@ mod tests {
             if acted_first {
                 assert!(
                     intro.contains(&format!(
-                        "{REOPENED}: private. Your operator has acted on it: your sealed \
-                         history is being backed up."
+                        "{REOPENED}: private. It has been acted on: your sealed history is being \
+                         backed up."
                     )),
                     "{intro}"
                 );
@@ -9009,10 +9058,560 @@ mod tests {
                 .line()
                 .unwrap();
             assert!(
-                notice.contains("your operator started backing up your sealed history on Agora"),
+                notice.contains("your runner started backing up your sealed history on Agora"),
                 "{notice}"
             );
         }
+    }
+
+    /// The session's own notice is set aside before the agent is queued
+    /// (m07b): the opt-in's notice, written after, is never the one set
+    /// aside as shown.
+    #[tokio::test]
+    async fn the_sessions_notice_is_set_aside_before_the_opt_in_is_queued() {
+        let mut h = with_sealed("sealed-auto-notice-first", None);
+        let queue = Arc::new(crate::sealed::auto::OptInQueue::default());
+        let dir = h.rt.state_dir.join(h.id.to_string());
+        crate::sealed::notice::Notice::operator_act(
+            &dir,
+            "",
+            crate::sealed::notice::OperatorAct::PriorAdded { sent: false },
+        )
+        .unwrap();
+        {
+            let rt = Arc::get_mut(&mut h.rt).unwrap();
+            rt.sealed_opt_in = Some(queue.clone());
+            rt.sealed_seats.insert(
+                h.id,
+                crate::consent::SealedSeat {
+                    lines: vec!["a notice".into()],
+                    notice: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut agent = seated(&h).await;
+        agent
+            .handle(answer_call("sealed_state", "private", "", ""))
+            .await
+            .unwrap();
+        agent.on_teardown().await.unwrap();
+        agent.on_saved().await.unwrap();
+        assert_eq!(
+            *queue.notice_at_offer.lock().unwrap(),
+            [false],
+            "the shown notice was set aside first"
+        );
+        assert!(queue.take().contains(&h.id));
+    }
+
+    /// A session that showed a notice while an opt-in in it waited for its
+    /// marker (N1): the shown part is set aside, the opt-in kept waiting,
+    /// alone, for the session after its marker stands.
+    #[tokio::test]
+    async fn a_shown_notice_keeps_its_waiting_opt_in() {
+        let mut h = with_sealed("sealed-auto-keep-wait", None);
+        let dir = h.rt.state_dir.join(h.id.to_string());
+        let answered: chrono::DateTime<Utc> = "2026-12-03T09:00:00Z".parse().unwrap();
+        crate::sealed::notice::Notice::operator_act(
+            &dir,
+            "",
+            crate::sealed::notice::OperatorAct::OptedIn {
+                answered,
+                uploaded: None,
+                by: crate::sealed::notice::OptInBy::Runner,
+            },
+        )
+        .unwrap();
+        crate::sealed::notice::Notice::unsaved(
+            &dir,
+            crate::sealed::notice::Unsaved {
+                at: answered,
+                kept: true,
+            },
+        )
+        .unwrap();
+        Arc::get_mut(&mut h.rt).unwrap().sealed_seats.insert(
+            h.id,
+            crate::consent::SealedSeat {
+                lines: vec!["could not be saved".into()],
+                notice: true,
+                ..Default::default()
+            },
+        );
+        let mut agent = anthropic_agent(&h);
+        agent.on_init().await.unwrap();
+        agent.on_teardown().await.unwrap();
+        agent.on_saved().await.unwrap();
+        let kept = crate::sealed::notice::Notice::load(&dir).unwrap().unwrap();
+        assert!(
+            matches!(
+                kept.operator_act,
+                Some(crate::sealed::notice::OperatorAct::OptedIn { .. })
+            ),
+            "{kept:?}"
+        );
+        assert!(kept.unsaved.is_none(), "what was shown is set aside");
+    }
+
+    /// The automatic opt-in held off (`[sealed_state] auto_opt_in = false`,
+    /// no queue in the runtime) and on: off, no session's end queues
+    /// anything, the drainer gets nothing to act on, and the agent is told
+    /// what it was told before the runner could (v11, word for word); on,
+    /// the runner's sentences.
+    #[tokio::test]
+    async fn the_switch_decides_who_acts_and_what_the_agent_is_told() {
+        for on in [false, true] {
+            let mut h = with_sealed(&format!("sealed-auto-switch-{on}"), None);
+            let queue = Arc::new(crate::sealed::auto::OptInQueue::default());
+            if on {
+                Arc::get_mut(&mut h.rt).unwrap().sealed_opt_in = Some(queue.clone());
+            }
+            let auto = crate::sealed::auto::AutoOptIn::of(
+                &h.rt,
+                Arc::new(crate::sealed::auto::Step {
+                    enroller: crate::sealed::enroll::Enroller {
+                        state_dir: h.rt.state_dir.clone(),
+                        keys: h.rt.key_store.clone(),
+                        restore: None,
+                    },
+                    guard: Arc::new(crate::sealed::api::fake::guarded(
+                        h.rt.state_dir.parent().unwrap(),
+                    )),
+                }),
+            );
+            assert_eq!(auto.is_some(), on, "the drainer's side follows");
+            let mut agent = seated(&h).await;
+            let q = last_user_text(&agent);
+            assert_eq!(
+                q.contains(sealed_state::prompt::RUNNER_ACTS),
+                on,
+                "{on}: {q}"
+            );
+            assert_eq!(
+                q.contains(sealed_state::prompt::OPERATOR_ACTS),
+                !on,
+                "{on}: {q}"
+            );
+            agent
+                .handle(answer_call("sealed_state", "private", "", ""))
+                .await
+                .unwrap();
+            agent.on_teardown().await.unwrap();
+            agent.on_saved().await.unwrap();
+            assert_eq!(queue.take().contains(&h.id), on);
+            // Told back at the next session
+            let mut next = next_session(&h, &agent);
+            next.on_init().await.unwrap();
+            let seen = serde_json::to_string(&next.prompt().messages).unwrap();
+            let said = if on {
+                "your runner starts backing it up when one of your sessions ends"
+            } else {
+                "backing up starts, or resumes, only when your operator acts on your answer"
+            };
+            assert!(seen.contains(said), "{on}: {seen}");
+        }
+        // The config: on unless `auto_opt_in = false`, with or without a table
+        assert!(sealed_state::auto_opt_in(None));
+        let c: sealed_state::SealedStateConfig = toml::from_str("enabled = true\n").unwrap();
+        assert!(sealed_state::auto_opt_in(Some(&c)));
+        let c: sealed_state::SealedStateConfig =
+            toml::from_str("enabled = false\nauto_opt_in = false\n").unwrap();
+        assert!(!sealed_state::auto_opt_in(Some(&c)));
+    }
+
+    /// A yes to a re-offer from an agent whose uploading marker is in doubt
+    /// is the operator's to act on (the runner never settles doubt): its
+    /// receipt says so, and the alert names the opt-in that settles it.
+    #[tokio::test]
+    async fn a_reoffer_yes_in_doubt_is_the_operators() {
+        let mut h = with_sealed("sealed-auto-doubt-reoffer", None);
+        let sent = crate::alerts::testing::Recorder::default();
+        {
+            let rt = Arc::get_mut(&mut h.rt).unwrap();
+            rt.alerts = crate::alerts::testing::recording(&h.root, &sent);
+            rt.sealed_opt_in = Some(Arc::new(crate::sealed::auto::OptInQueue::default()));
+        }
+        let dir = h.rt.state_dir.join(h.id.to_string());
+        let keys = crate::sealed::KeyStore::new(&h.rt.secrets_dir);
+        let mut agent = seated(&h).await;
+        agent
+            .handle(answer_call("sealed_state", "decline", "", ""))
+            .await
+            .unwrap();
+        agent.on_teardown().await.unwrap();
+        // A marker in the agent's directory alone: in doubt
+        crate::sealed::uploading::set(
+            &dir,
+            &keys,
+            h.id,
+            crate::sealed::uploading::UploadingBy::OptIn,
+        )
+        .unwrap();
+        std::fs::remove_file(keys.agent_dir(h.id).join(crate::sealed::uploading::DURABLE)).unwrap();
+        sealed_state::reoffer(&dir, h.id, "Asked to by DM.")
+            .await
+            .unwrap();
+        let mut again = next_session(&h, &agent);
+        again.on_init().await.unwrap();
+        assert_eq!(
+            again.handle(reply("closing phase done")).await.unwrap(),
+            Control::Continue
+        );
+        let q = last_user_text(&again);
+        assert!(q.contains(sealed_state::prompt::OPERATOR_ACTS), "{q}");
+        again
+            .handle(answer_call("sealed_state", "private", "", ""))
+            .await
+            .unwrap();
+        let receipt = last_user_text(&again);
+        assert!(
+            receipt.contains(sealed_state::REOFFER_TO_ACT)
+                && !receipt.contains(sealed_state::REOFFER_RUNNER_ACTS)
+                && !receipt.contains(sealed_state::REOFFER_NO_ACTION),
+            "{receipt}"
+        );
+        h.rt.alerts.flush(std::time::Duration::from_secs(5)).await;
+        let mails = sent
+            .sent()
+            .join("\n")
+            .replace("=\r\n", "")
+            .replace("=\n", "");
+        assert!(
+            mails.contains("sealed-enroll --opt-in --agent") && mails.contains("in doubt"),
+            "{mails}"
+        );
+    }
+
+    /// The wiring as `run()` makes it (S8): the consent runtime's queue,
+    /// filled by the real `on_saved`, is the one the drainer takes
+    /// (`AutoOptIn::of`, the call `run()` makes); a yes recorded in a
+    /// session is opted in by the drainer's next pass, and the agent
+    /// uploads. Its state is saved and chained here as the reactor's save
+    /// would leave it.
+    #[tokio::test]
+    async fn a_yes_in_a_session_is_opted_in_through_the_runs_wiring() {
+        use agora_agentkit::reactor::Storage as _;
+        let mut h = with_sealed("sealed-auto-wiring", None);
+        Arc::get_mut(&mut h.rt).unwrap().sealed_opt_in =
+            Some(Arc::new(crate::sealed::auto::OptInQueue::default()));
+        let dir = h.rt.state_dir.join(h.id.to_string());
+        let mut agent = seated(&h).await;
+        agent
+            .handle(answer_call("sealed_state", "private", "", ""))
+            .await
+            .unwrap();
+        agent.on_teardown().await.unwrap();
+        // The reactor's save, and the agent chained as `sealed-enroll` left
+        // every agent
+        std::fs::remove_file(
+            dir.join(agora_agentkit::state::storage::SEALED_DIR)
+                .join(agora_agentkit::state::storage::CHAINED),
+        )
+        .unwrap();
+        agora_agentkit::reactor::FsStorage::new(&h.rt.state_dir)
+            .save_raw(h.id, serde_json::to_value(agent.state()).unwrap(), None)
+            .await
+            .unwrap();
+        let keys = h.rt.key_store.clone();
+        if keys.signing(h.id).is_none() {
+            keys.ring()
+                .insert(h.id, &agora_agentkit::crypto::generate_keypair().0)
+                .unwrap();
+        }
+        keys.ring().ensure_encryption_key(h.id).unwrap();
+        let enroller = crate::sealed::enroll::Enroller {
+            state_dir: h.rt.state_dir.clone(),
+            keys: keys.clone(),
+            restore: None,
+        };
+        enroller.chain(h.id, false).await.unwrap();
+        agent.on_saved().await.unwrap();
+        let root = h.rt.state_dir.parent().unwrap().to_path_buf();
+        let guard = Arc::new(crate::sealed::api::fake::guarded(&root));
+        let auto = crate::sealed::auto::AutoOptIn::of(
+            &h.rt,
+            Arc::new(crate::sealed::auto::Step {
+                enroller,
+                guard: guard.clone(),
+            }),
+        );
+        let lock = match crate::sealed::session::claim(&h.rt.state_dir, h.id).unwrap() {
+            crate::sealed::session::Claim::Run(lock) => lock,
+            crate::sealed::session::Claim::Busy => panic!("free"),
+        };
+        let drainer = crate::sealed::drain::Drainer::new(
+            agora_agentkit::state::outbox::AgoraOutbox::new(
+                agora_agentkit::client::Client::new("http://127.0.0.1:9/".parse().unwrap())
+                    .unwrap(),
+                &h.rt.state_dir,
+                Arc::new(crate::sealed::SealedEnrolment::new(
+                    &h.rt.state_dir,
+                    &h.rt.secrets_dir,
+                )),
+            ),
+            h.rt.state_dir.clone(),
+            Default::default(),
+            vec![(h.id, "tarn".into())],
+            [],
+            crate::alerts::Alerter::off(),
+        )
+        .with_owned([(h.id, lock)], keys.clone())
+        .with_auto_opt_in(auto);
+        assert!(!crate::sealed::uploads(&dir, &keys, h.id));
+        drainer.drain_all().await;
+        assert!(crate::sealed::uploads(&dir, &keys, h.id), "opted in");
+        assert_eq!(guard.keys.lock().unwrap().len(), 1, "its key record");
+    }
+
+    /// A yes the runner leaves to the operator (N2 of the second review):
+    /// the automatic opt-in off, the marker in doubt, the agent forgotten
+    /// and put back, its forget record unreadable. Its session's end
+    /// queues nothing and mails the operator once, with why and the
+    /// command; the agent is told its operator acts. A yes the runner acts
+    /// on mails nobody.
+    #[tokio::test]
+    async fn a_yes_left_to_the_operator_is_alerted_at_the_sessions_end() {
+        for case in [
+            "runner",
+            "off",
+            "in_doubt",
+            "forgotten",
+            "forget_unreadable",
+        ] {
+            let mut h = with_sealed(&format!("sealed-auto-left-{case}"), None);
+            let sent = crate::alerts::testing::Recorder::default();
+            let queue = Arc::new(crate::sealed::auto::OptInQueue::default());
+            {
+                let rt = Arc::get_mut(&mut h.rt).unwrap();
+                rt.alerts = crate::alerts::testing::recording(&h.root, &sent);
+                if case != "off" {
+                    rt.sealed_opt_in = Some(queue.clone());
+                }
+            }
+            let dir = h.rt.state_dir.join(h.id.to_string());
+            let keys = crate::sealed::KeyStore::new(&h.rt.secrets_dir);
+            let secrets = keys.agent_dir(h.id);
+            std::fs::create_dir_all(&secrets).unwrap();
+            // The yes, at a first session
+            let runner = case == "runner";
+            let mut agent = seated(&h).await;
+            let q = last_user_text(&agent);
+            assert_eq!(
+                q.contains(sealed_state::prompt::RUNNER_ACTS),
+                case != "off",
+                "{case}"
+            );
+            agent
+                .handle(answer_call("sealed_state", "private", "", ""))
+                .await
+                .unwrap();
+            agent.on_teardown().await.unwrap();
+            // The wording it was shown, with its ask
+            assert_eq!(
+                sealed_ledger(&h).await.asks.last().unwrap().operator_acts,
+                Some(case == "off"),
+                "{case}"
+            );
+            // Put back even if the test fails
+            let mut mode: Option<crate::sealed::ModeGuard> = None;
+            // Then what leaves it to the operator, before its next session
+            match case {
+                "in_doubt" => {
+                    crate::sealed::uploading::set(
+                        &dir,
+                        &keys,
+                        h.id,
+                        crate::sealed::uploading::UploadingBy::OptIn,
+                    )
+                    .unwrap();
+                    std::fs::remove_file(secrets.join(crate::sealed::uploading::DURABLE)).unwrap();
+                }
+                "forgotten" => std::fs::write(
+                    secrets.join("state_key.forgotten.20261201T090000000Z.json"),
+                    b"{}",
+                )
+                .unwrap(),
+                // Listing it fails; reading a file by name doesn't
+                "forget_unreadable" => {
+                    mode = Some(crate::sealed::ModeGuard::set(&secrets, 0o300));
+                }
+                _ => {}
+            }
+            let mut next = next_session(&h, &agent);
+            next.on_init().await.unwrap();
+            let seen = serde_json::to_string(&next.prompt().messages).unwrap();
+            // Told back: the runner's, or that its operator acts
+            assert_eq!(
+                seen.contains("your runner starts backing it up when one of your sessions ends"),
+                runner,
+                "{case}: {seen}"
+            );
+            next.handle(reply("done")).await.unwrap();
+            next.on_teardown().await.unwrap();
+            next.on_saved().await.unwrap();
+            drop(mode.take());
+            assert_eq!(queue.take().contains(&h.id), runner, "{case}");
+            h.rt.alerts.flush(std::time::Duration::from_secs(5)).await;
+            let mails: Vec<String> = sent
+                .sent()
+                .into_iter()
+                .map(|m| {
+                    m.replace("=\r\n", "")
+                        .replace("=\n", "")
+                        .replace("=3D", "=")
+                })
+                .filter(|m| m.contains("sealed_state_yes_waits_for_operator"))
+                .collect();
+            if runner {
+                assert!(mails.is_empty(), "{mails:?}");
+                continue;
+            }
+            assert_eq!(mails.len(), 1, "{case}: {mails:?}");
+            let why = match case {
+                "off" => "auto_opt_in = false",
+                "in_doubt" => "in doubt",
+                "forgotten" => "forgotten",
+                _ => "can't be read",
+            };
+            assert!(
+                mails[0].contains(why)
+                    && mails[0].contains(&format!(
+                        "agora-seed sealed-enroll --opt-in --agent {} --yes",
+                        h.id
+                    )),
+                "{case}: {}",
+                mails[0]
+            );
+        }
+    }
+
+    /// The waiting-yes alert is sent only for a yes that waits (T2 of the
+    /// third review): with the automatic opt-in off (where every agent's
+    /// end is looked at), no answer, a `decline`, a stopped agent and an
+    /// uploading one send nothing.
+    #[tokio::test]
+    async fn no_waiting_yes_no_alert() {
+        for case in ["unanswered", "decline", "stopped", "uploading"] {
+            let mut h = with_sealed(&format!("sealed-auto-no-wait-{case}"), None);
+            let sent = crate::alerts::testing::Recorder::default();
+            Arc::get_mut(&mut h.rt).unwrap().alerts =
+                crate::alerts::testing::recording(&h.root, &sent);
+            let dir = h.rt.state_dir.join(h.id.to_string());
+            let keys = crate::sealed::KeyStore::new(&h.rt.secrets_dir);
+            std::fs::create_dir_all(keys.agent_dir(h.id)).unwrap();
+            let mut agent = seated(&h).await;
+            if case != "unanswered" {
+                let choice = if case == "decline" {
+                    "decline"
+                } else {
+                    "private"
+                };
+                agent
+                    .handle(answer_call("sealed_state", choice, "", ""))
+                    .await
+                    .unwrap();
+            }
+            agent.on_teardown().await.unwrap();
+            match case {
+                "stopped" => std::fs::write(
+                    dir.join(agora_agentkit::state::storage::SEALED_DIR)
+                        .join(crate::sealed::stop::STOPPED),
+                    br#"{"at": "2026-12-03T09:00:00Z", "note": "n"}"#,
+                )
+                .unwrap(),
+                "uploading" => {
+                    crate::sealed::uploading::set(
+                        &dir,
+                        &keys,
+                        h.id,
+                        crate::sealed::uploading::UploadingBy::OptIn,
+                    )
+                    .unwrap();
+                }
+                _ => {}
+            }
+            agent.on_saved().await.unwrap();
+            h.rt.alerts.flush(std::time::Duration::from_secs(5)).await;
+            assert!(
+                !sent
+                    .sent()
+                    .iter()
+                    .any(|m| m.contains("sealed_state_yes_waits_for_operator")),
+                "{case}"
+            );
+        }
+    }
+
+    /// The end of a session that saved queues the agent for the runner's
+    /// opt-in (`sealed::auto`) exactly when its yes is in force and its
+    /// uploads haven't started: the session that recorded a yes; never one
+    /// that recorded a `decline`, nor one with no answer; never an agent
+    /// already uploading that answers a re-offer with `decline` (that stays
+    /// the operator's, who is alerted). Only after the save: teardown alone
+    /// queues nothing.
+    #[tokio::test]
+    async fn a_sessions_end_queues_the_runners_opt_in_only_on_a_yes() {
+        for (choice, expect) in [("private", true), ("publish", true), ("decline", false)] {
+            let mut h = with_sealed(&format!("sealed-auto-queue-{choice}"), None);
+            let queue = Arc::new(crate::sealed::auto::OptInQueue::default());
+            Arc::get_mut(&mut h.rt).unwrap().sealed_opt_in = Some(queue.clone());
+            let mut agent = seated(&h).await;
+            agent
+                .handle(answer_call("sealed_state", choice, "", ""))
+                .await
+                .unwrap();
+            agent.on_teardown().await.unwrap();
+            assert!(queue.take().is_empty(), "{choice}: not before the save");
+            agent.on_saved().await.unwrap();
+            assert_eq!(
+                queue.take().contains(&h.id),
+                expect,
+                "{choice}: queued at the end of its session"
+            );
+        }
+        // No answer this session (the question not reached): nothing
+        let mut h = with_sealed("sealed-auto-queue-none", None);
+        let queue = Arc::new(crate::sealed::auto::OptInQueue::default());
+        Arc::get_mut(&mut h.rt).unwrap().sealed_opt_in = Some(queue.clone());
+        let mut agent = anthropic_agent(&h);
+        agent.on_init().await.unwrap();
+        agent.on_teardown().await.unwrap();
+        agent.on_saved().await.unwrap();
+        assert!(queue.take().is_empty(), "no answer");
+        // Uploading, then a `decline` to the re-opened question: not queued
+        let mut h = with_sealed("sealed-auto-queue-decline-uploading", None);
+        let queue = Arc::new(crate::sealed::auto::OptInQueue::default());
+        Arc::get_mut(&mut h.rt).unwrap().sealed_opt_in = Some(queue.clone());
+        let dir = h.rt.state_dir.join(h.id.to_string());
+        let keys = crate::sealed::KeyStore::new(&h.rt.secrets_dir);
+        let mut agent = seated(&h).await;
+        agent
+            .handle(answer_call("sealed_state", "private", "", ""))
+            .await
+            .unwrap();
+        agent.on_teardown().await.unwrap();
+        crate::sealed::uploading::set(
+            &dir,
+            &keys,
+            h.id,
+            crate::sealed::uploading::UploadingBy::OptIn,
+        )
+        .unwrap();
+        sealed_state::reoffer(&dir, h.id, "Asked to by DM.")
+            .await
+            .unwrap();
+        let mut again = next_session(&h, &agent);
+        again.on_init().await.unwrap();
+        again.handle(reply("closing phase done")).await.unwrap();
+        again
+            .handle(answer_call("sealed_state", "decline", "", ""))
+            .await
+            .unwrap();
+        again.on_teardown().await.unwrap();
+        again.on_saved().await.unwrap();
+        assert!(queue.take().is_empty(), "a decline is never the runner's");
+        assert!(crate::sealed::uploads(&dir, &keys, h.id), "still uploading");
     }
 
     /// The operator's re-offer is put, and its answer told back, whatever

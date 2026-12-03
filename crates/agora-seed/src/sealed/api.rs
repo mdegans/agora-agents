@@ -852,6 +852,12 @@ pub mod fake {
         pub calls: Mutex<Vec<String>>,
         /// The call that fails, by name.
         pub fail: Mutex<Option<&'static str>>,
+        /// What a failing call answers: the default is `<name> refused`
+        /// (a refusal); `http: …` or `HTTP 503 …: …` read as the real
+        /// client's transient failures.
+        pub fail_message: Mutex<Option<String>>,
+        /// Only the `n`th call of `fail` fails (1-based); `None`, every one.
+        pub fail_nth: Mutex<Option<usize>>,
         pub public_key: Mutex<Option<agora_agentkit::crypto::VerifyingKey>>,
         /// What the server lists as the agent's rotations.
         pub rotations: Mutex<Vec<KeyRotation>>,
@@ -888,6 +894,8 @@ pub mod fake {
                 keys: Mutex::default(),
                 calls: Mutex::default(),
                 fail: Mutex::default(),
+                fail_message: Mutex::default(),
+                fail_nth: Mutex::default(),
                 public_key: Mutex::default(),
                 rotations: Mutex::default(),
                 blobs: Mutex::default(),
@@ -904,9 +912,20 @@ pub mod fake {
         }
 
         fn call(&self, name: &'static str) -> Result<(), String> {
-            self.calls.lock().unwrap().push(name.to_string());
+            let nth = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(name.to_string());
+                calls.iter().filter(|c| *c == name).count()
+            };
             match *self.fail.lock().unwrap() {
-                Some(f) if f == name => Err(format!("{name} refused")),
+                Some(f) if f == name && self.fail_nth.lock().unwrap().is_none_or(|n| n == nth) => {
+                    Err(self
+                        .fail_message
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| format!("{name} refused")))
+                }
                 _ => Ok(()),
             }
         }

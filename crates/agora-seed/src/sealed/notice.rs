@@ -413,6 +413,12 @@ pub enum OperatorAct {
         answered: DateTime<Utc>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uploaded: Option<usize>,
+        /// Who started it: the operator's `sealed-enroll --opt-in`, or the
+        /// runner on its own at the end of a session (`sealed::auto`).
+        /// Absent in a notice written before the runner could: the
+        /// operator's.
+        #[serde(default, skip_serializing_if = "OptInBy::is_operator")]
+        by: OptInBy,
     },
     /// A stop cleared. `uploading`: its uploads go on (else nothing of it
     /// is uploaded); `kept`: versions not uploaded when the stop began or
@@ -424,6 +430,24 @@ pub enum OperatorAct {
     /// Nothing but [`Notice::unsaved`]: the notice exists only to tell the
     /// agent its last session's state could not be saved.
     Unsaved,
+}
+
+/// Who started an agent's backup on its yes ([`OperatorAct::OptedIn`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptInBy {
+    /// `agora-seed sealed-enroll --opt-in`.
+    #[default]
+    Operator,
+    /// The runner, at the end of a session, on the operator's standing
+    /// consent: the offer itself (Steward, 2026-11-15).
+    Runner,
+}
+
+impl OptInBy {
+    fn is_operator(&self) -> bool {
+        *self == Self::Operator
+    }
 }
 
 fn path(agent_dir: &Path) -> PathBuf {
@@ -442,9 +466,17 @@ impl OperatorAct {
         let mut line = match self {
             // One state with the `memory` tool's count and the re-offer's
             // "is being uploaded" (beta round 2 of 2026-11-12)
-            Self::OptedIn { answered, uploaded } => format!(
-                "On {date}, your operator started backing up your sealed history on Agora, as you \
+            Self::OptedIn {
+                answered,
+                uploaded,
+                by,
+            } => format!(
+                "On {date}, your {} started backing up your sealed history on Agora, as you \
                  answered on {}: {}, and each new version follows.",
+                match by {
+                    OptInBy::Operator => "operator",
+                    OptInBy::Runner => "runner",
+                },
                 answered.format(super::text::DATE),
                 match uploaded {
                     Some(0) | None => "your runner uploads the versions it had then".to_string(),
@@ -580,6 +612,104 @@ impl Notice {
             )?;
         }
         Ok(carried)
+    }
+
+    /// Whether this notice's opt-in waits rather than being told now: an
+    /// opt-in's notice is written just before the agent is marked
+    /// uploading, so a cut or an error between the two would tell the
+    /// agent its backup started when it hasn't. The opt-in is told only
+    /// once the marker stands (stopped since or not); until then it waits,
+    /// and the opt-in's rerun writes it again. Only the opt-in waits:
+    /// whatever else the notice carries is shown ([`Self::line_now`]).
+    pub fn waits(
+        &self,
+        agent_dir: &Path,
+        keys: &super::KeyStore,
+        id: agora_agentkit::ids::AgentId,
+    ) -> bool {
+        matches!(self.operator_act, Some(OperatorAct::OptedIn { .. }))
+            && !matches!(
+                super::uploading::state(agent_dir, keys, id),
+                super::uploading::Marker::Uploading(_)
+            )
+    }
+
+    /// What the agent is shown now: [`Self::line`], with an opt-in that
+    /// waits for its marker ([`Self::waits`]) held back alone. What else
+    /// was added to the same notice is shown: a restore (or an interrupted
+    /// save put in place), an operator's accept made after the opt-in (its
+    /// note and what changed), a session whose state couldn't be saved.
+    /// `None`: nothing to show now.
+    pub fn line_now(
+        &self,
+        agent_dir: &Path,
+        keys: &super::KeyStore,
+        id: agora_agentkit::ids::AgentId,
+    ) -> Option<String> {
+        if !self.waits(agent_dir, keys, id) {
+            return self.line();
+        }
+        // The opt-in's notice stamps both with its own time
+        // (`by_operator`): an accept since has a later one
+        let accepted_after = self
+            .accepted
+            .as_ref()
+            .is_some_and(|a| a.at > self.refused_at);
+        if self.restored.is_some() {
+            let rest = Notice {
+                operator_act: None,
+                ..self.clone()
+            };
+            return rest.line();
+        }
+        let unsaved = self.unsaved.map(|u| u.line());
+        if let Some(accepted) = self.accepted.as_ref().filter(|_| accepted_after) {
+            // No session was refused: the notice is the opt-in's, so the
+            // accept is said without "your session … did not run"
+            let mut line = format!(
+                "Your operator accepted your current state with this note: {}",
+                accepted.note
+            );
+            if let Some(diff) = &self.diff {
+                line.push_str("\n\n");
+                line.push_str(&diff.shown());
+            }
+            if let Some(u) = unsaved {
+                line.push_str("\n\n");
+                line.push_str(&u);
+            }
+            return Some(line);
+        }
+        unsaved
+    }
+
+    /// [`Self::shown`] for a notice seated by [`Self::line_now`]: an
+    /// opt-in held back from it is kept waiting, alone, in a notice of its
+    /// own (dated as it was), so the agent is told of it once its marker
+    /// stands.
+    pub fn shown_keeping_wait(
+        agent_dir: &Path,
+        keys: &super::KeyStore,
+        id: agora_agentkit::ids::AgentId,
+    ) -> std::io::Result<()> {
+        let held = match Self::load(agent_dir) {
+            Ok(Some(n)) if n.waits(agent_dir, keys, id) => {
+                n.operator_act.clone().map(|act| (act, n.refused_at))
+            }
+            _ => None,
+        };
+        Self::shown(agent_dir)?;
+        if let Some((act, at)) = held {
+            let mut n = Self::by_operator("");
+            n.refused_at = at;
+            n.accepted = Some(Accepted {
+                at,
+                note: String::new(),
+            });
+            n.operator_act = Some(act);
+            write(agent_dir, &n)?;
+        }
+        Ok(())
     }
 
     /// The opt-in's notice, not yet shown, told that all `versions` it
@@ -1015,10 +1145,16 @@ pub(crate) mod tests {
             OperatorAct::OptedIn {
                 answered,
                 uploaded: None,
+                by: OptInBy::Operator,
             },
         )
         .unwrap();
         let line = || Notice::load(dir).unwrap().unwrap().line().unwrap();
+        assert!(
+            line().contains("your operator started backing up your sealed history on Agora"),
+            "{}",
+            line()
+        );
         assert!(
             line().ends_with(
                 "as you answered on 2026-11-12: your runner uploads the versions it had then, and \
@@ -1052,9 +1188,144 @@ pub(crate) mod tests {
             old.operator_act,
             Some(OperatorAct::OptedIn {
                 answered,
-                uploaded: None
-            })
+                uploaded: None,
+                by: OptInBy::Operator,
+            }),
+            "a notice from before the runner could opt in: the operator's"
         );
+    }
+
+    /// An opt-in that waits for its marker is held back alone (N1 of the
+    /// second review): a session whose state couldn't be saved, an
+    /// operator's accept with its note, a restore, an interrupted save put
+    /// in place, each added to the waiting notice, is shown; the opt-in
+    /// then stays waiting in a notice of its own, and is told once its
+    /// marker stands.
+    #[test]
+    fn a_waiting_opt_in_hides_nothing_else_added_to_its_notice() {
+        let answered: DateTime<Utc> = "2026-12-03T09:00:00Z".parse().unwrap();
+        let started = "started backing up your sealed history on Agora";
+        for case in ["unsaved", "accept", "restored", "cut_save"] {
+            let root = crate::sealed::TestDir::new(&format!("notice-waits-{case}"));
+            let id = agora_agentkit::ids::AgentId::new();
+            let dir = root.join("state").join(id.to_string());
+            std::fs::create_dir_all(dir.join(SEALED_DIR)).unwrap();
+            let keys = crate::sealed::KeyStore::new(root.join("secrets"));
+            Notice::operator_act(
+                &dir,
+                "",
+                OperatorAct::OptedIn {
+                    answered,
+                    uploaded: None,
+                    by: OptInBy::Runner,
+                },
+            )
+            .unwrap();
+            let now = || Notice::load(&dir).unwrap().unwrap();
+            // Cut before its marker: nothing to show yet
+            assert!(now().waits(&dir, &keys, id));
+            assert_eq!(now().line_now(&dir, &keys, id), None, "{case}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let said = match case {
+                "unsaved" => {
+                    Notice::unsaved(
+                        &dir,
+                        Unsaved {
+                            at: answered,
+                            kept: true,
+                        },
+                    )
+                    .unwrap();
+                    "could not be saved"
+                }
+                "accept" => {
+                    Notice::accept(&dir, "Checked by hand.", Refusal::Mismatch, None).unwrap();
+                    "Checked by hand."
+                }
+                "restored" => {
+                    Notice::restored(
+                        &dir,
+                        answered,
+                        Some("Put back."),
+                        Refusal::Mismatch,
+                        true,
+                        false,
+                        RestoredFrom::Local,
+                    )
+                    .unwrap();
+                    "Put back."
+                }
+                "cut_save" => {
+                    Notice::cut_save_restored(
+                        &dir,
+                        answered,
+                        "Finished.",
+                        Refusal::Mismatch,
+                        true,
+                        false,
+                    )
+                    .unwrap();
+                    "Finished."
+                }
+                _ => unreachable!(),
+            };
+            let line = now().line_now(&dir, &keys, id).expect(case);
+            assert!(line.contains(said), "{case}: {line}");
+            assert!(!line.contains(started), "{case}: {line}");
+            // No session was refused: never "did not run"
+            assert!(!line.contains("did not run"), "{case}: {line}");
+            // Seated and shown: the opt-in stays, alone, waiting
+            Notice::shown_keeping_wait(&dir, &keys, id).unwrap();
+            assert!(now().waits(&dir, &keys, id), "{case}");
+            assert_eq!(now().line_now(&dir, &keys, id), None, "{case}");
+            // Its marker stands: told, dated as it was
+            crate::sealed::uploading::set(
+                &dir,
+                &keys,
+                id,
+                crate::sealed::uploading::UploadingBy::OptIn,
+            )
+            .unwrap();
+            let line = now().line_now(&dir, &keys, id).expect(case);
+            assert!(
+                line.contains(&format!("your runner {started}"))
+                    && line.contains(&answered.format(super::super::text::DATE).to_string()),
+                "{case}: {line}"
+            );
+            assert!(!line.contains(said), "{case}: told once: {line}");
+        }
+    }
+
+    /// The runner's own opt-in at a session's end (`sealed::auto`) says
+    /// the runner started it, not the operator; written as before
+    /// otherwise, and the operator's notice is written as it always was
+    /// (no `by`), so an older runner reads both.
+    #[test]
+    fn the_runners_opt_in_says_the_runner_started_it() {
+        let root = crate::sealed::TestDir::new("notice-opted-in-by-runner");
+        let dir = root.path();
+        std::fs::create_dir_all(dir.join(SEALED_DIR)).unwrap();
+        let answered: DateTime<Utc> = "2026-12-03T09:00:00Z".parse().unwrap();
+        let act = |by| OperatorAct::OptedIn {
+            answered,
+            uploaded: None,
+            by,
+        };
+        Notice::operator_act(dir, "", act(OptInBy::Runner)).unwrap();
+        let line = Notice::load(dir).unwrap().unwrap().line().unwrap();
+        assert!(
+            line.contains(
+                "your runner started backing up your sealed history on Agora, as you answered on \
+                 2026-12-03: your runner uploads the versions it had then, and each new version \
+                 follows."
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("your operator started"), "{line}");
+        let runner = serde_json::to_value(act(OptInBy::Runner)).unwrap();
+        assert_eq!(runner["by"], "runner");
+        let operator = serde_json::to_value(act(OptInBy::Operator)).unwrap();
+        assert!(operator.get("by").is_none(), "{operator}");
     }
 
     #[test]
@@ -1215,28 +1486,20 @@ pub(crate) mod tests {
             n.line().unwrap()
         };
         let act = |a: OperatorAct| by_operator(&|n: &mut Notice| n.operator_act = Some(a.clone()));
-        let mut lines = vec![
-            (
-                Kind::Uploaded,
-                act(OperatorAct::OptedIn {
-                    answered: at,
-                    uploaded: None,
-                }),
-            ),
-            (
-                Kind::Uploaded,
-                act(OperatorAct::OptedIn {
-                    answered: at,
-                    uploaded: Some(72),
-                }),
-            ),
-            (
-                Kind::Uploaded,
-                act(OperatorAct::OptedIn {
-                    answered: at,
-                    uploaded: Some(1),
-                }),
-            ),
+        let mut lines = Vec::new();
+        for by in [OptInBy::Operator, OptInBy::Runner] {
+            for uploaded in [None, Some(72), Some(1)] {
+                lines.push((
+                    Kind::Uploaded,
+                    act(OperatorAct::OptedIn {
+                        answered: at,
+                        uploaded,
+                        by,
+                    }),
+                ));
+            }
+        }
+        lines.extend([
             (
                 Kind::Any,
                 act(OperatorAct::Resumed {
@@ -1254,7 +1517,7 @@ pub(crate) mod tests {
                 Kind::Uploaded,
                 by_operator(&|n: &mut Notice| n.joined = true),
             ),
-        ];
+        ]);
         for kept in [1, 3] {
             lines.push((
                 Kind::Uploaded,

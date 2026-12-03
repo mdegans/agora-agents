@@ -887,6 +887,7 @@ pub mod tests {
                     note_dropped: None,
                     apply_failed: None,
                 },
+                operator_acts: None,
             }],
             ..SealLedger::default()
         };

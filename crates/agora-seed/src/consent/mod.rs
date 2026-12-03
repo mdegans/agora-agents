@@ -217,6 +217,10 @@ pub struct ConsentRuntime {
     /// What the `memory` tool fetches pruned sealed versions with: Agora,
     /// behind [`crate::sealed::api::UploadGuard`].
     pub memory_api: Arc<dyn crate::sealed::api::SealedApi>,
+    /// Where a session's end asks the runner to start the agent's uploads
+    /// on its yes ([`crate::sealed::auto`]); off unless
+    /// [`Self::with_sealed_opt_in`] (a dry run, the tests).
+    pub sealed_opt_in: Option<Arc<crate::sealed::auto::OptInQueue>>,
 }
 
 /// Lines the sealed-state start check left for an agent's intro.
@@ -274,6 +278,7 @@ impl ConsentRuntime {
                 )),
             )),
             client,
+            sealed_opt_in: None,
         })
     }
 
@@ -314,6 +319,20 @@ impl ConsentRuntime {
     ) -> Self {
         self.sealed_state = offer;
         self.sealed_seats = seats;
+        self
+    }
+
+    /// At the end of each session that saved, offer the agent to `queue`,
+    /// for the runner to start its uploads if its yes is in force and they
+    /// haven't started ([`crate::sealed::auto`]).
+    /// `None`: the automatic opt-in is held off
+    /// ([`sealed_state::SealedStateConfig::auto_opt_in`]): no session's
+    /// end queues anything, and agents are told their operator acts.
+    pub fn with_sealed_opt_in(
+        mut self,
+        queue: Option<Arc<crate::sealed::auto::OptInQueue>>,
+    ) -> Self {
+        self.sealed_opt_in = queue;
         self
     }
 }
