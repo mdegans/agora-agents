@@ -185,7 +185,9 @@ pub enum AlertKind {
     SealedStateKeysWithoutState,
     /// An agent answered the sealed-state question again: its operator's
     /// re-offer (`sealed-reoffer`), or, a bug, with none pending. Nothing
-    /// changed by the answer; the operator acts on it.
+    /// changed by the answer in the session; a yes from an agent not
+    /// uploading and not stopped is the runner's to act on at the
+    /// session's end (`sealed::auto`), anything else the operator's.
     SealedStateAnsweredAgain,
     /// The runner could not start the uploads of an agent whose yes is in
     /// force, at the end of its session (`sealed::auto`): nothing changed;
