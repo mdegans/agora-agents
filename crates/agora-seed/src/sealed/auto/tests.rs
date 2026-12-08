@@ -127,7 +127,13 @@ fn files(root: &Path, id: AgentId) -> BTreeMap<String, Vec<u8>> {
                 continue;
             }
             let name = e.file_name().to_string_lossy().to_string();
-            if name.ends_with(".lock") || name == "lock" || name == "state_key.wrap.json" {
+            // The record of a failed attempt is the one file a failure
+            // writes (`super::TRIED_FILE`), asserted on its own
+            if name.ends_with(".lock")
+                || name == "lock"
+                || name == "state_key.wrap.json"
+                || name == super::TRIED_FILE
+            {
                 continue;
             }
             out.insert(
@@ -319,6 +325,17 @@ async fn every_refusal_leaves_the_agent_as_it_is_and_alerts() {
             assert_eq!(files(&root, id), before, "{case}: {skip:#}");
         }
         assert!(!crate::sealed::uploads(&dir, &keys, id), "{case}");
+        // The failure is on record for the agent's next session, with its
+        // cause (beta round of 2026-12-08); not where its directory
+        // couldn't be written (logged)
+        let tried = super::Tried::load(&dir);
+        if case == "notice_fails" {
+            assert_eq!(tried, None, "{case}");
+        } else {
+            let tried = tried.expect("a failure recorded");
+            assert_eq!(tried.cause, super::Cause::of(&skip), "{case}");
+            assert!(tried.at <= chrono::Utc::now(), "{case}");
+        }
         assert!(
             guard
                 .calls

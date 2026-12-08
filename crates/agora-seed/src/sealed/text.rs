@@ -36,7 +36,7 @@
 //! | the operator's commands on it | said as what they do ("versions saved while backing up was stopped", "those your runner holds back while your backup and your sealed history disagree, Agora can't be reached, or a save couldn't be sealed": the kinds of `check::Hold`) |
 //! | where the keys are | "kept only by your operator, never by Agora: your runner stores them on that machine, in a folder of their own beside your state's, unless your operator arranges otherwise" (`<data>/secrets/<id>/` beside `<data>/state/<id>/`, one data directory, `consent/mod.rs`) |
 //! | the day an anchor covers | "by the end of that day (UTC)", in the offer "(UTC, give or take ten minutes)"; never "midnight" |
-//! | a version's date | when it was saved ("your earlier sealed version, head …, saved 2026-11-09"; "dated" where nothing could read it as the sealing date) |
+//! | a version's date | when it was saved ("the changes are counted from the version before it, head …, saved 2026-11-09", after "This version is the one you saved at the end of your last session, on …": both versions dated, beta round of 2026-12-08; "dated" where nothing could read it as the sealing date) |
 //! | a history begun from the runner's copies | "Your sealed history began on {day}: the versions dated before then were sealed together that day, from copies your runner had kept, so it can't show any change made to them before then." (the `memory` log, and the verdict for an agent with `sealed/chain_began.json`) |
 //! | an agent whose history never went to Agora | "your runner does not back it up on Agora, and its files show no version of it ever backed up there" |
 //!
@@ -516,6 +516,7 @@ mod tests {
             "ack_line",
             "ack_line (re-offer)",
             "ack_line (re-offer, stopped)",
+            "ack_line (tried)",
             "verdict",
             "HEAD_MARKER",
             "FORK_LINE",

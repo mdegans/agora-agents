@@ -2152,8 +2152,11 @@ where
         let stopped = crate::sealed::stop::is_stopped(&self.agent_dir())
             || crate::sealed::stop::durable(&keys, self.inner.id()).map_or(true, |d| d.is_some());
         let runner_acts = self.runner_acts();
+        // The runner's last failed attempt to start the uploads, if any:
+        // the line says it was tried, why it failed, and when again
+        let tried = crate::sealed::auto::Tried::load(&self.agent_dir());
         if let Some(ledger) = self.sealed.ledger.as_mut()
-            && let Some(line) = ledger.ack_line(uploading, stopped, runner_acts)
+            && let Some(line) = ledger.ack_line(uploading, stopped, runner_acts, tried)
         {
             ledger.acknowledge();
             self.sealed.dirty = true;
@@ -9205,7 +9208,7 @@ mod tests {
             next.on_init().await.unwrap();
             let seen = serde_json::to_string(&next.prompt().messages).unwrap();
             let said = if on {
-                "your runner starts backing it up when one of your sessions ends"
+                "your runner has not yet tried to start backing it up"
             } else {
                 "backing up starts, or resumes, only when your operator acts on your answer"
             };
@@ -9443,7 +9446,7 @@ mod tests {
             let seen = serde_json::to_string(&next.prompt().messages).unwrap();
             // Told back: the runner's, or that its operator acts
             assert_eq!(
-                seen.contains("your runner starts backing it up when one of your sessions ends"),
+                seen.contains("your runner has not yet tried to start backing it up"),
                 runner,
                 "{case}: {seen}"
             );

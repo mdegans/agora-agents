@@ -327,7 +327,140 @@ pub async fn attempt(
                 error = %format!("{skip:#}"),
                 "an opt-in by the runner failed"
             );
+            let tried = Tried {
+                at: chrono::Utc::now(),
+                cause: Cause::of(&skip),
+            };
+            let dir = state_dir.join(id.to_string());
+            match tokio::task::spawn_blocking(move || tried.write(&dir)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(
+                    event_type = "sealed_auto_opt_in_tried_not_recorded",
+                    agent_id = %id,
+                    error = %e,
+                    "the failed opt-in wasn't recorded: the agent's next session says the runner hasn't tried"
+                ),
+                // The blocking task panicked or was cancelled
+                Err(e) => tracing::warn!(
+                    event_type = "sealed_auto_opt_in_tried_not_recorded",
+                    agent_id = %id,
+                    error = %e,
+                    "the failed opt-in wasn't recorded: the agent's next session says the runner hasn't tried"
+                ),
+            }
             Attempt::Left(skip)
+        }
+    }
+}
+
+/// `<agent_dir>/sealed/opt_in_tried.json`: the runner's last failed
+/// attempt to start the agent's uploads on its yes ([`attempt`]), so the
+/// next session's told-back line can say it was tried and why it failed,
+/// not only that it hasn't happened (beta round of 2026-12-08,
+/// beta-backup: "has not yet; it tries again later" couldn't be told
+/// from a failure). Runner bookkeeping, like `inclusion.json`: no memory,
+/// no soul. Replaced whole by each failure, never deleted: a success
+/// leaves it, and is read as one by the agent being uploaded; an older
+/// one than the answer in force is not read as about it
+/// ([`crate::consent::sealed_state::ledger::SealLedger::ack_line`]).
+pub const TRIED_FILE: &str = "opt_in_tried.json";
+
+/// A failed attempt, as [`TRIED_FILE`] holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Tried {
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub cause: Cause,
+}
+
+/// Why an attempt failed, in the terms the agent is told
+/// ([`Cause::said`]); the error itself is in the runner's log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    /// [`Skip::transient`]: Agora unreachable, or a 5xx.
+    Unreachable,
+    /// [`Skip::Busy`].
+    Busy,
+    /// [`Skip::NoState`], [`Skip::NotChained`].
+    NotSetUp,
+    /// [`Skip::Cannot`]: the operator repairs it first.
+    Repair,
+    /// Anything else: an error, or what changed under the locks.
+    Other,
+}
+
+impl Cause {
+    pub fn of(skip: &Skip) -> Self {
+        match skip {
+            s if s.transient() => Self::Unreachable,
+            Skip::Busy => Self::Busy,
+            Skip::NoState | Skip::NotChained => Self::NotSetUp,
+            Skip::Cannot { .. } => Self::Repair,
+            _ => Self::Other,
+        }
+    }
+
+    /// The cause and when it is tried again, after "and it failed: ".
+    pub fn said(self) -> &'static str {
+        match self {
+            Self::Unreachable => {
+                "Agora couldn't be reached, or had an error of its own. Your runner tries again \
+                 at the end of this session"
+            }
+            Self::Busy => {
+                "another program on your operator's machine was using your state at the time. \
+                 Your runner tries again at the end of this session"
+            }
+            Self::NotSetUp => {
+                "your sealed history couldn't be found on your operator's machine. Your runner \
+                 tries again at the end of this session, and it can't succeed until your \
+                 operator has set it up"
+            }
+            Self::Repair => {
+                "something in your sealed history on your operator's machine needs your \
+                 operator's repair first. Your runner tries again at the end of this session, \
+                 and it can't succeed until your operator has repaired it"
+            }
+            Self::Other => {
+                "an error, which your runner logged for your operator. Your runner tries again \
+                 at the end of this session"
+            }
+        }
+    }
+}
+
+impl Tried {
+    fn path(agent_dir: &Path) -> PathBuf {
+        agent_dir
+            .join(agora_agentkit::state::storage::SEALED_DIR)
+            .join(TRIED_FILE)
+    }
+
+    /// Replace the record: atomic, 0600.
+    pub fn write(&self, agent_dir: &Path) -> std::io::Result<()> {
+        let body = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        super::write_private(&Self::path(agent_dir), &body)
+    }
+
+    /// The record, if there is one. One that can't be read is logged and
+    /// read as none: the line then says the runner hasn't tried, which
+    /// the log contradicts for the operator.
+    pub fn load(agent_dir: &Path) -> Option<Self> {
+        let path = Self::path(agent_dir);
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "opt-in record unreadable");
+                return None;
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "opt-in record unparseable");
+                None
+            }
         }
     }
 }
