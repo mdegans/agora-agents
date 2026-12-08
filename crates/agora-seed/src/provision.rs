@@ -18,9 +18,14 @@
 //! agents on the account page then.
 //!
 //! **What it refuses:** a data dir under the fleet's (`~/agents/agora`), or with a
-//! `state` component in its path, symlinks resolved, and one holding an agent on another
-//! model. Agents on the same model may share a data dir. It reads only their `model` and
-//! the name their soul gives.
+//! `state` component in its path, symlinks resolved; one holding an agent on another
+//! model, an agent whose state won't load, or an agent directory with no state that
+//! isn't a provisioning cut before its first save (a chained agent that lost its state
+//! is for repair); and, unless `--provision-into-existing`, one already holding another
+//! agent or a sealed roster listing one. It reads only each agent's `model` and the name
+//! its soul gives. The install runs holding `runner.lock` exclusively, so never while a
+//! runner of that data dir runs, and records the agent in the sealed roster itself: a
+//! failure there fails the provisioning, and a rerun repairs it.
 //!
 //! **In two halves,** for an operator whose only credential is a hardware key, which
 //! signs through `agora-operator` (this runner links no PC/SC): [`prepare`]
@@ -61,6 +66,17 @@ pub struct Operator {
     pub key_file: PathBuf,
 }
 
+/// Whether provisioning may add an agent to a data dir that already holds
+/// others (`--provision-into-existing`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Existing {
+    /// Refuse a data dir holding another agent or a sealed roster that
+    /// lists one: a test agent gets a data dir of its own
+    Refuse,
+    /// Add the agent beside those already there (all on the same model)
+    Allow,
+}
+
 /// Register the agent `spec` describes and write its state and key under
 /// `data_dir`, on `model`. Returns the new agent's id.
 pub async fn provision(
@@ -69,14 +85,19 @@ pub async fn provision(
     server_url: url::Url,
     data_dir: &Path,
     model: ModelInfo,
+    existing: Existing,
 ) -> Result<AgentId> {
     let spec = load_spec(spec_path).await?;
     let signer = agora_agent_lib::operator_register::software_signer(&operator.key_file)?;
     let name = spec.soul.agent_name().context("the soul's name")?;
-    let (dirs, _) = checked(data_dir, &model, &name).await?;
+    let (dirs, survey) = checked(data_dir, &model, &name).await?;
+    let pending_path = pending_path(data_dir, &name);
+    survey.refuse_others(data_dir, None, pending_path.exists(), existing)?;
+    // Before the request: an agent registered that couldn't then be
+    // installed, because a runner holds the data dir, would wait on a rerun
+    let _runner = lock_runner(data_dir)?;
     dirs.make_writable().await?;
 
-    let pending_path = pending_path(data_dir, &name);
     let pending = Pending::load_or_create(&pending_path, Pending::new_key_hex)?;
     let key = pending.signing_key(&pending_path)?;
     let registered = agora_agent_lib::operator_register::register_agent(
@@ -121,49 +142,60 @@ impl Prepared {
     }
 
     /// The `agora-operator register-agent` command that registers it on
-    /// `server`, quoted for a POSIX shell. Without `--yes`, so the operator
-    /// confirms the server and the credential before anything is signed
+    /// `server`, quoted for a shell. Every value as `--flag=value`, so one
+    /// that begins with `-` is still a value. Without `--yes`, so the
+    /// operator confirms the server and the credential before anything is
+    /// signed
     pub fn register_command(&self, server: &url::Url) -> String {
         let mut words = vec![
             "agora-operator".to_owned(),
-            "--server".to_owned(),
-            shell_quote(server.as_str()),
+            flag("--server", server.as_str()),
             "register-agent".to_owned(),
-            "--name".to_owned(),
-            shell_quote(self.name.as_str()),
-            "--public-key".to_owned(),
-            self.public_key_hex.clone(),
-            "--action-id".to_owned(),
-            self.action_id.to_string(),
+            flag("--name", self.name.as_str()),
+            flag("--public-key", &self.public_key_hex),
+            flag("--action-id", &self.action_id.to_string()),
         ];
-        for (flag, value) in [
+        for (name, value) in [
             ("--display-name", &self.display_name),
             ("--bio", &self.bio),
             ("--model-info", &self.model_info),
         ] {
             if let Some(value) = value {
-                words.push(flag.to_owned());
-                words.push(shell_quote(value));
+                words.push(flag(name, value));
             }
         }
         words.join(" ")
     }
 
     /// The command that finishes it here once registered, with the id
-    /// `register-agent` printed in place of `AGENT_ID`
-    pub fn finish_command(&self, spec_path: &Path, data_dir: &Path, server: &url::Url) -> String {
-        [
+    /// `register-agent` printed in place of `AGENT_ID`. Its paths are
+    /// absolute, so it runs from any directory
+    pub fn finish_command(
+        &self,
+        spec_path: &Path,
+        data_dir: &Path,
+        server: &url::Url,
+        existing: Existing,
+    ) -> String {
+        // Fails only without a current directory, when the path as given is
+        // what there is to print
+        let absolute = |p: &Path| {
+            std::path::absolute(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .display()
+                .to_string()
+        };
+        let mut words = vec![
             "agora-seed".to_owned(),
-            "--provision".to_owned(),
-            shell_quote(&spec_path.display().to_string()),
-            "--provision-registered".to_owned(),
-            "AGENT_ID".to_owned(),
-            "--data-dir".to_owned(),
-            shell_quote(&data_dir.display().to_string()),
-            "--server-url".to_owned(),
-            shell_quote(server.as_str()),
-        ]
-        .join(" ")
+            flag("--provision", &absolute(spec_path)),
+            flag("--provision-registered", "AGENT_ID"),
+            flag("--data-dir", &absolute(data_dir)),
+            flag("--server-url", server.as_str()),
+        ];
+        if existing == Existing::Allow {
+            words.push("--provision-into-existing".to_owned());
+        }
+        words.join(" ")
     }
 }
 
@@ -175,25 +207,27 @@ impl Prepared {
 ///
 /// Refuses a data dir that already holds a pending file for this name (and
 /// says what it holds, so the registration can still be sent or finished),
-/// or an agent of this name.
+/// an agent of this name, or, without [`Existing::Allow`], any other agent.
 pub async fn prepare(
     spec_path: &Path,
     server_url: &url::Url,
     data_dir: &Path,
     model: ModelInfo,
+    existing: Existing,
 ) -> Result<Prepared> {
     let spec = load_spec(spec_path).await?;
     let name = spec.soul.agent_name().context("the soul's name")?;
-    let (dirs, here) = checked(data_dir, &model, &name).await?;
-    if let Some(id) = here {
+    let (dirs, survey) = checked(data_dir, &model, &name).await?;
+    if let Some(id) = survey.named {
         anyhow::bail!(
             "{} already holds {name} as agent {id}: it is provisioned here, so there is nothing to \
              prepare. To make another agent, give the spec another name",
-            data_dir.join("state").display()
+            dirs.state.display()
         );
     }
-    dirs.make_writable().await?;
     let pending_path = pending_path(data_dir, &name);
+    survey.refuse_others(data_dir, None, pending_path.exists(), existing)?;
+    dirs.make_writable().await?;
     let mut made = false;
     let pending = Pending::load_or_create(&pending_path, || {
         made = true;
@@ -211,7 +245,7 @@ pub async fn prepare(
              If not, register it with\n  {}",
             pending_path.display(),
             prepared.action_id,
-            prepared.finish_command(spec_path, data_dir, server_url),
+            prepared.finish_command(spec_path, data_dir, server_url, existing),
             prepared.register_command(server_url)
         );
     }
@@ -222,11 +256,13 @@ pub async fn prepare(
 /// registered from [`prepare`]'s pending file by another tool. Checks with
 /// `server_url` that agent `id` exists, is named as the spec says, and holds
 /// the pending file's key (a public lookup by name, then a signed read of the
-/// agent's own settings, which changes nothing); then installs exactly as
-/// [`provision`] does after its request, and removes the pending file.
+/// agent's own settings, which changes nothing); then, holding `runner.lock`
+/// exclusively, installs exactly as [`provision`] does after its request, and
+/// removes the pending file.
 ///
-/// Nothing is written before the check passes. A rerun after a crash picks
-/// up where it stopped, as [`provision`]'s does: the pending file stays until
+/// A refusal before the install writes nothing (a rerun after a crash may
+/// find the files an earlier run left). A rerun after a crash picks up
+/// where it stopped, as [`provision`]'s does: the pending file stays until
 /// the end.
 pub async fn complete_registered(
     spec_path: &Path,
@@ -234,20 +270,22 @@ pub async fn complete_registered(
     server_url: &url::Url,
     data_dir: &Path,
     model: ModelInfo,
+    existing: Existing,
 ) -> Result<()> {
     let spec = load_spec(spec_path).await?;
     let name = spec.soul.agent_name().context("the soul's name")?;
-    let (dirs, here) = checked(data_dir, &model, &name).await?;
+    let (dirs, survey) = checked(data_dir, &model, &name).await?;
     let state_display = dirs.state.display();
-    match here {
+    match survey.named {
         Some(other) if other != id => anyhow::bail!(
-            "{state_display} already holds {name} as agent {other}, not {id}: nothing was written"
+            "{state_display} already holds {name} as agent {other}, not {id}: this run wrote \
+             nothing"
         ),
         _ => {}
     }
     let pending_path = pending_path(data_dir, &name);
     let Some(pending) = Pending::load(&pending_path)? else {
-        if here == Some(id) {
+        if survey.named == Some(id) {
             anyhow::bail!(
                 "nothing to do: {state_display} already holds {name} as agent {id}, and {} is \
                  gone, as it is once provisioning has finished",
@@ -256,21 +294,36 @@ pub async fn complete_registered(
         }
         anyhow::bail!(
             "no registration of {name} is prepared here: {} doesn't exist. Run \
-             --provision-prepare first, then register the key it prints; nothing was written",
+             --provision-prepare first, then register the key it prints; this run wrote nothing",
             pending_path.display()
         );
     };
+    survey.refuse_others(data_dir, Some(id), true, existing)?;
     let key = pending.signing_key(&pending_path)?;
     verify_registered(server_url, &name, id, &key, &spec)
         .await
         .with_context(|| {
             format!(
-                "agent {id} was not installed: nothing was written, and {} is kept",
+                "agent {id} wasn't installed: this run wrote nothing, and {} is kept",
                 pending_path.display()
             )
         })?;
+    let _runner = lock_runner(data_dir)?;
     dirs.make_writable().await?;
     complete(&dirs, id, &key, spec, model, &pending_path).await
+}
+
+/// `runner.lock` held exclusively until dropped, as `sealed-enroll` holds it:
+/// no runner may run an agent of this data dir while its roster and chains
+/// are written
+fn lock_runner(data_dir: &Path) -> Result<std::fs::File> {
+    crate::sealed::session::runner_exclusive(data_dir).with_context(|| {
+        format!(
+            "provisioning writes into {}'s state, secrets and roster, so it runs only while no \
+             runner does",
+            data_dir.display()
+        )
+    })
 }
 
 /// That `server` holds agent `id` under `name` with `key`'s public half. The
@@ -330,10 +383,13 @@ async fn verify_registered(
     }
     if !differ.is_empty() {
         let fields = differ.join(", ");
-        tracing::warn!(agent_id = %id, agent_name = %name, fields = %fields, "registered profile differs from the spec");
-        eprintln!(
-            "Note: {name}'s profile on {server} differs from the spec in {fields}. Installing \
-             anyway; change it with agora-operator update-profile if that wasn't meant"
+        tracing::warn!(
+            event_type = "provision_profile_differs",
+            agent_id = %id,
+            agent_name = %name,
+            fields = %fields,
+            "the registered profile differs from the spec; installing anyway (change it with \
+             agora-operator update-profile if that wasn't meant)"
         );
     }
     Ok(())
@@ -364,19 +420,16 @@ impl Dirs {
     }
 }
 
-/// The data dir checked ([`check_data_dir`]), writing nothing, with the
-/// agent already in it under `name`, if any
-async fn checked(
-    data_dir: &Path,
-    model: &ModelInfo,
-    name: &AgentName,
-) -> Result<(Dirs, Option<AgentId>)> {
+/// The data dir checked ([`check_data_dir`]), writing nothing, and what is
+/// in it
+async fn checked(data_dir: &Path, model: &ModelInfo, name: &AgentName) -> Result<(Dirs, Survey)> {
     let dirs = Dirs {
         state: data_dir.join("state"),
         secrets: data_dir.join("secrets"),
     };
-    let here = check_data_dir(data_dir, &dirs.state, model, name).await?;
-    Ok((dirs, here))
+    let home = dirs::home_dir();
+    let survey = check_data_dir(data_dir, &dirs.state, model, name, home.as_deref()).await?;
+    Ok((dirs, survey))
 }
 
 async fn load_spec(spec_path: &Path) -> Result<Spec> {
@@ -411,7 +464,7 @@ fn register_request(
 }
 
 /// After the agent exists: its key and state put in place ([`install`]), then
-/// the pending file removed
+/// the pending file removed. The caller holds `runner.lock` exclusively
 async fn complete(
     dirs: &Dirs,
     id: AgentId,
@@ -427,23 +480,54 @@ async fn complete(
     Pending::finish(pending_path)
 }
 
-/// `value` as one word for a POSIX shell
+/// `--name=value`, the value quoted for a shell
+fn flag(name: &str, value: &str) -> String {
+    format!("{name}={}", shell_quote(value))
+}
+
+/// `value` as one shell word: bare if it needs no quoting, in single quotes
+/// if it has no control characters, else in `$'…'` with those escaped (bash,
+/// zsh and POSIX.1-2024 sh read it), so the printed command shows no raw
+/// newline or escape sequence
 fn shell_quote(value: &str) -> String {
     let plain = !value.is_empty()
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@+,".contains(&b));
     if plain {
-        value.to_owned()
-    } else {
-        format!("'{}'", value.replace('\'', r"'\''"))
+        return value.to_owned();
     }
+    if !value.chars().any(char::is_control) {
+        return format!("'{}'", value.replace('\'', r"'\''"));
+    }
+    let mut quoted = String::from("$'");
+    for c in value.chars() {
+        match c {
+            '\n' => quoted.push_str(r"\n"),
+            '\t' => quoted.push_str(r"\t"),
+            '\r' => quoted.push_str(r"\r"),
+            '\\' => quoted.push_str(r"\\"),
+            '\'' => quoted.push_str(r"\'"),
+            c if c.is_control() => {
+                // `\u` takes up to four hex digits in bash and zsh; every
+                // control character fits in them
+                quoted.push_str(&format!(r"\u{:04x}", c as u32));
+            }
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
-/// Put the agent's key and state in place, on a first run or a retry. The key first: an
-/// agent with state and no key cannot act, and one with a key and no state is simply not
-/// run. A key that's there must be this key. State that's there stays: the runner may
-/// have run the agent already, and writing it would reset its memory.
+/// Put the agent's key and state in place, on a first run or a retry, and
+/// record it in the roster. The key first: an agent with state and no key
+/// cannot act, and one with a key and no state is simply not run. A key
+/// that's there must be this key. State that's there stays: the runner may
+/// have run the agent already, and writing it would reset its memory. No
+/// first state is written into a directory that holds a sealed chain: that
+/// is an agent whose state was lost, for repair, not a new one. The caller
+/// holds `runner.lock` exclusively.
 async fn install(
     secrets_dir: &Path,
     state_dir: PathBuf,
@@ -452,6 +536,7 @@ async fn install(
     state: impl FnOnce() -> Result<serde_json::Value>,
 ) -> Result<()> {
     use agora_agentkit::reactor::seed::Keyring;
+    use agora_agentkit::state::storage::AgentSeal;
     let keyring = FsKeyring::new(secrets_dir);
     match keyring.insert(id, key) {
         Ok(()) => {}
@@ -467,16 +552,24 @@ async fn install(
         }
         Err(e) => return Err(e).context("writing the agent's key"),
     }
+    let agent_dir = state_dir.join(id.to_string());
+    let seal = AgentSeal::new(&agent_dir, id);
     let mut storage = FsStorage::new(&state_dir);
     match storage.load_raw(id).await {
         Ok(_) => {}
         Err(FsStorageError::NotFound(_)) => {
+            if let Some(chain) = sealed_chain(&seal).await? {
+                anyhow::bail!(
+                    "agent {id} has no state in {} but {chain}: its state was lost, and a new \
+                     first state is not written over its chain. Repair it (see \
+                     docs/sealed-state-recovery.md in the agora repo)",
+                    agent_dir.display()
+                );
+            }
             // Its chain's genesis is `none` even if the chain below is cut
             // short and a later `sealed-enroll` makes it
             crate::sealed::write_private(
-                &state_dir
-                    .join(id.to_string())
-                    .join(crate::sealed::enroll::PROVISIONED),
+                &agent_dir.join(crate::sealed::enroll::PROVISIONED),
                 chrono::Utc::now().to_rfc3339().as_bytes(),
             )
             .context("marking the agent as provisioned here")?;
@@ -495,16 +588,61 @@ async fn install(
     // chained agent alone
     let enroller = crate::sealed::enroll::Enroller {
         keys: crate::sealed::KeyStore::new(secrets_dir),
-        state_dir,
+        state_dir: state_dir.clone(),
         restore: None,
     };
     match enroller
         .chain_as(id, false, crate::sealed::enroll::Genesis::New)
         .await
     {
-        Ok(_) | Err(crate::sealed::enroll::Skip::Chained) => Ok(()),
-        Err(e) => Err(anyhow::Error::new(e).context("chaining the agent's state")),
+        Ok(_) | Err(crate::sealed::enroll::Skip::Chained) => {}
+        Err(e) => return Err(anyhow::Error::new(e).context("chaining the agent's state")),
     }
+    // The roster learns its head here, not only in `chain_as`, which logs a
+    // failure and goes on: a failure is the provisioning's, and a rerun
+    // after a crash between the chain and the roster (where `chain_as`
+    // answers `Chained`) records it
+    let head = seal
+        .head()
+        .await
+        .context("reading the agent's sealed head")?
+        .with_context(|| format!("agent {id} was chained but has no sealed head"))?;
+    let data_dir = state_dir
+        .parent()
+        .with_context(|| format!("{} has no parent", state_dir.display()))?;
+    crate::sealed::roster::record(data_dir, id, head.head)
+        .await
+        .with_context(|| format!("recording agent {id}'s head in the sealed roster"))
+}
+
+/// What says `seal`'s agent has (or had) a sealed chain, if anything does
+async fn sealed_chain(
+    seal: &agora_agentkit::state::storage::AgentSeal,
+) -> Result<Option<&'static str>> {
+    Ok(
+        if seal
+            .is_enrolled()
+            .await
+            .context("reading the chain marker")?
+        {
+            Some("it is chained (sealed/chained)")
+        } else if seal
+            .has_legacy_marker()
+            .await
+            .context("reading the older chain marker")?
+        {
+            Some("it is chained (an older runner's sealed/enrolled)")
+        } else if seal
+            .head()
+            .await
+            .context("reading the sealed head")?
+            .is_some()
+        {
+            Some("a chain was begun (sealed/head.json)")
+        } else {
+            None
+        },
+    )
 }
 
 /// All this looks at in another agent's state: its model, and the name its
@@ -512,12 +650,12 @@ async fn install(
 #[derive(Deserialize)]
 struct JustTheModel {
     model: ModelInfo,
-    soul: JustTheName,
+    soul: Option<JustTheName>,
 }
 
 #[derive(Deserialize)]
 struct JustTheName {
-    name: String,
+    name: Option<String>,
 }
 
 fn resolved_fleet(home: &Path) -> Result<PathBuf> {
@@ -550,23 +688,98 @@ fn resolved(path: &Path) -> Result<PathBuf> {
     }
 }
 
+/// What [`check_data_dir`] found in a data dir
+#[derive(Debug, Default)]
+struct Survey {
+    /// The agent named as the spec says (ignoring ASCII case, as the
+    /// server's uniqueness rule does)
+    named: Option<AgentId>,
+    /// Every agent with state here
+    agents: Vec<AgentId>,
+    /// Agents whose provisioning was cut after its marker and before the
+    /// first save: no state, no chain
+    unstarted: Vec<AgentId>,
+    /// The agents the sealed roster lists, if there is one
+    roster: Option<Vec<AgentId>>,
+}
+
+impl Survey {
+    /// Without [`Existing::Allow`], refuses a data dir with any agent but
+    /// this one (`id`, or the one named as the spec says) or a roster listing
+    /// one. An agent cut before its first save is this one's when a
+    /// registration of this name is pending here (only provisioning makes
+    /// one)
+    fn refuse_others(
+        &self,
+        data_dir: &Path,
+        id: Option<AgentId>,
+        pending: bool,
+        existing: Existing,
+    ) -> Result<()> {
+        if existing == Existing::Allow {
+            return Ok(());
+        }
+        let ours = |a: &AgentId| Some(*a) == id || Some(*a) == self.named;
+        let mut others: Vec<AgentId> = self.agents.iter().copied().filter(|a| !ours(a)).collect();
+        if !pending {
+            others.extend(self.unstarted.iter().copied().filter(|a| !ours(a)));
+        }
+        let listed: Vec<AgentId> = self
+            .roster
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|a| !ours(a) && !(pending && self.unstarted.contains(a)))
+            .collect();
+        for a in listed {
+            if !others.contains(&a) {
+                others.push(a);
+            }
+        }
+        if others.is_empty() {
+            return Ok(());
+        }
+        let shown: Vec<String> = others.iter().take(5).map(AgentId::to_string).collect();
+        let more = others.len().saturating_sub(shown.len());
+        anyhow::bail!(
+            "{} already holds {} other agent{} ({}{}), in state/ or its sealed roster: a test \
+             agent gets a data dir of its own. Give a new --data-dir, or pass \
+             --provision-into-existing to add this one beside them (stop their runner first)",
+            data_dir.display(),
+            others.len(),
+            if others.len() == 1 { "" } else { "s" },
+            shown.join(", "),
+            if more > 0 {
+                format!(", and {more} more")
+            } else {
+                String::new()
+            }
+        )
+    }
+}
+
 /// A test agent's data dir holds test agents only: no `state` component in
-/// its path (the fleet's tree is `…/state`), and every agent already in it
-/// on `model`. Returns the one among them named `name`, if any
+/// its path (the fleet's tree is `…/state`), not under `home`'s fleet, and
+/// every agent already in it on `model`. An agent directory with no state
+/// is refused unless it is a provisioning cut before its first save (the
+/// `provisioned` marker, no chain). Reads, of each agent, its `model` and its
+/// soul's `name`, and writes nothing
 async fn check_data_dir(
     data_dir: &Path,
     state_dir: &Path,
     model: &ModelInfo,
     name: &AgentName,
-) -> Result<Option<AgentId>> {
+    home: Option<&Path>,
+) -> Result<Survey> {
+    use agora_agentkit::state::storage::AgentSeal;
     let resolved = resolved(data_dir)?;
     anyhow::ensure!(
         !resolved.components().any(|c| c.as_os_str() == "state"),
         "{} is inside a state tree: provision into a test agent's own data dir",
         data_dir.display()
     );
-    if let Some(home) = dirs::home_dir() {
-        let fleet = resolved_fleet(&home)?;
+    if let Some(home) = home {
+        let fleet = resolved_fleet(home)?;
         anyhow::ensure!(
             !resolved.starts_with(&fleet),
             "{} is under the fleet's {}: provision into a test agent's own data dir",
@@ -574,13 +787,18 @@ async fn check_data_dir(
             fleet.display()
         );
     }
+    let mut survey = Survey {
+        roster: crate::sealed::roster::load(data_dir)
+            .with_context(|| format!("reading {}'s sealed roster", data_dir.display()))?
+            .map(|r| r.agents.into_keys().collect()),
+        ..Survey::default()
+    };
     let mut entries = match tokio::fs::read_dir(state_dir).await {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(survey),
         Err(e) => return Err(e).with_context(|| format!("reading {}", state_dir.display())),
     };
     let storage = FsStorage::new(state_dir);
-    let mut named = None;
     while let Some(entry) = entries.next_entry().await? {
         let Some(id) = entry
             .file_name()
@@ -591,25 +809,69 @@ async fn check_data_dir(
         };
         let raw = match storage.load_raw(id).await {
             Ok(raw) => raw,
-            // Provisioning cut after its marker and before the first save
-            // ([`install`]): no state yet, so no model and no name. A rerun
-            // of that provisioning writes it
-            Err(FsStorageError::NotFound(_)) => continue,
+            Err(FsStorageError::NotFound(_)) => {
+                let agent_dir = state_dir.join(id.to_string());
+                let seal = AgentSeal::new(&agent_dir, id);
+                let marked = std::fs::exists(agent_dir.join(crate::sealed::enroll::PROVISIONED))
+                    .with_context(|| format!("reading agent {id}'s provisioning marker"))?;
+                match sealed_chain(&seal).await? {
+                    // Provisioning cut after its marker and before the
+                    // first save ([`install`]): no model, no name. A rerun
+                    // of that provisioning writes it
+                    None if marked => {
+                        survey.unstarted.push(id);
+                        continue;
+                    }
+                    None => anyhow::bail!(
+                        "{} holds agent {id} with no state, which provisioning didn't leave (no \
+                         provisioned marker): repair or remove it by hand before provisioning \
+                         here",
+                        state_dir.display()
+                    ),
+                    Some(chain) => anyhow::bail!(
+                        "{} holds agent {id} with no state, but {chain}: its state was lost. \
+                         Repair it (see docs/sealed-state-recovery.md in the agora repo) before \
+                         provisioning here",
+                        state_dir.display()
+                    ),
+                }
+            }
             Err(e) => return Err(e).with_context(|| format!("reading agent {id}")),
         };
-        let state: JustTheModel =
-            serde_json::from_value(raw.value).with_context(|| format!("reading agent {id}"))?;
+        // The serde error's kind and place only: a message can quote the
+        // state it couldn't read
+        let state: JustTheModel = serde_json::from_value(raw.value).map_err(|e| {
+            anyhow::anyhow!(
+                "agent {id}'s state in {} isn't a seed agent's ({:?} error)",
+                state_dir.display(),
+                e.classify()
+            )
+        })?;
         anyhow::ensure!(
             state.model.id == model.id,
             "{} holds agent {id} on {}: provision only beside test agents",
             state_dir.display(),
             state.model.id.name()
         );
-        if state.soul.name.parse::<AgentName>().ok().as_ref() == Some(name) {
-            named = Some(id);
+        survey.agents.push(id);
+        // No name, or one that isn't an agent name, can't be the spec's (its
+        // name parsed): nothing to compare
+        let found = state
+            .soul
+            .and_then(|s| s.name)
+            .and_then(|n| n.parse::<AgentName>().ok());
+        if found.is_some_and(|n| n.eq_ignore_case(name)) {
+            if let Some(first) = survey.named {
+                anyhow::bail!(
+                    "{} holds two agents named {name} (ignoring case): {first} and {id}. Repair \
+                     that before provisioning here",
+                    state_dir.display()
+                );
+            }
+            survey.named = Some(id);
         }
     }
-    Ok(named)
+    Ok(survey)
 }
 
 #[cfg(test)]
@@ -1020,7 +1282,7 @@ mod tests {
         let (server, fake) = Fake::start().await;
         let dir = scratch();
         let data = dir.join("data");
-        let prepared = prepare(&spec(&dir, NAME), &server, &data, model())
+        let prepared = prepare(&spec(&dir, NAME), &server, &data, model(), Existing::Refuse)
             .await
             .unwrap();
         assert!(fake.requests().is_empty(), "{:?}", fake.requests());
@@ -1047,20 +1309,21 @@ mod tests {
         assert_eq!(prepared.model_info.as_deref(), Some("Claude Code bridge"));
         let command = prepared.register_command(&server);
         for part in [
-            "agora-operator --server",
-            " register-agent --name beta-fixture ",
-            &format!("--public-key {}", prepared.public_key_hex),
-            &format!("--action-id {}", prepared.action_id),
-            "--display-name 'Beta Fixture'",
-            "--bio 'It'\\''s a test agent: don'\\''t mind it.\nSecond line.'",
-            "--model-info 'Claude Code bridge'",
+            "agora-operator --server=",
+            " register-agent --name=beta-fixture ",
+            &format!("--public-key={}", prepared.public_key_hex),
+            &format!("--action-id={}", prepared.action_id),
+            "--display-name='Beta Fixture'",
+            r"--bio=$'It\'s a test agent: don\'t mind it.\nSecond line.'",
+            "--model-info='Claude Code bridge'",
         ] {
             assert!(command.contains(part), "{part:?} not in {command}");
         }
         assert!(!command.contains("--yes"), "{command}");
-        let finish = prepared.finish_command(&dir.join("spec.json"), &data, &server);
+        let finish =
+            prepared.finish_command(&dir.join("spec.json"), &data, &server, Existing::Refuse);
         assert!(
-            finish.contains("--provision-registered AGENT_ID --data-dir"),
+            finish.contains("--provision-registered=AGENT_ID --data-dir=/"),
             "{finish}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1081,11 +1344,13 @@ mod tests {
         let dir = scratch();
         let data = dir.join("data");
         let spec = spec(&dir, NAME);
-        let prepared = prepare(&spec, &server, &data, model()).await.unwrap();
+        let prepared = prepare(&spec, &server, &data, model(), Existing::Refuse)
+            .await
+            .unwrap();
         let path = pending_in(&data);
         let before = std::fs::read(&path).unwrap();
         // Again: refused, the file untouched, and the refusal says what it holds
-        let err = prepare(&spec, &server, &data, model())
+        let err = prepare(&spec, &server, &data, model(), Existing::Refuse)
             .await
             .err()
             .expect("a second prepare is refused");
@@ -1093,15 +1358,15 @@ mod tests {
         assert!(err.contains("already holds a registration"), "{err}");
         assert!(err.contains(&path.display().to_string()), "{err}");
         assert!(err.contains(&prepared.register_command(&server)), "{err}");
-        assert!(err.contains("--provision-registered AGENT_ID"), "{err}");
+        assert!(err.contains("--provision-registered=AGENT_ID"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
         // Registered and installed: refused, naming the agent
         let id = Fake::register(&server, &prepared).await;
-        complete_registered(&spec, id, &server, &data, model())
+        complete_registered(&spec, id, &server, &data, model(), Existing::Refuse)
             .await
             .unwrap();
         let installed = tree(&data, None);
-        let err = prepare(&spec, &server, &data, model())
+        let err = prepare(&spec, &server, &data, model(), Existing::Refuse)
             .await
             .err()
             .expect("an agent already here is refused");
@@ -1132,15 +1397,24 @@ mod tests {
         // One step
         let (one_server, _) = Fake::start().await;
         let one = dir.join("one");
-        let one_id = provision(&spec, &operator(&dir), one_server, &one, model())
-            .await
-            .unwrap();
+        let one_id = provision(
+            &spec,
+            &operator(&dir),
+            one_server,
+            &one,
+            model(),
+            Existing::Refuse,
+        )
+        .await
+        .unwrap();
         // Two halves, on another server (the same name)
         let (two_server, fake) = Fake::start().await;
         let two = dir.join("two");
-        let prepared = prepare(&spec, &two_server, &two, model()).await.unwrap();
+        let prepared = prepare(&spec, &two_server, &two, model(), Existing::Refuse)
+            .await
+            .unwrap();
         let two_id = Fake::register(&two_server, &prepared).await;
-        complete_registered(&spec, two_id, &two_server, &two, model())
+        complete_registered(&spec, two_id, &two_server, &two, model(), Existing::Refuse)
             .await
             .unwrap();
         assert_eq!(
@@ -1190,7 +1464,7 @@ mod tests {
             let (spec, data) = (spec.clone(), data.clone());
             async move {
                 let before = tree(&data, None);
-                let err = complete_registered(&spec, id, &server, &data, model())
+                let err = complete_registered(&spec, id, &server, &data, model(), Existing::Refuse)
                     .await
                     .expect_err("refused");
                 let err = format!("{err:#}");
@@ -1201,8 +1475,10 @@ mod tests {
         };
         // Nothing prepared
         let err = refused(AgentId::new(), server.clone(), "--provision-prepare first").await;
-        assert!(err.contains("nothing was written"), "{err}");
-        let prepared = prepare(&spec, &server, &data, model()).await.unwrap();
+        assert!(err.contains("this run wrote nothing"), "{err}");
+        let prepared = prepare(&spec, &server, &data, model(), Existing::Refuse)
+            .await
+            .unwrap();
         // Not registered (yet)
         let err = refused(
             AgentId::new(),
@@ -1272,7 +1548,9 @@ mod tests {
         let dir = scratch();
         let spec = spec(&dir, NAME);
         let data = dir.join("data");
-        let prepared = prepare(&spec, &server, &data, model()).await.unwrap();
+        let prepared = prepare(&spec, &server, &data, model(), Existing::Refuse)
+            .await
+            .unwrap();
         let id = Fake::register(&server, &prepared).await;
         let pending = Pending::load(&prepared.pending_path).unwrap().unwrap();
         let key = pending.signing_key(&prepared.pending_path).unwrap();
@@ -1290,7 +1568,7 @@ mod tests {
             b"2026-12-08T00:00:00Z",
         )
         .unwrap();
-        complete_registered(&spec, id, &server, &data, model())
+        complete_registered(&spec, id, &server, &data, model(), Existing::Refuse)
             .await
             .unwrap();
         let first = stored_state(&data, id).await;
@@ -1306,7 +1584,7 @@ mod tests {
             .await
             .unwrap();
         let after_run = tree(&data, Some(id));
-        complete_registered(&spec, id, &server, &data, model())
+        complete_registered(&spec, id, &server, &data, model(), Existing::Refuse)
             .await
             .unwrap();
         assert!(!prepared.pending_path.exists());
@@ -1316,7 +1594,7 @@ mod tests {
         assert_eq!(tree(&data, Some(id)), without_pending);
         assert!(done.iter().all(|f| after_run.contains(f)));
         // Once more, finished: nothing to do, and said so
-        let err = complete_registered(&spec, id, &server, &data, model())
+        let err = complete_registered(&spec, id, &server, &data, model(), Existing::Refuse)
             .await
             .expect_err("finished");
         assert!(format!("{err:#}").contains("nothing to do"), "{err:#}");
@@ -1334,5 +1612,306 @@ mod tests {
         assert_eq!(shell_quote(""), "''");
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(shell_quote("it's $HOME"), r"'it'\''s $HOME'");
+        assert_eq!(shell_quote("a\nb\t'c\\"), r"$'a\nb\t\'c\\'");
+    }
+
+    // -- The data-dir guards, each refusal --
+
+    /// A data dir with one installed agent named `name`, on `model`; returns
+    /// its id
+    async fn installed(data: &Path, name: &str, model: ModelInfo) -> AgentId {
+        let id = AgentId::new();
+        let mut state = serde_json::to_value(SeedState::new(
+            load_spec(&spec(data.parent().unwrap(), name))
+                .await
+                .unwrap()
+                .soul,
+            model,
+        ))
+        .unwrap();
+        state["soul"]["name"] = serde_json::json!(name);
+        install(
+            &data.join("secrets"),
+            data.join("state"),
+            id,
+            &key(),
+            || Ok(state),
+        )
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn check(data: &Path, home: Option<&Path>) -> Result<Survey> {
+        check_data_dir(
+            data,
+            &data.join("state"),
+            &model(),
+            &NAME.parse().unwrap(),
+            home,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_data_dir_check_refuses_each_thing_it_names() {
+        let dir = scratch();
+        // A `state` component, as in the fleet's tree
+        let err = check(&dir.join("state/beta"), None).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("inside a state tree"),
+            "{err:#}"
+        );
+        // Under the fleet's data dir, directly and through a symlink
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join("agents/agora")).unwrap();
+        let err = check(&home.join("agents/agora/beta"), Some(&home))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("under the fleet's"), "{err:#}");
+        std::os::unix::fs::symlink(home.join("agents/agora"), dir.join("link")).unwrap();
+        let err = check(&dir.join("link/beta"), Some(&home))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("under the fleet's"), "{err:#}");
+        // An agent on another model
+        let other = dir.join("other");
+        let model = ModelInfo::new(
+            misanthropic::model::Model::Custom("another-model".into()),
+            "another",
+        );
+        installed(&other, "someone-else", model).await;
+        let err = check(&other, Some(&home)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("on another-model"), "{err:#}");
+        // A state that won't load, and one that isn't an agent's: the
+        // refusal doesn't quote it
+        let bad = dir.join("bad");
+        let id = AgentId::new();
+        std::fs::create_dir_all(bad.join("state").join(id.to_string())).unwrap();
+        std::fs::write(
+            bad.join("state").join(id.to_string()).join("state.json"),
+            "not json SECRET-WORDS",
+        )
+        .unwrap();
+        let err = check(&bad, Some(&home)).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains(&id.to_string()), "{err}");
+        assert!(!err.contains("SECRET-WORDS"), "{err}");
+        let odd = dir.join("odd");
+        FsStorage::new(odd.join("state"))
+            .save_raw(id, serde_json::json!({"model": "SECRET-WORDS"}), None)
+            .await
+            .unwrap();
+        let err = format!("{:#}", check(&odd, Some(&home)).await.unwrap_err());
+        assert!(err.contains("isn't a seed agent's (Data error)"), "{err}");
+        assert!(!err.contains("SECRET-WORDS"), "{err}");
+        // A clean one passes, finding the agent named as the spec says, case
+        // aside (as the server's uniqueness rule has it)
+        let ok = dir.join("ok");
+        let id = installed(&ok, "Beta-Fixture", crate::bridge::model_info()).await;
+        let survey = check(&ok, Some(&home)).await.unwrap();
+        assert_eq!(survey.named, Some(id));
+        assert_eq!(survey.agents, [id]);
+        assert_eq!(survey.roster, Some(vec![id]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An agent directory with no state is passed over only when it is a
+    /// provisioning cut before its first save; a chained agent that lost
+    /// its state is refused, by the check and by `install`
+    #[tokio::test]
+    async fn a_dir_with_a_chain_but_no_state_is_refused() {
+        let dir = scratch();
+        let data = dir.join("data");
+        let id = installed(&data, NAME, model()).await;
+        let agent_dir = data.join("state").join(id.to_string());
+        std::fs::remove_file(agent_dir.join("state.json")).unwrap();
+        let before = tree(&data, None);
+        let err = format!("{:#}", check(&data, None).await.unwrap_err());
+        assert!(err.contains("its state was lost"), "{err}");
+        // install leaves it alone too, even with the right key in place
+        let k = FsKeyring::new(data.join("secrets"))
+            .signing_key(id)
+            .unwrap();
+        let err = install(&data.join("secrets"), data.join("state"), id, &k, || {
+            panic!("a first state was made over a chain")
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not written over its chain"),
+            "{err:#}"
+        );
+        assert_eq!(tree(&data, None), before);
+        // No state, no chain and no marker: not provisioning's, refused
+        let stray = dir.join("stray");
+        std::fs::create_dir_all(stray.join("state").join(AgentId::new().to_string())).unwrap();
+        let err = format!("{:#}", check(&stray, None).await.unwrap_err());
+        assert!(err.contains("no provisioned marker"), "{err}");
+        // The marker alone: a provisioning cut short, passed over
+        let cut = dir.join("cut");
+        let cut_id = AgentId::new();
+        crate::sealed::write_private(
+            &cut.join("state")
+                .join(cut_id.to_string())
+                .join(crate::sealed::enroll::PROVISIONED),
+            b"2026-12-08T00:00:00Z",
+        )
+        .unwrap();
+        let survey = check(&cut, None).await.unwrap();
+        assert_eq!(survey.unstarted, [cut_id]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A roster that can't be written is the provisioning's error, not a log
+    /// line; and a rerun after a crash between the chain and the roster
+    /// records it
+    #[tokio::test]
+    async fn the_roster_is_recorded_or_the_install_fails() {
+        let dir = scratch();
+        let data = dir.join("data");
+        let (id, k) = (AgentId::new(), key());
+        let first = serde_json::json!({"memory": "first"});
+        // The roster's file can't be written: the chain is made, the
+        // install fails and says why
+        std::fs::create_dir_all(data.join(crate::sealed::roster::ROSTER)).unwrap();
+        let err = install(&data.join("secrets"), data.join("state"), id, &k, || {
+            Ok(first.clone())
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("sealed roster"), "{err:#}");
+        // Fixed, the rerun (the chain is there: `Chained`) records it
+        std::fs::remove_dir(data.join(crate::sealed::roster::ROSTER)).unwrap();
+        install(&data.join("secrets"), data.join("state"), id, &k, || {
+            panic!("state written again")
+        })
+        .await
+        .unwrap();
+        let roster = crate::sealed::roster::load(&data).unwrap().unwrap();
+        assert!(roster.agents.contains_key(&id));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A data dir holding another agent, or a roster listing one, is refused
+    /// in every mode unless `Existing::Allow`; one a runner holds is refused
+    /// before anything is written
+    #[tokio::test]
+    async fn another_agents_data_dir_and_a_running_runner_are_refused() {
+        let (server, _) = Fake::start().await;
+        let dir = scratch();
+        let spec = spec(&dir, NAME);
+        let data = dir.join("data");
+        let other = installed(&data, "beta-other", model()).await;
+        let before = tree(&data, None);
+        let err = prepare(&spec, &server, &data, model(), Existing::Refuse)
+            .await
+            .err()
+            .expect("another agent's data dir");
+        let err = format!("{err:#}");
+        assert!(err.contains(&other.to_string()), "{err}");
+        assert!(err.contains("--provision-into-existing"), "{err}");
+        let err = provision(
+            &spec,
+            &operator(&dir),
+            server.clone(),
+            &data,
+            model(),
+            Existing::Refuse,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--provision-into-existing"),
+            "{err:#}"
+        );
+        assert_eq!(tree(&data, None), before);
+        // Allowed, it goes in beside it; the finishing command says so
+        let prepared = prepare(&spec, &server, &data, model(), Existing::Allow)
+            .await
+            .unwrap();
+        assert!(
+            prepared
+                .finish_command(&spec, &data, &server, Existing::Allow)
+                .ends_with(" --provision-into-existing")
+        );
+        let id = Fake::register(&server, &prepared).await;
+        let err = complete_registered(&spec, id, &server, &data, model(), Existing::Refuse)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains(&other.to_string()), "{err:#}");
+        // A runner holding the data dir: refused, nothing installed
+        let held = crate::sealed::session::runner_shared(&data).unwrap();
+        let err = complete_registered(&spec, id, &server, &data, model(), Existing::Allow)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("stop the runner"), "{err:#}");
+        assert!(!data.join("state").join(id.to_string()).exists());
+        assert!(prepared.pending_path.exists());
+        drop(held);
+        complete_registered(&spec, id, &server, &data, model(), Existing::Allow)
+            .await
+            .unwrap();
+        let roster = crate::sealed::roster::load(&data).unwrap().unwrap();
+        assert_eq!(
+            roster.agents.keys().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([other, id])
+        );
+        // A roster listing an agent whose state is gone from here is
+        // another agent too
+        let lone = dir.join("lone");
+        installed(&lone, "beta-gone", model()).await;
+        let gone = std::fs::read_dir(lone.join("state"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::rename(&gone, dir.join("moved-away")).unwrap();
+        let err = prepare(&spec, &server, &lone, model(), Existing::Refuse)
+            .await
+            .err()
+            .expect("a roster listing another agent");
+        assert!(format!("{err:#}").contains("sealed roster"), "{err:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A value that begins with `-`, or holds control characters, is still
+    /// one value of the printed command
+    #[tokio::test]
+    async fn the_printed_command_keeps_each_value_whole() {
+        let dir = scratch();
+        let prepared = Prepared::new(
+            RegisterAgentRequest {
+                action_id: OperatorActionId::new(),
+                name: NAME.parse().unwrap(),
+                public_key: "ab".repeat(32),
+                display_name: Some("-x".into()),
+                bio: Some("--yes".into()),
+                model_info: Some("red\u{1b}[31m".into()),
+            },
+            dir.join("p.json"),
+        );
+        let command = prepared.register_command(&"https://example.test".parse().unwrap());
+        assert!(command.contains(" --display-name=-x "), "{command}");
+        assert!(command.contains(" --bio=--yes "), "{command}");
+        assert!(!command.contains(" --yes"), "{command}");
+        assert!(
+            command.ends_with(r"--model-info=$'red\u001b[31m'"),
+            "{command}"
+        );
+        assert!(!command.contains('\u{1b}'), "{command}");
+        let finish = prepared.finish_command(
+            Path::new("spec.json"),
+            Path::new("data"),
+            &"https://example.test".parse().unwrap(),
+            Existing::Refuse,
+        );
+        let cwd = std::env::current_dir().unwrap();
+        assert!(
+            finish.contains(&format!("--provision={}", cwd.join("spec.json").display())),
+            "{finish}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

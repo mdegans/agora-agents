@@ -788,8 +788,22 @@ steps run in two halves, writing only under the `--data-dir` they require:
    first state and its local chain, and the roster, exactly as above, and
    removes the pending file. A rerun after a crash finishes the job.
 
-Either path now also resumes a provisioning cut between the `provisioned`
-marker and the first save, which the data-dir check used to refuse.
+Every mode:
+
+- resumes a provisioning cut between the `provisioned` marker and the first
+  save, which the data-dir check used to refuse; any other agent directory
+  without state is refused, and a chained one that lost its state is for
+  repair (`install` won't write a first state over a chain either);
+- refuses a data dir that already holds another agent, or a sealed roster
+  listing one, unless `--provision-into-existing` is given;
+- installs holding `runner.lock` exclusively (refused while a runner holds
+  it), and records the roster entry itself, so a failure there fails the
+  provisioning and a rerun after a crash repairs it;
+- logs to stderr, so no event on this path is dropped.
+
+The printed commands give every value as `--flag=value` (a value starting
+with `-` stays a value), quote control characters as `$'…'`, and use
+absolute paths.
 
 ### Consent
 

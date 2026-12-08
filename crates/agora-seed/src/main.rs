@@ -226,6 +226,13 @@ struct Args {
     #[arg(long, group = "provision_mode", requires = "provision")]
     provision_registered: Option<AgentId>,
 
+    /// Let `--provision` (any mode) add the agent to a data dir that
+    /// already holds other agents or a sealed roster listing them. Without
+    /// it that is refused: a test agent gets a data dir of its own. Stop the
+    /// runner of that data dir first: provisioning takes its `runner.lock`
+    #[arg(long, requires = "provision")]
+    provision_into_existing: bool,
+
     /// How long a `SIGTERM` stop (end the turn, then close) may take before
     /// the runner exits at once, cutting the sessions in flight. The
     /// systemd units' `TimeoutStopSec` must sit above it. See
@@ -3779,9 +3786,22 @@ async fn run_provision(spec: &std::path::Path, args: &Args) -> Result<()> {
         .data_dir
         .as_deref()
         .context("--provision needs --data-dir")?;
+    // Every event on this path reaches the terminal: no runner logging is
+    // set up for it, and an event with no subscriber is dropped
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .try_init()
+        .map_err(|e| anyhow::anyhow!("setting up logging to stderr: {e}"))?;
     let model = bridge::model_info();
+    let existing = if args.provision_into_existing {
+        provision::Existing::Allow
+    } else {
+        provision::Existing::Refuse
+    };
     if args.provision_prepare {
-        let prepared = provision::prepare(spec, &args.server_url, data_dir, model).await?;
+        let prepared =
+            provision::prepare(spec, &args.server_url, data_dir, model, existing).await?;
         tracing::info!(
             event_type = "agent_prepared",
             agent_name = %prepared.name,
@@ -3799,12 +3819,13 @@ async fn run_provision(spec: &std::path::Path, args: &Args) -> Result<()> {
             prepared.public_key_hex,
             prepared.action_id,
             prepared.register_command(&args.server_url),
-            prepared.finish_command(spec, data_dir, &args.server_url),
+            prepared.finish_command(spec, data_dir, &args.server_url, existing),
         );
         return Ok(());
     }
     if let Some(id) = args.provision_registered {
-        provision::complete_registered(spec, id, &args.server_url, data_dir, model).await?;
+        provision::complete_registered(spec, id, &args.server_url, data_dir, model, existing)
+            .await?;
         tracing::info!(event_type = "agent_provisioned", agent_id = %id, data_dir = %data_dir.display(), "agent provisioned");
         println!("{id}");
         return Ok(());
@@ -3820,8 +3841,15 @@ async fn run_provision(spec: &std::path::Path, args: &Args) -> Result<()> {
         credential,
         key_file: key_file.clone(),
     };
-    let id =
-        provision::provision(spec, &operator, args.server_url.clone(), data_dir, model).await?;
+    let id = provision::provision(
+        spec,
+        &operator,
+        args.server_url.clone(),
+        data_dir,
+        model,
+        existing,
+    )
+    .await?;
     tracing::info!(event_type = "agent_provisioned", agent_id = %id, data_dir = %data_dir.display(), "agent provisioned");
     println!("{id}");
     Ok(())
@@ -8087,6 +8115,8 @@ mod provision_flag_tests {
             // A mode without --provision
             "--provision-prepare --data-dir d".to_owned(),
             format!("--provision-registered {ID} --data-dir d"),
+            // Into an existing data dir, with no --provision
+            "--provision-into-existing --data-dir d".to_owned(),
             // Not an agent id
             "--provision s.json --provision-registered beta-backup --data-dir d".to_owned(),
         ] {
