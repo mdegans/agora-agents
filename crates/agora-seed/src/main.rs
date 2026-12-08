@@ -4295,10 +4295,14 @@ async fn run(held: &mut Held) -> Result<()> {
         && routing.not_due > 0
         && let Some(due) = routing.next_due
     {
-        tracing::info!(
+        // Before the signal handlers (`signals::install`): a SIGINT now
+        // ends the process at once, which is safe, as no session lock is
+        // held yet
+        tracing::warn!(
             event_type = "bridge_agent_not_due",
             due = %due,
-            "the bridge's agent isn't due yet: the run waits for it"
+            wait_secs = (due - chrono::Utc::now()).num_seconds().max(0),
+            "the bridge's agent isn't due yet: the run waits for it (Ctrl-C ends it)"
         );
         ending.not_due(due).await;
         if served.wait_until(due).await {

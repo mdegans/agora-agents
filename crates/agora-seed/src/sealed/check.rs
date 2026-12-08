@@ -967,7 +967,10 @@ fn verdict_of(
         .and_then(|p| p.head)
         .map(|h| format!(", head {}", short_head(&h)))
         .unwrap_or_default();
-    let baseline = match previous {
+    // Only beside a change, as the baseline was before (independent
+    // review): two "(unchanged)" need no version to be counted from
+    let changed = previous.is_some_and(|p| p.sizes != sizes);
+    let baseline = match previous.filter(|_| changed) {
         Some(p) if p.own_last_session => {
             let saved = line
                 .last

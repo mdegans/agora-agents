@@ -333,7 +333,12 @@ pub async fn attempt(
             };
             let dir = state_dir.join(id.to_string());
             match tokio::task::spawn_blocking(move || tried.write(&dir)).await {
-                Ok(Ok(())) => {}
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => tracing::warn!(
+                    event_type = "sealed_auto_opt_in_tried_not_recorded",
+                    agent_id = %id,
+                    "the failed opt-in wasn't recorded: the agent has no sealed/ directory, which this never makes; its next session says the runner hasn't tried"
+                ),
                 Ok(Err(e)) => tracing::warn!(
                     event_type = "sealed_auto_opt_in_tried_not_recorded",
                     agent_id = %id,
@@ -436,10 +441,18 @@ impl Tried {
             .join(TRIED_FILE)
     }
 
-    /// Replace the record: atomic, 0600.
-    pub fn write(&self, agent_dir: &Path) -> std::io::Result<()> {
+    /// Replace the record: atomic, 0600. Never makes `sealed/` for an agent
+    /// that has none (an unchained agent's failure, [`Cause::NotSetUp`]):
+    /// its presence changes where other files live
+    /// ([`super::history_index`]), so it is not written then, and `false`
+    /// says so
+    pub fn write(&self, agent_dir: &Path) -> std::io::Result<bool> {
+        let path = Self::path(agent_dir);
+        if !path.parent().is_some_and(Path::is_dir) {
+            return Ok(false);
+        }
         let body = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        super::write_private(&Self::path(agent_dir), &body)
+        super::write_private(&path, &body).map(|()| true)
     }
 
     /// The record, if there is one. One that can't be read is logged and
@@ -451,14 +464,14 @@ impl Tried {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "opt-in record unreadable");
+                tracing::warn!(event_type = "sealed_auto_opt_in_tried_unreadable", path = %path.display(), error = %e, "opt-in record unreadable");
                 return None;
             }
         };
         match serde_json::from_slice(&bytes) {
             Ok(t) => Some(t),
             Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "opt-in record unparseable");
+                tracing::warn!(event_type = "sealed_auto_opt_in_tried_unreadable", path = %path.display(), error = %e, "opt-in record unparseable");
                 None
             }
         }
