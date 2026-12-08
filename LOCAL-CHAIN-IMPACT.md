@@ -795,15 +795,19 @@ Every mode:
   without state is refused, and a chained one that lost its state is for
   repair (`install` won't write a first state over a chain either);
 - refuses a data dir that already holds another agent, or a sealed roster
-  listing one, unless `--provision-into-existing` is given;
+  listing one, unless `--provision-into-existing` is given: found from
+  directory names and the roster, without opening any other agent's state
+  (only a run allowed in reads each state's model and name);
+- one-step `--provision` refuses a name already installed here with no
+  registration pending, as `--provision-prepare` does;
 - installs holding `runner.lock` exclusively (refused while a runner holds
   it), and records the roster entry itself, so a failure there fails the
   provisioning and a rerun after a crash repairs it;
 - logs to stderr, so no event on this path is dropped.
 
 The printed commands give every value as `--flag=value` (a value starting
-with `-` stays a value), quote control characters as `$'…'`, and use
-absolute paths.
+with `-` stays a value), quote control, zero-width and bidi characters as `$'…'`
+(`\xHH` for C0, `\uXXXX` otherwise), and use absolute paths.
 
 ### Consent
 
