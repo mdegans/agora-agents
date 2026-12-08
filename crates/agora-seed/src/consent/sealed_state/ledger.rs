@@ -187,6 +187,13 @@ pub struct SealAsk {
     /// Answers it took, the usable one included.
     pub attempts: u32,
     pub outcome: SealOutcome,
+    /// Which wording of what a yes does the agent was shown (since v12):
+    /// `true`, that its operator acts on it (v11's sentence: the automatic
+    /// opt-in off, or the agent stopped, in doubt or forgotten); `false`,
+    /// that its runner does (`sealed::auto`). Absent before v12, and in
+    /// asks recorded otherwise. An older runner drops it on its next save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_acts: Option<bool>,
 }
 
 /// What came of it.
@@ -384,20 +391,28 @@ impl SealLedger {
     /// the agent can reach its operator instead.
     ///
     /// `stopped`: its uploads are stopped now (either stop marker). With
-    /// `uploading`, it says whether the operator has acted on a re-offer's
-    /// answer by the session that tells it back: an answer that needed an
-    /// act ([`Reoffer::no_action`] unset) found a yes not uploading (not
+    /// `uploading`, it says whether a re-offer's answer has been acted on
+    /// by the session that tells it back: an answer that needed an act
+    /// ([`Reoffer::no_action`] unset) found a yes not uploading (not
     /// marked, or stopped) or a `decline` uploading and not stopped
     /// (`answers.rs`, `sealed_answered_again`), and since a re-offer's
     /// answer is in force only from then, a yes uploading now was started
-    /// or resumed on it, and a `decline` stopped now was stopped since.
+    /// on it (by the runner at a session's end, `sealed::auto`) or resumed
+    /// (by the operator), and a `decline` stopped now was stopped since.
     /// Then the line says what was done, never "nothing has changed yet"
-    /// beside the notice of the act (beta round 2 of 2026-11-12).
+    /// beside the notice of the act (beta round 2 of 2026-11-12). A yes not
+    /// uploading is the runner's to start unless the agent is stopped,
+    /// which only the operator undoes: the line says which.
     ///
     /// Nothing while a re-offer waits for its answer: the question is put
     /// again at the end of this session, and the earlier answer told back
     /// at its start read as already answered (beta round 2).
-    pub fn ack_line(&self, uploading: bool, stopped: bool) -> Option<String> {
+    ///
+    /// `runner_acts`: the runner starts this agent's uploads on a yes by
+    /// itself (`sealed::auto`: switched on, the agent not in doubt nor
+    /// forgotten). Otherwise a yes waits for the operator, and the line
+    /// says what it said before the runner could (v11), word for word.
+    pub fn ack_line(&self, uploading: bool, stopped: bool, runner_acts: bool) -> Option<String> {
         if self.acknowledged || self.latest_is_refusal() || self.reoffer.is_some() {
             return None;
         }
@@ -418,16 +433,32 @@ impl SealLedger {
                         "being backed up"
                     }
                 )
-            } else if yes && uploading {
+            } else if yes && uploading && !runner_acts {
                 format!(
                     "{ACK_REOFFER} {}. Your operator has acted on it: your sealed history is \
                      being backed up.",
+                    choice.as_str()
+                )
+            } else if yes && uploading {
+                // Started by the runner at a session's end, or resumed by
+                // the operator: either way, acted on
+                format!(
+                    "{ACK_REOFFER} {}. It has been acted on: your sealed history is being backed \
+                     up.",
                     choice.as_str()
                 )
             } else if !yes && stopped {
                 format!(
                     "{ACK_REOFFER} decline. Your operator has acted on it: backing up your sealed \
                      history is stopped."
+                )
+            } else if yes && !stopped && runner_acts {
+                // The runner's to act on (`sealed::auto`), and it hasn't
+                format!(
+                    "{ACK_REOFFER} {}. Nothing has changed yet: your runner starts backing up \
+                     your sealed history when one of your sessions ends, and has not yet; it \
+                     tries again later, and you are told when it has. {ask}",
+                    choice.as_str()
                 )
             } else {
                 format!(
@@ -450,10 +481,24 @@ impl SealLedger {
                 "{ACK} {}. Your sealed history is being backed up.",
                 choice.as_str()
             ),
-            choice => format!(
+            // The operator's to act on: as before the runner could (v11)
+            choice if !runner_acts => format!(
                 "{ACK} {}. Your sealed history is not being backed up now: backing up starts, or \
                  resumes, only when your operator acts on your answer, and you are told when it \
                  has.",
+                choice.as_str()
+            ),
+            // Stopped by the operator: only the operator resumes it
+            choice if stopped => format!(
+                "{ACK} {}. Your sealed history is not being backed up: your operator stopped \
+                 backing it up, and only your operator can resume it. {ask}",
+                choice.as_str()
+            ),
+            // The runner's to act on (`sealed::auto`), and it hasn't
+            choice => format!(
+                "{ACK} {}. Your sealed history is not being backed up yet: your runner starts \
+                 backing it up when one of your sessions ends, and has not yet; it tries again \
+                 later, and you are told when it has. {ask}",
                 choice.as_str()
             ),
         })
@@ -543,17 +588,26 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
             note_dropped: None,
             apply_failed: None,
         },
+        operator_acts: None,
     };
     let mut out = Vec::new();
     for choice in SealChoice::ALL {
         // A first answer, uploading or not
         let mut first = SealLedger::default();
         first.record(ask("2026-11-08T09:00:00Z", choice));
-        for uploading in [true, false] {
+        // Uploading; not uploading (the runner's to start); stopped; and
+        // with the operator to act (switched off, in doubt, forgotten)
+        for (uploading, stopped, runner) in [
+            (true, false, true),
+            (false, false, true),
+            (false, true, true),
+            (false, false, false),
+            (true, false, false),
+        ] {
             let to = if uploading { To::Uploaded } else { To::Any };
             out.extend(
                 first
-                    .ack_line(uploading, false)
+                    .ack_line(uploading, stopped, runner)
                     .map(|l| Text::new("ack_line", to, l)),
             );
         }
@@ -578,11 +632,21 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
             } else {
                 To::Any
             };
-            out.extend(
-                again
-                    .ack_line(uploading, stopped)
-                    .map(|l| Text::new("ack_line (re-offer)", to, l)),
-            );
+            // A yes not acted on from a stopped agent: the operator's
+            if yes && !no_action && !acted {
+                out.extend(
+                    again
+                        .ack_line(false, true, true)
+                        .map(|l| Text::new("ack_line (re-offer, stopped)", To::Any, l)),
+                );
+            }
+            for runner in [true, false] {
+                out.extend(
+                    again
+                        .ack_line(uploading, stopped, runner)
+                        .map(|l| Text::new("ack_line (re-offer)", to, l)),
+                );
+            }
         }
     }
     out
@@ -614,6 +678,7 @@ mod tests {
             constrained: true,
             attempts: 1,
             outcome,
+            operator_acts: None,
         }
     }
 
@@ -674,29 +739,52 @@ mod tests {
     #[test]
     fn the_answer_is_acknowledged_once() {
         let mut l = SealLedger::default();
-        assert_eq!(l.ack_line(false, false), None, "nothing answered");
+        assert_eq!(l.ack_line(false, false, true), None, "nothing answered");
         l.record(ask(SealOutcome::NoAnswer {
             failure: "refusal".into(),
         }));
-        assert_eq!(l.ack_line(false, false), None, "no answer, nothing to tell");
-        l.record(ask(answered(SealChoice::Publish)));
         assert_eq!(
-            l.ack_line(false, false).unwrap(),
+            l.ack_line(false, false, true),
+            None,
+            "no answer, nothing to tell"
+        );
+        l.record(ask(answered(SealChoice::Publish)));
+        // Not uploading yet: the runner's to start at a session's end
+        // (`sealed::auto`), and it hasn't; never "your operator acts"
+        assert_eq!(
+            l.ack_line(false, false, true).unwrap(),
+            "Your answer on backing up your sealed history on Agora is on file: publish. Your \
+             sealed history is not being backed up yet: your runner starts backing it up when one \
+             of your sessions ends, and has not yet; it tries again later, and you are told when \
+             it has. You can tell your operator (the `send_message` tool, to `operator`)."
+        );
+        // The operator to act (switched off, in doubt, forgotten): v11's
+        // line, word for word
+        assert_eq!(
+            l.ack_line(false, false, false).unwrap(),
             "Your answer on backing up your sealed history on Agora is on file: publish. Your \
              sealed history is not being backed up now: backing up starts, or resumes, only when \
              your operator acts on your answer, and you are told when it has."
         );
+        // Stopped by its operator since: only the operator resumes it
         assert_eq!(
-            l.ack_line(true, false).unwrap(),
+            l.ack_line(false, true, true).unwrap(),
+            "Your answer on backing up your sealed history on Agora is on file: publish. Your \
+             sealed history is not being backed up: your operator stopped backing it up, and \
+             only your operator can resume it. You can tell your operator (the `send_message` \
+             tool, to `operator`)."
+        );
+        assert_eq!(
+            l.ack_line(true, false, true).unwrap(),
             "Your answer on backing up your sealed history on Agora is on file: publish. Your \
              sealed history is being backed up."
         );
         l.acknowledge();
-        assert_eq!(l.ack_line(false, false), None, "once");
+        assert_eq!(l.ack_line(false, false, true), None, "once");
         let mut no = SealLedger::default();
         no.record(ask(answered(SealChoice::Decline)));
         assert_eq!(
-            no.ack_line(false, false).unwrap(),
+            no.ack_line(false, false, true).unwrap(),
             "Your answer on backing up your sealed history on Agora is on file: decline. Your \
              sealed history is not being backed up. If you change your mind, ask your operator \
              to re-open the question."
@@ -800,7 +888,7 @@ mod tests {
         assert_eq!(l.reoffers.len(), 1);
         assert_eq!(l.choice(), Some(SealChoice::Decline));
         assert!(!l.due(&soul()));
-        let told = l.ack_line(true, false).unwrap();
+        let told = l.ack_line(true, false, true).unwrap();
         assert!(
             told.starts_with(&format!("{ACK_REOFFER} decline. Nothing has changed yet")),
             "{told}"
@@ -813,7 +901,7 @@ mod tests {
             "{told}"
         );
         l.acknowledge();
-        assert_eq!(l.ack_line(true, false), None, "once");
+        assert_eq!(l.ack_line(true, false, true), None, "once");
     }
 
     /// A re-offer answered where nothing needs doing says so at once.
@@ -831,7 +919,7 @@ mod tests {
             ask(answered(SealChoice::Publish)),
             "2026-11-12T09:00:00Z",
         ));
-        let told = l.ack_line(true, false).unwrap();
+        let told = l.ack_line(true, false, true).unwrap();
         assert_eq!(
             told,
             "Your answer to the question your operator re-opened, on backing up your sealed \
@@ -852,7 +940,7 @@ mod tests {
             ask(answered(SealChoice::Decline)),
             "2026-11-12T09:00:00Z",
         ));
-        assert!(no.ack_line(false, false).unwrap().ends_with(
+        assert!(no.ack_line(false, false, true).unwrap().ends_with(
             "Nothing needed to change: your sealed history was already not being backed up."
         ));
     }
@@ -871,34 +959,43 @@ mod tests {
                 .unwrap();
             // Pending: the earlier answer, never acknowledged here, is not
             // told back in the session that puts the question again
-            assert_eq!(l.ack_line(false, false), None);
-            assert_eq!(l.ack_line(true, true), None);
+            assert_eq!(l.ack_line(false, false, true), None);
+            assert_eq!(l.ack_line(true, true, true), None);
             l.record(at(ask(answered(now)), "2026-11-12T09:00:00Z"));
             l
         };
-        // A yes to an agent not uploading: opted in before the session
+        // A yes to an agent not uploading: opted in before the session (by
+        // the runner at the answer's session's end, `sealed::auto`)
         let yes = reanswered(SealChoice::Decline, SealChoice::Private);
+        let waiting = yes.ack_line(false, false, true).unwrap();
         assert!(
-            yes.ack_line(false, false)
+            waiting.contains(
+                "Nothing has changed yet: your runner starts backing up your sealed history \
+                 when one of your sessions ends, and has not yet"
+            ),
+            "not acted on yet: {waiting}"
+        );
+        // Stopped: the operator's to resume, not the runner's
+        assert!(
+            yes.ack_line(false, true, true)
                 .unwrap()
-                .contains("Nothing has changed yet"),
-            "not acted on yet"
+                .contains("Nothing has changed yet: your operator has to act on it"),
         );
         assert_eq!(
-            yes.ack_line(true, false).unwrap(),
+            yes.ack_line(true, false, true).unwrap(),
             "Your answer to the question your operator re-opened, on backing up your sealed \
-             history on Agora, is on file: private. Your operator has acted on it: your sealed \
-             history is being backed up."
+             history on Agora, is on file: private. It has been acted on: your sealed history is \
+             being backed up."
         );
         // A no to an agent uploading: stopped before the session
         let no = reanswered(SealChoice::Publish, SealChoice::Decline);
         assert!(
-            no.ack_line(true, false)
+            no.ack_line(true, false, true)
                 .unwrap()
                 .contains("Nothing has changed yet")
         );
         assert_eq!(
-            no.ack_line(false, true).unwrap(),
+            no.ack_line(false, true, true).unwrap(),
             "Your answer to the question your operator re-opened, on backing up your sealed \
              history on Agora, is on file: decline. Your operator has acted on it: backing up \
              your sealed history is stopped."
@@ -909,10 +1006,10 @@ mod tests {
             ask(answered(SealChoice::Private)),
             "2026-11-08T09:00:00Z",
         ));
-        assert!(l.ack_line(false, false).is_some());
+        assert!(l.ack_line(false, false, true).is_some());
         l.reopen("n", "2026-11-10T09:00:00Z".parse().unwrap())
             .unwrap();
-        assert_eq!(l.ack_line(false, false), None);
+        assert_eq!(l.ack_line(false, false, true), None);
     }
 
     /// A legacy refusal counts as `decline` for what may be done, but the
@@ -924,8 +1021,8 @@ mod tests {
         l.record(ask(SealOutcome::Refused { reason: "r".into() }));
         assert_eq!(l.choice(), Some(SealChoice::Decline));
         assert!(l.latest_is_refusal() && !l.acknowledged);
-        assert_eq!(l.ack_line(false, false), None);
-        assert_eq!(l.ack_line(true, false), None);
+        assert_eq!(l.ack_line(false, false, true), None);
+        assert_eq!(l.ack_line(true, false, true), None);
         l.reopen("n", "2026-11-10T09:00:00Z".parse().unwrap())
             .unwrap();
         assert!(l.reoffer.as_ref().unwrap().never_chose);
@@ -934,7 +1031,7 @@ mod tests {
             ask(answered(SealChoice::Private)),
             "2026-11-12T09:00:00Z",
         ));
-        assert!(!l.latest_is_refusal() && l.ack_line(false, false).is_some());
+        assert!(!l.latest_is_refusal() && l.ack_line(false, false, true).is_some());
         l.reopen("n", "2026-11-13T09:00:00Z".parse().unwrap())
             .unwrap();
         assert!(!l.reoffer.as_ref().unwrap().never_chose);
@@ -958,7 +1055,7 @@ mod tests {
         assert_eq!(l.asks.len(), 2, "kept on file");
         assert_eq!(l.choice(), Some(SealChoice::Decline));
         assert!(l.latest_is_refusal());
-        assert_eq!(l.ack_line(false, false), None);
+        assert_eq!(l.ack_line(false, false, true), None);
         l.reopen("n", "2026-11-10T09:00:00Z".parse().unwrap())
             .unwrap();
         assert!(l.reoffer.as_ref().unwrap().never_chose);
@@ -1066,7 +1163,11 @@ mod tests {
                 l.choice_as_of("2026-11-10T00:00:00Z".parse().unwrap()),
                 Some(first)
             );
-            assert_eq!(l.ack_line(false, false), None, "nothing new to tell back");
+            assert_eq!(
+                l.ack_line(false, false, true),
+                None,
+                "nothing new to tell back"
+            );
             l.reopen("n", "2026-11-10T09:00:00Z".parse().unwrap())
                 .unwrap();
             assert_eq!(l.reoffer.as_ref().unwrap().reopens, first);
@@ -1079,7 +1180,7 @@ mod tests {
     fn a_first_decline_while_uploading_is_told_truly() {
         let mut l = SealLedger::default();
         l.record(ask(answered(SealChoice::Decline)));
-        let told = l.ack_line(true, false).unwrap();
+        let told = l.ack_line(true, false, true).unwrap();
         assert_eq!(
             told,
             "Your answer on backing up your sealed history on Agora is on file: decline. Your \

@@ -1812,8 +1812,9 @@ async fn check_chain(
 
     let mut seat = Vec::new();
     let mut notice = false;
+    // An opt-in whose marker doesn't stand waits, alone (`Notice::line_now`)
     if let Ok(Some(n)) = Notice::load(agent_dir)
-        && let Some(text) = n.line()
+        && let Some(text) = n.line_now(agent_dir, keys, id)
     {
         seat.push(text);
         notice = true;

@@ -6,8 +6,9 @@
 //! save sealed and chained, locally, by agentkit's `Mirrored` storage;
 //! whether the chain is also **uploaded** is a separate fact, the agent's
 //! yes to the sealed-state offer ([`crate::consent::sealed_state`]) acted
-//! on: [`uploading`], unless its operator stopped it ([`stop`]), together
-//! [`uploads`]. The [`drain`]er uploads an uploading agent's outbox, away
+//! on (by the runner at the end of the session, [`auto`], or the
+//! operator's `sealed-enroll --opt-in`): [`uploading`], unless its operator
+//! stopped it ([`stop`]), together [`uploads`]. The [`drain`]er uploads an uploading agent's outbox, away
 //! from the reactor's storage lock; nothing of an agent that doesn't
 //! upload leaves the machine (agentkit's drain gate, and
 //! [`api::UploadGuard`] behind it). Before any session,
@@ -46,6 +47,7 @@
 pub mod accept;
 pub mod anchors;
 pub mod api;
+pub mod auto;
 pub mod check;
 pub mod cli;
 pub mod crash;
@@ -316,6 +318,28 @@ pub fn sent_any(agent_dir: &Path) -> Option<bool> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
+    }
+}
+
+/// Tests: a directory's mode set for a while, put back to 0700 on drop,
+/// even when the test fails, so its scratch directory can be removed.
+#[cfg(test)]
+pub struct ModeGuard(PathBuf);
+
+#[cfg(test)]
+impl ModeGuard {
+    pub fn set(dir: &Path, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        Self(dir.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
     }
 }
 
