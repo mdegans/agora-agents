@@ -121,7 +121,8 @@ others have returned is a turn of its own.
 giving calls: how many of the agent's tool calls the message makes (not \
 counting bridge_ tools). The calls reach the bridge in no fixed order, \
 the marker often first, so the bridge sends the turn once that many have \
-arrived. Without the marker it waits 30 seconds with no new call.
+arrived, or, if fewer come, after 120 seconds with no new call. Without the \
+marker it waits 30 seconds with no new call.
 - To send text with the calls, use bridge_reply with calls, and do not \
 call bridge_end_turn in that message: give a message's count once.
 - Make at most nine agent calls in one message: Claude Code runs a \
@@ -137,9 +138,22 @@ pub struct Served {
 }
 
 impl Served {
+    /// Wait until `due`, unless the driver disconnects first: `true` if it
+    /// is still there
+    pub async fn wait_until(&self, due: chrono::DateTime<chrono::Utc>) -> bool {
+        let left = (due - chrono::Utc::now()).to_std().unwrap_or_default();
+        let mut gone = self.gone.clone();
+        let slept = tokio::select! {
+            _ = tokio::time::sleep(left) => true,
+            _ = gone.wait_for(|gone| *gone) => false,
+        };
+        slept && !*self.gone.borrow()
+    }
+
     /// Wait, a while at most, for the driver to disconnect
-    pub async fn disconnected(mut self) {
-        let _ = tokio::time::timeout(DISCONNECT_WAIT, self.gone.wait_for(|gone| *gone)).await;
+    pub async fn disconnected(&self) {
+        let mut gone = self.gone.clone();
+        let _ = tokio::time::timeout(DISCONNECT_WAIT, gone.wait_for(|gone| *gone)).await;
     }
 }
 
@@ -194,23 +208,86 @@ struct Session {
     events: mpsc::Receiver<Event>,
     current: Option<Request>,
     ended: Option<String>,
+    /// The agent isn't due until this time ([`Event::NotDue`])
+    due: Option<chrono::DateTime<chrono::Utc>>,
     turns: u32,
 }
 
+/// Why there is no request to answer
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoRequest {
+    /// The run is over, and why
+    Ended(String),
+    /// Not yet: the agent is due at this time
+    NotDue(chrono::DateTime<chrono::Utc>),
+}
+
+impl NoRequest {
+    /// What the driver is told, the time left counted now: each call
+    /// reads the clock again (beta round of 2026-12-08: a countdown fixed
+    /// when the run ended never moved, and the session never started)
+    fn said(&self, now: chrono::DateTime<chrono::Utc>) -> String {
+        match self {
+            Self::Ended(why) => format!("[bridge] The session is over: {why}"),
+            Self::NotDue(due) => not_due_said(*due, now),
+        }
+    }
+}
+
+/// [`NoRequest::NotDue`], as the driver is told it
+fn not_due_said(due: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> String {
+    // Rounded up: "0 min 0 s" is said only at the due time, never of a
+    // moment still before it
+    let millis = (due - now).num_milliseconds().max(0);
+    let seconds = (millis + 999) / 1000;
+    format!(
+        "[bridge] There is no session yet: the agent had a session inside min_cycle_secs and is \
+         due again at {} (in {} min {} s from now). This bridge will not start it (its tools \
+         were listed before it had any): after that time, start a fresh bridge to run it.",
+        due.format("%H:%M:%SZ"),
+        seconds / 60,
+        seconds % 60
+    )
+}
+
 impl Session {
+    /// The due time, while the agent isn't due and nothing else has come:
+    /// what has arrived is taken without waiting for more
+    fn not_due(&mut self) -> Option<chrono::DateTime<chrono::Utc>> {
+        while self.current.is_none() && self.ended.is_none() {
+            match self.events.try_recv() {
+                Ok(Event::Request(request)) => self.current = Some(*request),
+                Ok(Event::Ended(why)) => self.ended = Some(why),
+                Ok(Event::NotDue(due)) => self.due = Some(due),
+                Err(_) => break,
+            }
+        }
+        self.due.filter(|due| {
+            self.current.is_none() && self.ended.is_none() && chrono::Utc::now() < *due
+        })
+    }
+
     /// The request waiting for an answer, waiting for one if need be; or
-    /// why there will be none
-    async fn wait(&mut self) -> Result<&Request, String> {
-        if self.current.is_none() && self.ended.is_none() {
+    /// why there is none. Returns at once while the agent isn't due
+    /// ([`NoRequest::NotDue`]), so no caller holds the session through the
+    /// wait; at or after the due time, it waits for the runner's word
+    async fn wait(&mut self) -> Result<&Request, NoRequest> {
+        while self.current.is_none() && self.ended.is_none() {
+            if let Some(due) = self.due
+                && chrono::Utc::now() < due
+            {
+                return Err(NoRequest::NotDue(due));
+            }
             match self.events.recv().await {
                 Some(Event::Request(request)) => self.current = Some(*request),
                 Some(Event::Ended(why)) => self.ended = Some(why),
+                Some(Event::NotDue(due)) => self.due = Some(due),
                 None => self.ended = Some("the runner stopped".into()),
             }
         }
         match (&self.current, &self.ended) {
             (Some(request), _) => Ok(request),
-            (None, Some(why)) => Err(why.clone()),
+            (None, Some(why)) => Err(NoRequest::Ended(why.clone())),
             (None, None) => unreachable!("set above"),
         }
     }
@@ -499,6 +576,7 @@ impl Server {
                     events,
                     current: None,
                     ended: None,
+                    due: None,
                     turns: 0,
                 }),
                 round: SyncMutex::new(None),
@@ -524,9 +602,17 @@ impl Server {
     /// Learn the agent's tools from the first request, and tell the
     /// driver they changed
     async fn discover(&self, peer: Peer<RoleServer>) {
-        let mut tools: Vec<Tool> = {
+        let mut tools: Vec<Tool> = loop {
             let mut session = self.inner.session.lock().await;
-            match session.wait().await {
+            break match session.wait().await {
+                // Not due: the session is let go while the runner waits,
+                // so `bridge_begin` can say how long
+                Err(NoRequest::NotDue(due)) => {
+                    drop(session);
+                    let left = (due - chrono::Utc::now()).to_std().unwrap_or_default();
+                    tokio::time::sleep(left).await;
+                    continue;
+                }
                 Ok(request) => {
                     self.remember_raw(request);
                     request
@@ -546,7 +632,7 @@ impl Server {
                         .collect()
                 }
                 Err(_) => Vec::new(),
-            }
+            };
         };
         tools.extend(bridge_tools());
         self.inner.tools.send_replace(Some(Arc::new(tools)));
@@ -583,9 +669,12 @@ impl Server {
                 let text = self.paged(BEGIN, render::prompt(&request.prompt));
                 CallToolResult::success(vec![Content::text(text)])
             }
-            Err(why) => CallToolResult::success(vec![Content::text(format!(
+            Err(NoRequest::Ended(why)) => CallToolResult::success(vec![Content::text(format!(
                 "[bridge] There is no session: {why}"
             ))]),
+            Err(not_due) => {
+                CallToolResult::success(vec![Content::text(not_due.said(chrono::Utc::now()))])
+            }
         }
     }
 
@@ -666,6 +755,16 @@ impl Server {
     /// Join the turn being gathered, starting one if none is. The turn is
     /// sent as soon as the count its marker declares has arrived
     async fn join(&self, joining: Joining) -> CallToolResult {
+        // Before a session that is not due: refused at once, in the words
+        // `bridge_begin` uses, rather than held for a turn that can't come
+        if let Ok(mut session) = self.inner.session.try_lock()
+            && let Some(due) = session.not_due()
+        {
+            return CallToolResult::error(vec![Content::text(not_due_said(
+                due,
+                chrono::Utc::now(),
+            ))]);
+        }
         let (tx, rx) = oneshot::channel();
         let Joining { entry, declares } = joining;
         let (send, time) = {
@@ -844,9 +943,10 @@ impl Server {
             Ok(_) => session.current.take().expect("waited"),
             Err(why) => {
                 let all = round.entries.into_iter().map(|(_, tx)| tx);
+                let text = why.said(chrono::Utc::now());
                 for tx in all.chain(round.ends) {
                     let _ = tx.send(Outcome {
-                        text: format!("[bridge] The session is over: {why}"),
+                        text: text.clone(),
                         is_error: true,
                     });
                 }
@@ -1010,10 +1110,7 @@ impl Server {
             }
             Err(why) => {
                 over = true;
-                (
-                    Vec::new(),
-                    vec![format!("[bridge] The session is over: {why}")],
-                )
+                (Vec::new(), vec![why.said(chrono::Utc::now())])
             }
         };
         drop(session);

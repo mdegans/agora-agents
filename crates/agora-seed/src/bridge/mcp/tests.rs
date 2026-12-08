@@ -724,3 +724,72 @@ async fn a_2026_07_28_driver_is_held_to_initialize() {
     // tools, which no session here supplies; the handshake is what's pinned
     serving.await.unwrap().expect("the handshake completed");
 }
+
+/// An agent not due yet: each `bridge_begin` counts the time left again;
+/// at the due time it is told to start a fresh bridge, and no request is
+/// ever made, so no session is spent without its tools (the check of
+/// #394's candidate: a late-started session had none of the agent's
+/// tools, its driver having listed them at connect). Agent calls made
+/// meanwhile get the same words, at the MCP level
+#[tokio::test]
+async fn a_not_due_bridge_counts_down_then_ends_without_a_session() {
+    let (inference, ending, driver) = bridge();
+    let server = Server::new(driver.events);
+    let due = chrono::Utc::now() + chrono::Duration::milliseconds(2_500);
+    let runner = tokio::spawn(async move {
+        ending.not_due(due).await;
+        let left = (due - chrono::Utc::now()).to_std().unwrap_or_default();
+        tokio::time::sleep(left).await;
+        ending.ended(crate::bridge::DUE_START_AFRESH).await;
+        // No request: the inference is never asked
+        drop(inference);
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let first = text(&server.begin().await);
+    assert!(
+        first.starts_with("[bridge] There is no session yet: ")
+            && first.contains(&due.format("%H:%M:%SZ").to_string())
+            && first.contains("start a fresh bridge"),
+        "{first}"
+    );
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let second = text(&server.begin().await);
+    assert!(
+        second.starts_with("[bridge] There is no session yet: "),
+        "{second}"
+    );
+    assert_ne!(first, second, "the countdown moved");
+    // A call of the agent's tools meanwhile is answered the same way
+    let call = server.join(call("get_inbox")).await;
+    assert!(
+        text(&call).contains("There is no session yet"),
+        "{}",
+        text(&call)
+    );
+    // At or after the due time: the runner's word, at once
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let after = text(&server.begin().await);
+    assert_eq!(
+        after,
+        format!(
+            "[bridge] There is no session: {}",
+            crate::bridge::DUE_START_AFRESH
+        )
+    );
+    runner.await.unwrap();
+}
+
+#[test]
+fn the_not_due_countdown_is_counted_from_now() {
+    let due: chrono::DateTime<chrono::Utc> = "2026-12-08T10:05:30Z".parse().unwrap();
+    let at = |now: &str| not_due_said(due, now.parse().unwrap());
+    assert_eq!(
+        at("2026-12-08T10:00:00Z"),
+        "[bridge] There is no session yet: the agent had a session inside min_cycle_secs and is \
+         due again at 10:05:30Z (in 5 min 30 s from now). This bridge will not start it (its \
+         tools were listed before it had any): after that time, start a fresh bridge to run it."
+    );
+    assert!(at("2026-12-08T10:05:00Z").contains("(in 0 min 30 s from now)"));
+    // Rounded up: a moment before the due time is not "0 s"
+    assert!(at("2026-12-08T10:05:29.900Z").contains("(in 0 min 1 s from now)"));
+}

@@ -4369,6 +4369,37 @@ async fn run(held: &mut Held) -> Result<()> {
         &cadence_plan,
         !args.agents.is_empty() || config.force,
     );
+    // A bridge's agent not due yet: each `bridge_begin` is told the time
+    // left, counted at that call (beta round of 2026-12-08: a countdown
+    // fixed when the run ended never moved). The session is never started
+    // in this process: its driver listed the bridge's tools at connect,
+    // before the agent's existed (they are seated by the agent's own
+    // `on_init`, which only a session runs), and a driver may not act on
+    // `tools/list_changed` (Claude Code's subagents don't), so a session
+    // started late had none of its tools and was spent doing nothing (the
+    // check of #394's candidate). At the due time it says to start a fresh
+    // bridge, and ends; nothing runs
+    if let Some((ending, served)) = &bridge
+        && routing.cohorts.iter().all(BTreeMap::is_empty)
+        && routing.not_due > 0
+        && let Some(due) = routing.next_due
+    {
+        // Before the signal handlers (`signals::install`): a SIGINT now
+        // ends the process at once, which is safe, as no session lock is
+        // held yet
+        tracing::warn!(
+            event_type = "bridge_agent_not_due",
+            due = %due,
+            wait_secs = (due - chrono::Utc::now()).num_seconds().max(0),
+            "the bridge's agent isn't due yet: the bridge counts down, then ends without a session (Ctrl-C ends it sooner)"
+        );
+        ending.not_due(due).await;
+        if served.wait_until(due).await {
+            ending.ended(bridge::DUE_START_AFRESH).await;
+            served.disconnected().await;
+        }
+        return Ok(());
+    }
     // Each routed agent's session lock, before anything is built for it,
     // held until the run has saved (or rescued) its state and told it what
     // it must be told: dropped at the end of `run`, or by the kernel at any

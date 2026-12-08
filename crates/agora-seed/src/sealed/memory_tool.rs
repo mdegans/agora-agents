@@ -471,13 +471,7 @@ impl MemoryReader {
                 // neither)
                 if !self.told_where && view.seal == SealCheck::Checked {
                     let uploading = super::uploads(&self.agent_dir(), &self.keys, self.id);
-                    let dir = self.agent_dir();
-                    let began = tokio::task::spawn_blocking(move || {
-                        super::enroll::chain_began(&dir).map(|b| b.at.date_naive())
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+                    let began = super::check::began_day(&self.agent_dir(), self.id).await;
                     let said: Vec<String> = view.where_lines(uploading, began);
                     if !said.is_empty() {
                         self.told_where = true;
@@ -848,10 +842,24 @@ impl View {
     }
 
     /// What `log` says once a session: when the chain began, if that is
-    /// on record ([`chain_began_line`]); [`uploads_line`]; the versions it
+    /// on record and a sealed version is dated before it
+    /// ([`chain_began_line`]); [`uploads_line`]; the versions it
     /// lists off the main line, if any ([`side_line`]); and, if the
     /// pre-loss copy is shown, [`prior_line`].
     fn where_lines(&self, uploading: bool, began: Option<chrono::NaiveDate>) -> Vec<String> {
+        // Only where a sealed version is dated before that day, as the
+        // verdict says it: an agent whose history began with its first
+        // save has nothing the caveat is about (beta round of 2026-12-08,
+        // beta-backup, a new agent). The pre-loss copy is not one of
+        // them: [`prior_line`] says when it was added
+        let began = began.filter(|b| {
+            self.history.versions.iter().any(|v| {
+                v.at.is_some_and(|at| at.date_naive() < *b)
+                    && v.sources
+                        .iter()
+                        .any(|s| s.head().is_some() && !matches!(s, Source::ArchivedPrior { .. }))
+            })
+        });
         let mut said: Vec<String> = began.map(chain_began_line).into_iter().collect();
         let count = self
             .history
@@ -2116,11 +2124,20 @@ mod tests {
                 prior_line(stamp(9).date_naive()),
             ]
         );
-        // A chain whose beginning is on record says when, first
-        let began = stamp(1).date_naive();
+        // A chain whose beginning is on record says when, first, where a
+        // sealed version is dated before it
+        let began = stamp(3).date_naive();
         let said = view.where_lines(false, Some(began));
         assert_eq!(said.len(), 4);
         assert_eq!(said[0], chain_began_line(began));
+        // None is (a new agent's chain begins with its first save; the
+        // pre-loss copy, dated 11-01, is not one): nothing said of it
+        // (beta round of 2026-12-08, beta-backup)
+        for day in [1, 2] {
+            let said = view.where_lines(false, Some(stamp(day).date_naive()));
+            assert_eq!(said.len(), 3, "{said:?}");
+            assert!(!said.iter().any(|l| l.contains("began on")), "{said:?}");
+        }
         let out = view.log(None, None, &current());
         assert!(!out.contains("your operator rebased"), "{out}");
         assert!(out.contains("sealed, off your main line"), "{out}");

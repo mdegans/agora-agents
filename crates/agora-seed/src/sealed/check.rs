@@ -891,6 +891,34 @@ pub fn chain_began_day(agent_dir: &Path) -> Option<chrono::NaiveDate> {
     super::enroll::chain_began(agent_dir).map(|b| b.at.date_naive())
 }
 
+/// The day the agent's chain began: [`chain_began_day`], else the day its
+/// genesis was sealed, from its local entries (a chain begun before that
+/// record existed: [`LineSummary::genesis_at`]). For the `memory` tool's
+/// log, which says it as the verdict does
+pub async fn began_day(agent_dir: &Path, id: AgentId) -> Option<chrono::NaiveDate> {
+    if let Some(day) = chain_began_day(agent_dir) {
+        return Some(day);
+    }
+    match local_entries(&AgentSeal::new(agent_dir, id)).await {
+        // The earliest, should a resolved fork have left another genesis
+        Ok(entries) => entries
+            .iter()
+            .filter(|e| e.entry.prev_hash.is_none())
+            .map(|e| e.entry.created_at)
+            .min()
+            .and_then(chrono::DateTime::from_timestamp_micros)
+            .map(|g| g.date_naive()),
+        Err(e) => {
+            tracing::warn!(
+                agent_id = %id,
+                error = %e,
+                "sealed entries unreadable: the memory log can't say when the chain began"
+            );
+            None
+        }
+    }
+}
+
 /// What a verdict says of the main line: its snapshots, the earliest
 /// one's `state_at`, the pre-loss copy's, and the newest entry's. Kept in
 /// the roster with a full verification ([`super::roster::Vouch`]), so a
@@ -901,6 +929,12 @@ pub struct LineSummary {
     pub since: Option<i64>,
     pub prior: Option<i64>,
     pub last: Option<i64>,
+    /// When the genesis was sealed (its `created_at`): the day the chain
+    /// began, for a chain with no `sealed/chain_began.json` (one begun
+    /// before that record existed, 2026-11-12). `None` in a roster's
+    /// summary written before 2026-12-08, until its next full check
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_at: Option<i64>,
 }
 
 impl LineSummary {
@@ -923,6 +957,9 @@ impl LineSummary {
                     self.prior = Some(e.entry.state_at);
                 }
                 _ => {}
+            }
+            if e.entry.prev_hash.is_none() && self.genesis_at.is_none() {
+                self.genesis_at = Some(e.entry.created_at);
             }
             self.last = Some(e.entry.state_at);
         }
@@ -951,33 +988,53 @@ fn verdict_of(
     // "saved": its date is when that version was saved, not when it was
     // sealed (beta round 2 of 2026-11-12; a backfilled version was sealed
     // later)
+    // The two versions are said in a sentence of their own, after the
+    // sizes, each with its date (beta round of 2026-12-08, harness and
+    // newcomer independently: "(+N since your earlier sealed version,
+    // head …, saved 2026-12-02, as you rewrote it at the end of your last
+    // session)" read as if the last session was on 12-02, or as if a
+    // version was missing). Where the head is the agent's own
+    // end-of-session save ([`Previous::own_last_session`]), it is the
+    // line's last entry, and the earlier one the snapshot just before it
     let dated = previous
         .and_then(|p| p.dated)
         .map(|d| format!(", saved {}", d.format("%Y-%m-%d")))
         .unwrap_or_default();
-    let baseline = match previous.and_then(|p| p.head) {
-        Some(h) => format!(
-            " since your earlier sealed version, head {}{dated}",
-            short_head(&h)
-        ),
-        None => format!(" since your earlier sealed version{dated}"),
+    let named = previous
+        .and_then(|p| p.head)
+        .map(|h| format!(", head {}", short_head(&h)))
+        .unwrap_or_default();
+    // Only beside a change, as the baseline was before (independent
+    // review): two "(unchanged)" need no version to be counted from
+    let changed = previous.is_some_and(|p| p.sizes != sizes);
+    let baseline = match previous.filter(|_| changed) {
+        Some(p) if p.own_last_session => {
+            let saved = line
+                .last
+                .and_then(day)
+                .map(|d| format!(", on {d}"))
+                .unwrap_or_default();
+            format!(
+                " This version is the one you saved at the end of your last session{saved}; \
+                 the changes are counted from the version before it{named}{dated}."
+            )
+        }
+        Some(_) => {
+            format!(" The changes are counted from your earlier sealed version{named}{dated}.")
+        }
+        None => String::new(),
     };
-    let change = |now: usize, before: Option<usize>, long: bool| -> String {
+    let change = |now: usize, before: Option<usize>| -> String {
         let Some(before) = before else {
             return String::new();
         };
-        let since = if long { baseline.as_str() } else { "" };
         match now.cmp(&before) {
             std::cmp::Ordering::Equal => " (unchanged)".into(),
-            std::cmp::Ordering::Greater => format!(" (+{}{since})", thousands(now - before)),
-            std::cmp::Ordering::Less => format!(" (\u{2212}{}{since})", thousands(before - now)),
+            std::cmp::Ordering::Greater => format!(" (+{})", thousands(now - before)),
+            std::cmp::Ordering::Less => format!(" (\u{2212}{})", thousands(before - now)),
         }
     };
-    let mut memory_change = change(
-        sizes.memory_chars,
-        previous.map(|p| p.sizes.memory_chars),
-        true,
-    );
+    let mut memory_change = change(sizes.memory_chars, previous.map(|p| p.sizes.memory_chars));
     // A shrink reads as a loss unless it says whose it is (beta round 6),
     // said only when the runner knows: see [`Previous::own_last_session`]
     if previous.is_some_and(|p| p.own_last_session && sizes.memory_chars < p.sizes.memory_chars) {
@@ -994,11 +1051,7 @@ fn verdict_of(
     {
         memory_change.insert_str(memory_change.len() - 1, &diff_pointer(&memory));
     }
-    let soul_change = change(
-        sizes.soul_chars,
-        previous.map(|p| p.sizes.soul_chars),
-        false,
-    );
+    let soul_change = change(sizes.soul_chars, previous.map(|p| p.sizes.soul_chars));
     let (verdict, kept) = match server {
         Server::InStep => (
             "intact, and in step with your backup on Agora.",
@@ -1037,7 +1090,16 @@ fn verdict_of(
     // As the `memory` tool's log says it (`chain_began_line`), only where
     // versions are dated before the day the chain began (beta round 2 of
     // 2026-11-12)
+    // A chain begun before `chain_began.json` existed (the enrolments of
+    // 2026-11-02, which sealed the runner's archives too) is dated by its
+    // genesis's sealing (beta round of 2026-12-08: harness and memory, with
+    // versions from 2026-10-13 and enrolled 2026-11-02, weren't told)
     let began = began
+        .or_else(|| {
+            line.genesis_at
+                .and_then(chrono::DateTime::from_timestamp_micros)
+                .map(|g| g.date_naive())
+        })
         .filter(|b| {
             line.since
                 .and_then(chrono::DateTime::from_timestamp_micros)
@@ -1106,7 +1168,8 @@ fn verdict_of(
         "Your sealed state: {verdict}{kept} It has {} version{} since \
          {since}{prior}.{began}{anchored}{unanchored} This session starts from head {short} \
          {HEAD_MARKER} In this version, your \
-         memory is {} characters{memory_change} and your soul {}{soul_change}. {checked_by}",
+         memory is {} characters{memory_change} and your soul {}{soul_change}.{baseline} \
+         {checked_by}",
         line.snapshots,
         if line.snapshots == 1 { "" } else { "s" },
         thousands(sizes.memory_chars),
@@ -2982,6 +3045,7 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
         since: Some(micros),
         prior: Some(micros),
         last: Some(micros),
+        genesis_at: None,
     };
     let mut out = Vec::new();
     // Whole verdicts, by what the start check found of Agora
@@ -3994,8 +4058,9 @@ pub(crate) mod tests {
             match own {
                 None => {}
                 Some(_) => assert!(
-                    line.contains("your memory is 900 characters (\u{2212}100 since your earlier sealed version, head ")
-                        && line.contains(", as you rewrote it at the end of your last session)"),
+                    line.contains("your memory is 900 characters (\u{2212}100, as you rewrote it at the end of your last session")
+                        && line.contains(" This version is the one you saved at the end of your last session, on ")
+                        && line.contains("; the changes are counted from the version before it, head "),
                     "{line}"
                 ),
             }
@@ -4007,9 +4072,10 @@ pub(crate) mod tests {
         store.save_raw(id, mem(700), base.as_ref()).await.unwrap();
         let line = verdict(&mem(700)).await;
         assert!(
-            line.contains(
-                "your memory is 700 characters (\u{2212}200 since your earlier sealed version, head "
-            ) && !line.contains("rewrote"),
+            line.contains("your memory is 700 characters (\u{2212}200) and your soul")
+                && line
+                    .contains(" The changes are counted from your earlier sealed version, head ")
+                && !line.contains("rewrote"),
             "{line}"
         );
         assert!(!line.contains("rewrote"), "{line}");
@@ -4313,10 +4379,17 @@ pub(crate) mod tests {
                  has 2"
             )
         );
+        // No `chain_began.json` (a chain begun before it existed, as the
+        // enrolments of 2026-11-02 were): dated by the genesis's sealing,
+        // after the versions it sealed from copies (beta round of
+        // 2026-12-08: harness and memory weren't told)
         assert!(
             text.starts_with(
                 "Your sealed state: intact. It has 2 versions since 2026-07-25, plus a copy of \
-                 your state from before a loss, dated 2026-05-03. This session starts from head "
+                 your state from before a loss, dated 2026-05-03. Your sealed history began on \
+                 2026-11-02: the versions dated before then were sealed together that day, from \
+                 copies your runner had kept, so it can't show any change made to them before \
+                 then. This session starts from head "
             ),
             "{text}"
         );
@@ -4386,11 +4459,17 @@ pub(crate) mod tests {
         // share a date (beta round 11)
         let mut previous_short = line[2].entry_hash().to_hex();
         previous_short.truncate(12);
+        // The head's own date, beside the earlier one's (beta round of
+        // 2026-12-08: the earlier one's date alone read as the last
+        // session's)
+        let head_day = day(LineSummary::of(&line).last.unwrap()).unwrap();
         assert!(
             text.contains(&format!(
-                "In this version, your memory is 13,539 characters (\u{2212}1,204 since your \
-                 earlier sealed version, head {previous_short}, saved 2026-10-31, as you rewrote \
-                 it at the end of your last session) and your soul 3,440 (unchanged). Checked by"
+                "In this version, your memory is 13,539 characters (\u{2212}1,204, as you rewrote \
+                 it at the end of your last session) and your soul 3,440 (unchanged). This \
+                 version is the one you saved at the end of your last session, on {head_day}; \
+                 the changes are counted from the version before it, head {previous_short}, \
+                 saved 2026-10-31. Checked by"
             )),
             "{text}"
         );
@@ -4412,9 +4491,11 @@ pub(crate) mod tests {
             None,
         );
         assert!(
-            grown.contains(
-                "14,743 characters (+1,204 since your earlier sealed version, saved 2026-10-31) and"
-            ),
+            grown.contains(&format!(
+                "14,743 characters (+1,204) and your soul 3,440 (unchanged). This version is \
+                 the one you saved at the end of your last session, on {head_day}; the changes \
+                 are counted from the version before it, saved 2026-10-31."
+            )),
             "{grown}"
         );
         assert!(!grown.contains("rewrote"), "{grown}");
@@ -4501,7 +4582,8 @@ pub(crate) mod tests {
         );
         assert!(
             unknown.contains(
-                "13,539 characters (\u{2212}1,204 since your earlier sealed version) and"
+                "13,539 characters (\u{2212}1,204) and your soul 3,440 (unchanged). The changes \
+                 are counted from your earlier sealed version. Checked by"
             ),
             "{unknown}"
         );
@@ -4543,6 +4625,9 @@ pub(crate) mod tests {
             anchored.starts_with(
                 "Your sealed state: intact, and in step with your backup on Agora. It has 2 versions since \
                  2026-07-25, plus a copy of your state from before a loss, dated 2026-05-03. \
+                 Your sealed history began on 2026-11-02: the versions dated before then were \
+                 sealed together that day, from copies your runner had kept, so it can't show \
+                 any change made to them before then. \
                  ANC-2026-0004, the anchor for 2026-11-02, holds the version it should: the \
                  latest that Agora had confirmed receiving from you by the end of that day \
                  (UTC). Your runner checked this against the governance log and its own record \
@@ -4602,8 +4687,10 @@ pub(crate) mod tests {
         );
         assert!(
             none.contains(
-                "dated 2026-05-03. ANC-2026-0005, the newest in the governance log, hasn't \
-                 been checked for you yet: "
+                "dated 2026-05-03. Your sealed history began on 2026-11-02: the versions dated \
+                 before then were sealed together that day, from copies your runner had kept, \
+                 so it can't show any change made to them before then. ANC-2026-0005, the \
+                 newest in the governance log, hasn't been checked for you yet: "
             ),
             "{none}"
         );
@@ -5043,7 +5130,8 @@ pub(crate) mod tests {
             "{v}"
         );
         assert!(
-            v.contains(" characters (+") && v.contains("since your earlier sealed version, head "),
+            v.contains(" characters (+")
+                && v.contains(" the changes are counted from the version before it, head "),
             "sizes with their change: {v}"
         );
         assert!(

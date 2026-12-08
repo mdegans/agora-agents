@@ -127,7 +127,13 @@ fn files(root: &Path, id: AgentId) -> BTreeMap<String, Vec<u8>> {
                 continue;
             }
             let name = e.file_name().to_string_lossy().to_string();
-            if name.ends_with(".lock") || name == "lock" || name == "state_key.wrap.json" {
+            // The record of a failed attempt is the one file a failure
+            // writes (`super::TRIED_FILE`), asserted on its own
+            if name.ends_with(".lock")
+                || name == "lock"
+                || name == "state_key.wrap.json"
+                || name == super::TRIED_FILE
+            {
                 continue;
             }
             out.insert(
@@ -319,6 +325,18 @@ async fn every_refusal_leaves_the_agent_as_it_is_and_alerts() {
             assert_eq!(files(&root, id), before, "{case}: {skip:#}");
         }
         assert!(!crate::sealed::uploads(&dir, &keys, id), "{case}");
+        // The failure is on record for the agent's next session, with its
+        // cause (beta round of 2026-12-08); not where its directory
+        // couldn't be written (logged), nor where it has no `sealed/`,
+        // which the record never makes
+        let tried = super::Tried::load(&dir);
+        if case == "notice_fails" || !dir.join(SEALED_DIR).is_dir() {
+            assert_eq!(tried, None, "{case}");
+        } else {
+            let tried = tried.expect("a failure recorded");
+            assert_eq!(tried.cause, super::Cause::of(&skip), "{case}");
+            assert!(tried.at <= chrono::Utc::now(), "{case}");
+        }
         assert!(
             guard
                 .calls
@@ -1041,4 +1059,29 @@ fn only_an_unreachable_agora_or_a_5xx_is_transient() {
     assert!(!Skip::Stopped.transient());
     assert!(!Skip::LeftToOperator("x").transient());
     assert!(!Skip::Busy.transient());
+}
+
+/// The record of a failed attempt never makes `sealed/` for an agent that
+/// has none (an unchained agent: its presence moves other files), and is
+/// written and read back where it exists (independent review of the
+/// 2026-12-08 fixes)
+#[test]
+fn the_tried_record_never_makes_sealed() {
+    let root = crate::sealed::TestDir::new("auto-tried-no-sealed");
+    let agent = root.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    let tried = super::Tried {
+        at: chrono::Utc::now(),
+        cause: super::Cause::NotSetUp,
+    };
+    assert!(!tried.write(&agent).unwrap());
+    assert!(
+        !agent
+            .join(agora_agentkit::state::storage::SEALED_DIR)
+            .exists()
+    );
+    assert_eq!(super::Tried::load(&agent), None);
+    std::fs::create_dir_all(agent.join(agora_agentkit::state::storage::SEALED_DIR)).unwrap();
+    assert!(tried.write(&agent).unwrap());
+    assert_eq!(super::Tried::load(&agent), Some(tried));
 }

@@ -1349,10 +1349,9 @@ mod tests {
             .find(|l| l.starts_with("Your sealed state: "))
             .expect("a verdict");
         assert!(
-            verdict.contains(
-                "your memory is 400 characters (\u{2212}600 since your earlier sealed version, \
-                 head "
-            ) && verdict.contains(") and your soul"),
+            verdict.contains("your memory is 400 characters (\u{2212}600) and your soul")
+                && verdict
+                    .contains(" The changes are counted from your earlier sealed version, head "),
             "{verdict}"
         );
         assert!(!verdict.contains("rewrote"), "{verdict}");
