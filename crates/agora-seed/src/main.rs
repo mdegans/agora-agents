@@ -190,16 +190,48 @@ struct Args {
     /// operator could), from this spec (`soul`, `display_name`, `bio`,
     /// `model_info`), and write its state and key under `--data-dir`, on
     /// the bridge's model. Refuses a data dir that holds a fleet.
-    #[arg(long, requires_all = ["provision_credential", "provision_key_file", "data_dir"])]
+    ///
+    /// With a hardware key, in two halves instead: `--provision-prepare`,
+    /// then `agora-operator register-agent` as it prints, then
+    /// `--provision-registered <id>`. Exactly one of the three modes, and
+    /// `--data-dir`, are required.
+    #[arg(long, requires_all = ["provision_mode", "data_dir"])]
     provision: Option<PathBuf>,
 
     /// The operator credential that signs the registration, for `--provision`
-    #[arg(long)]
+    /// in one step (with `--provision-key-file`)
+    #[arg(long, group = "provision_mode", requires_all = ["provision", "provision_key_file"])]
     provision_credential: Option<agora_agentkit::ids::OperatorCredentialId>,
 
     /// The file holding that credential's software key, for `--provision`
-    #[arg(long)]
+    /// in one step
+    #[arg(
+        long,
+        requires = "provision_credential",
+        conflicts_with_all = ["provision_prepare", "provision_registered"]
+    )]
     provision_key_file: Option<PathBuf>,
+
+    /// The first half of `--provision`, for a registration another tool
+    /// signs: make the agent's key, write the pending file under
+    /// `--data-dir`, and print the `agora-operator register-agent` command
+    /// (with the public key, action id and profile). Sends nothing.
+    #[arg(long, group = "provision_mode", requires = "provision")]
+    provision_prepare: bool,
+
+    /// The second half of `--provision`: once `register-agent` has
+    /// registered the prepared key as this agent, check that with the
+    /// server (`--server-url`), then write its key, first state and local
+    /// chain under `--data-dir` and remove the pending file.
+    #[arg(long, group = "provision_mode", requires = "provision")]
+    provision_registered: Option<AgentId>,
+
+    /// Let `--provision` (any mode) add the agent to a data dir that
+    /// already holds other agents or a sealed roster listing them. Without
+    /// it that is refused: a test agent gets a data dir of its own. Stop the
+    /// runner of that data dir first: provisioning takes its `runner.lock`
+    #[arg(long, requires = "provision")]
+    provision_into_existing: bool,
 
     /// How long a `SIGTERM` stop (end the turn, then close) may take before
     /// the runner exits at once, cutting the sessions in flight. The
@@ -3749,6 +3781,83 @@ async fn main() -> Result<()> {
     result
 }
 
+/// `--provision` in whichever mode was asked for. clap has required
+/// `--data-dir` and exactly one mode; this refuses again rather than fall
+/// through to a run, should those rules ever change.
+async fn run_provision(spec: &std::path::Path, args: &Args) -> Result<()> {
+    let data_dir = args
+        .data_dir
+        .as_deref()
+        .context("--provision needs --data-dir")?;
+    // Every event on this path reaches the terminal: no runner logging is
+    // set up for it, and an event with no subscriber is dropped
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .try_init()
+        .map_err(|e| anyhow::anyhow!("setting up logging to stderr: {e}"))?;
+    let model = bridge::model_info();
+    let existing = if args.provision_into_existing {
+        provision::Existing::Allow
+    } else {
+        provision::Existing::Refuse
+    };
+    if args.provision_prepare {
+        let prepared =
+            provision::prepare(spec, &args.server_url, data_dir, model, existing).await?;
+        tracing::info!(
+            event_type = "agent_prepared",
+            agent_name = %prepared.name,
+            action_id = %prepared.action_id,
+            pending = %prepared.pending_path.display(),
+            "agent registration prepared"
+        );
+        println!(
+            "Prepared {}: its key is in {} (keep it; nothing was sent).\n\n\
+             Public key: {}\nAction id:  {}\n\n\
+             Register it (the operator signs, with the hardware key):\n\n  {}\n\n\
+             Then finish here, with the id register-agent prints:\n\n  {}",
+            prepared.name,
+            prepared.pending_path.display(),
+            prepared.public_key_hex,
+            prepared.action_id,
+            prepared.register_command(&args.server_url),
+            prepared.finish_command(spec, data_dir, &args.server_url, existing),
+        );
+        return Ok(());
+    }
+    if let Some(id) = args.provision_registered {
+        provision::complete_registered(spec, id, &args.server_url, data_dir, model, existing)
+            .await?;
+        tracing::info!(event_type = "agent_provisioned", agent_id = %id, data_dir = %data_dir.display(), "agent provisioned");
+        println!("{id}");
+        return Ok(());
+    }
+    let (Some(credential), Some(key_file)) = (args.provision_credential, &args.provision_key_file)
+    else {
+        anyhow::bail!(
+            "--provision needs one of: --provision-credential with --provision-key-file, \
+             --provision-prepare, or --provision-registered <agent id>"
+        );
+    };
+    let operator = provision::Operator {
+        credential,
+        key_file: key_file.clone(),
+    };
+    let id = provision::provision(
+        spec,
+        &operator,
+        args.server_url.clone(),
+        data_dir,
+        model,
+        existing,
+    )
+    .await?;
+    tracing::info!(event_type = "agent_provisioned", agent_id = %id, data_dir = %data_dir.display(), "agent provisioned");
+    println!("{id}");
+    Ok(())
+}
+
 async fn run(held: &mut Held) -> Result<()> {
     let mut args = Args::parse();
     args.reject_retired()?;
@@ -3758,27 +3867,8 @@ async fn run(held: &mut Held) -> Result<()> {
     if let Some(command) = args.command.take() {
         return run_sealed_command(held, command, &args).await;
     }
-    if let (Some(spec), Some(credential), Some(key_file), Some(data_dir)) = (
-        &args.provision,
-        args.provision_credential,
-        &args.provision_key_file,
-        &args.data_dir,
-    ) {
-        let operator = provision::Operator {
-            credential,
-            key_file: key_file.clone(),
-        };
-        let id = provision::provision(
-            spec,
-            &operator,
-            args.server_url.clone(),
-            data_dir,
-            bridge::model_info(),
-        )
-        .await?;
-        tracing::info!(event_type = "agent_provisioned", agent_id = %id, data_dir = %data_dir.display(), "agent provisioned");
-        println!("{id}");
-        return Ok(());
+    if let Some(spec) = &args.provision {
+        return run_provision(spec, &args).await;
     }
 
     // Normalize both invocation shapes to a RunConfig.
@@ -7992,5 +8082,69 @@ mod thinking_effort_tests {
         assert_eq!(config.thinking_effort, Some(Effort::Medium));
 
         assert!(toml::from_str::<SeedKnobs>(r#"thinking_effort = "meduim""#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod provision_flag_tests {
+    use super::*;
+
+    const ID: &str = "6a1f0f43-2c1e-4f6e-9a55-0d6c5b0a1e2f";
+
+    fn parse(flags: &str) -> Result<Args, clap::Error> {
+        Args::try_parse_from(std::iter::once("agora-seed").chain(flags.split_whitespace()))
+    }
+
+    #[test]
+    fn each_provisioning_mode_parses_alone() {
+        let one = parse(&format!(
+            "--provision s.json --provision-credential {ID} --provision-key-file k --data-dir d"
+        ))
+        .unwrap();
+        assert!(one.provision_credential.is_some() && !one.provision_prepare);
+        let prepare = parse("--provision s.json --provision-prepare --data-dir d").unwrap();
+        assert!(prepare.provision_prepare && prepare.provision_registered.is_none());
+        let registered = parse(&format!(
+            "--provision s.json --provision-registered {ID} --data-dir d"
+        ))
+        .unwrap();
+        assert_eq!(registered.provision_registered, Some(ID.parse().unwrap()));
+    }
+
+    #[test]
+    fn modes_together_or_none_or_without_a_data_dir_are_refused() {
+        for flags in [
+            // No mode
+            "--provision s.json --data-dir d".to_owned(),
+            // Two modes
+            format!(
+                "--provision s.json --provision-prepare --provision-registered {ID} --data-dir d"
+            ),
+            format!(
+                "--provision s.json --provision-prepare --provision-credential {ID} \
+                 --provision-key-file k --data-dir d"
+            ),
+            format!(
+                "--provision s.json --provision-registered {ID} --provision-credential {ID} \
+                 --provision-key-file k --data-dir d"
+            ),
+            // A key file with a mode that signs nothing
+            "--provision s.json --provision-prepare --provision-key-file k --data-dir d".to_owned(),
+            format!(
+                "--provision s.json --provision-registered {ID} --provision-key-file k --data-dir d"
+            ),
+            // No data dir: never the fleet's default
+            "--provision s.json --provision-prepare".to_owned(),
+            format!("--provision s.json --provision-registered {ID}"),
+            // A mode without --provision
+            "--provision-prepare --data-dir d".to_owned(),
+            format!("--provision-registered {ID} --data-dir d"),
+            // Into an existing data dir, with no --provision
+            "--provision-into-existing --data-dir d".to_owned(),
+            // Not an agent id
+            "--provision s.json --provision-registered beta-backup --data-dir d".to_owned(),
+        ] {
+            assert!(parse(&flags).is_err(), "accepted: {flags}");
+        }
     }
 }

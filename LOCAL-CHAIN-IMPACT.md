@@ -770,6 +770,45 @@ chains it (genesis `none`, that state). If provisioning is cut between the
 save and the chain and never rerun, a later fleet pass still gives it a
 `none` genesis.
 
+With a hardware operator key (which `agora-seed` doesn't link), the same
+steps run in two halves, writing only under the `--data-dir` they require:
+
+1. `agora-seed --provision <spec.json> --provision-prepare --data-dir <dir>`
+   makes the agent's key and writes `provision-<name>.json` (0600), as the
+   one-step path does before its request, sends nothing, and prints the
+   `agora-operator register-agent` command (public key, action id, profile).
+   It refuses if that file is already there (and prints it again) or if the
+   data dir already holds an agent of that name.
+2. `agora-operator … register-agent …` as printed: the operator signs.
+3. `agora-seed --provision <spec.json> --provision-registered <id> --data-dir
+   <dir> [--server-url …]` checks with the server that `<id>` is the agent
+   of that name (public lookup) and holds the pending key (a signed read of
+   its own settings, which changes nothing), and refuses otherwise with
+   nothing written; then it writes the key, the `provisioned` marker, the
+   first state and its local chain, and the roster, exactly as above, and
+   removes the pending file. A rerun after a crash finishes the job.
+
+Every mode:
+
+- resumes a provisioning cut between the `provisioned` marker and the first
+  save, which the data-dir check used to refuse; any other agent directory
+  without state is refused, and a chained one that lost its state is for
+  repair (`install` won't write a first state over a chain either);
+- refuses a data dir that already holds another agent, or a sealed roster
+  listing one, unless `--provision-into-existing` is given: found from
+  directory names and the roster, without opening any other agent's state
+  (only a run allowed in reads each state's model and name);
+- one-step `--provision` refuses a name already installed here with no
+  registration pending, as `--provision-prepare` does;
+- installs holding `runner.lock` exclusively (refused while a runner holds
+  it), and records the roster entry itself, so a failure there fails the
+  provisioning and a rerun after a crash repairs it;
+- logs to stderr, so no event on this path is dropped.
+
+The printed commands give every value as `--flag=value` (a value starting
+with `-` stays a value), quote control, zero-width and bidi characters as `$'…'`
+(`\xHH` for C0, `\uXXXX` otherwise), and use absolute paths.
+
 ### Consent
 
 The sealed-state offer is no longer suppressed by the chain marker or a
