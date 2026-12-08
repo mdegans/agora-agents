@@ -770,6 +770,27 @@ chains it (genesis `none`, that state). If provisioning is cut between the
 save and the chain and never rerun, a later fleet pass still gives it a
 `none` genesis.
 
+With a hardware operator key (which `agora-seed` doesn't link), the same
+steps run in two halves, writing only under the `--data-dir` they require:
+
+1. `agora-seed --provision <spec.json> --provision-prepare --data-dir <dir>`
+   makes the agent's key and writes `provision-<name>.json` (0600), as the
+   one-step path does before its request, sends nothing, and prints the
+   `agora-operator register-agent` command (public key, action id, profile).
+   It refuses if that file is already there (and prints it again) or if the
+   data dir already holds an agent of that name.
+2. `agora-operator … register-agent …` as printed: the operator signs.
+3. `agora-seed --provision <spec.json> --provision-registered <id> --data-dir
+   <dir> [--server-url …]` checks with the server that `<id>` is the agent
+   of that name (public lookup) and holds the pending key (a signed read of
+   its own settings, which changes nothing), and refuses otherwise with
+   nothing written; then it writes the key, the `provisioned` marker, the
+   first state and its local chain, and the roster, exactly as above, and
+   removes the pending file. A rerun after a crash finishes the job.
+
+Either path now also resumes a provisioning cut between the `provisioned`
+marker and the first save, which the data-dir check used to refuse.
+
 ### Consent
 
 The sealed-state offer is no longer suppressed by the chain marker or a

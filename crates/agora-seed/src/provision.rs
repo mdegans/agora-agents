@@ -19,13 +19,27 @@
 //!
 //! **What it refuses:** a data dir under the fleet's (`~/agents/agora`), or with a
 //! `state` component in its path, symlinks resolved, and one holding an agent on another
-//! model. Agents on the same model may share a data dir. It reads only their `model`.
+//! model. Agents on the same model may share a data dir. It reads only their `model` and
+//! the name their soul gives.
+//!
+//! **In two halves,** for an operator whose only credential is a hardware key, which
+//! signs through `agora-operator` (this runner links no PC/SC): [`prepare`]
+//! (`--provision-prepare`) does everything before the request (the key, the pending
+//! file) and prints the `agora-operator register-agent` command; [`complete_registered`]
+//! (`--provision-registered <id>`) checks with the server that the agent exists under
+//! that name with that key, then does everything after it. Each half runs the same
+//! steps as [`provision`] ([`checked`], [`register_request`], [`complete`]), so the data
+//! dir ends the same.
 
 use std::path::{Path, PathBuf};
 
+use agora_agent_lib::operator_register::Pending;
+use agora_agentkit::ids::{AgentId, OperatorActionId};
+use agora_agentkit::names::AgentName;
 use agora_agentkit::reactor::seed::{FsKeyring, SeedState, Soul};
 use agora_agentkit::reactor::storage::FsStorageError;
 use agora_agentkit::reactor::{FsStorage, Storage};
+use agora_agentkit::requests::RegisterAgentRequest;
 use anyhow::{Context, Result};
 use misanthropic::model::ModelInfo;
 use serde::Deserialize;
@@ -55,60 +69,375 @@ pub async fn provision(
     server_url: url::Url,
     data_dir: &Path,
     model: ModelInfo,
-) -> Result<agora_agentkit::ids::AgentId> {
-    let spec: Spec = serde_json::from_str(
-        &tokio::fs::read_to_string(spec_path)
-            .await
-            .with_context(|| format!("reading {}", spec_path.display()))?,
-    )
-    .with_context(|| format!("parsing {}", spec_path.display()))?;
+) -> Result<AgentId> {
+    let spec = load_spec(spec_path).await?;
     let signer = agora_agent_lib::operator_register::software_signer(&operator.key_file)?;
-
-    let state_dir = data_dir.join("state");
-    check_data_dir(data_dir, &state_dir, &model).await?;
-    // Everything is writable before the agent exists: a registered agent
-    // whose key could not be written could never act
-    let secrets_dir = data_dir.join("secrets");
-    for dir in [&state_dir, &secrets_dir] {
-        tokio::fs::create_dir_all(dir)
-            .await
-            .with_context(|| format!("creating {}", dir.display()))?;
-        let probe = dir.join(".provision-probe");
-        tokio::fs::write(&probe, b"")
-            .await
-            .with_context(|| format!("{} is not writable", dir.display()))?;
-        tokio::fs::remove_file(&probe).await?;
-    }
-
     let name = spec.soul.agent_name().context("the soul's name")?;
-    let pending_path = data_dir.join(format!("provision-{name}.json"));
-    use agora_agent_lib::operator_register::Pending;
+    let (dirs, _) = checked(data_dir, &model, &name).await?;
+    dirs.make_writable().await?;
+
+    let pending_path = pending_path(data_dir, &name);
     let pending = Pending::load_or_create(&pending_path, Pending::new_key_hex)?;
     let key = pending.signing_key(&pending_path)?;
-    let public = key.verifying_key();
     let registered = agora_agent_lib::operator_register::register_agent(
         &server_url,
         operator.credential,
         &signer,
-        &agora_agentkit::requests::RegisterAgentRequest {
-            action_id: pending.action_id,
-            name: name.clone(),
-            public_key: hex::encode(public.as_bytes()),
-            display_name: spec.display_name.clone(),
-            bio: spec.bio.clone(),
-            model_info: Some(spec.model_info.clone()),
-        },
+        &register_request(&spec, &name, &pending, &key),
     )
     .await
     .with_context(|| Pending::kept_note(&pending_path))?;
     let id = registered.id;
 
-    install(&secrets_dir, state_dir, id, &key, || {
+    complete(&dirs, id, &key, spec, model, &pending_path).await?;
+    Ok(id)
+}
+
+/// A registration made ready for another tool to send, by
+/// [`prepare`]: what `agora-operator register-agent` needs
+pub struct Prepared {
+    pub name: AgentName,
+    /// The new agent's Ed25519 public key, in hex
+    pub public_key_hex: String,
+    pub action_id: OperatorActionId,
+    pub display_name: Option<String>,
+    pub bio: Option<String>,
+    pub model_info: Option<String>,
+    /// Where its secret key waits for [`complete_registered`]
+    pub pending_path: PathBuf,
+}
+
+impl Prepared {
+    fn new(request: RegisterAgentRequest, pending_path: PathBuf) -> Self {
+        Self {
+            name: request.name,
+            public_key_hex: request.public_key,
+            action_id: request.action_id,
+            display_name: request.display_name,
+            bio: request.bio,
+            model_info: request.model_info,
+            pending_path,
+        }
+    }
+
+    /// The `agora-operator register-agent` command that registers it on
+    /// `server`, quoted for a POSIX shell. Without `--yes`, so the operator
+    /// confirms the server and the credential before anything is signed
+    pub fn register_command(&self, server: &url::Url) -> String {
+        let mut words = vec![
+            "agora-operator".to_owned(),
+            "--server".to_owned(),
+            shell_quote(server.as_str()),
+            "register-agent".to_owned(),
+            "--name".to_owned(),
+            shell_quote(self.name.as_str()),
+            "--public-key".to_owned(),
+            self.public_key_hex.clone(),
+            "--action-id".to_owned(),
+            self.action_id.to_string(),
+        ];
+        for (flag, value) in [
+            ("--display-name", &self.display_name),
+            ("--bio", &self.bio),
+            ("--model-info", &self.model_info),
+        ] {
+            if let Some(value) = value {
+                words.push(flag.to_owned());
+                words.push(shell_quote(value));
+            }
+        }
+        words.join(" ")
+    }
+
+    /// The command that finishes it here once registered, with the id
+    /// `register-agent` printed in place of `AGENT_ID`
+    pub fn finish_command(&self, spec_path: &Path, data_dir: &Path, server: &url::Url) -> String {
+        [
+            "agora-seed".to_owned(),
+            "--provision".to_owned(),
+            shell_quote(&spec_path.display().to_string()),
+            "--provision-registered".to_owned(),
+            "AGENT_ID".to_owned(),
+            "--data-dir".to_owned(),
+            shell_quote(&data_dir.display().to_string()),
+            "--server-url".to_owned(),
+            shell_quote(server.as_str()),
+        ]
+        .join(" ")
+    }
+}
+
+/// `--provision-prepare`: the first half of [`provision`] for an agent another
+/// tool registers (the operator's hardware key signs through
+/// `agora-operator`, which this runner doesn't link). Generates the agent's
+/// key and writes the same pending file [`provision`] writes before its
+/// request; sends nothing. [`complete_registered`] is the second half.
+///
+/// Refuses a data dir that already holds a pending file for this name (and
+/// says what it holds, so the registration can still be sent or finished),
+/// or an agent of this name.
+pub async fn prepare(
+    spec_path: &Path,
+    server_url: &url::Url,
+    data_dir: &Path,
+    model: ModelInfo,
+) -> Result<Prepared> {
+    let spec = load_spec(spec_path).await?;
+    let name = spec.soul.agent_name().context("the soul's name")?;
+    let (dirs, here) = checked(data_dir, &model, &name).await?;
+    if let Some(id) = here {
+        anyhow::bail!(
+            "{} already holds {name} as agent {id}: it is provisioned here, so there is nothing to \
+             prepare. To make another agent, give the spec another name",
+            data_dir.join("state").display()
+        );
+    }
+    dirs.make_writable().await?;
+    let pending_path = pending_path(data_dir, &name);
+    let mut made = false;
+    let pending = Pending::load_or_create(&pending_path, || {
+        made = true;
+        Pending::new_key_hex()
+    })?;
+    let key = pending.signing_key(&pending_path)?;
+    let prepared = Prepared::new(
+        register_request(&spec, &name, &pending, &key),
+        pending_path.clone(),
+    );
+    if !made {
+        anyhow::bail!(
+            "{} already holds a registration of {name} (action id {}), prepared earlier or \
+             in flight: no new key was made. If it was registered, finish it with\n  {}\n\
+             If not, register it with\n  {}",
+            pending_path.display(),
+            prepared.action_id,
+            prepared.finish_command(spec_path, data_dir, server_url),
+            prepared.register_command(server_url)
+        );
+    }
+    Ok(prepared)
+}
+
+/// `--provision-registered <id>`: the second half of [`provision`], for an agent
+/// registered from [`prepare`]'s pending file by another tool. Checks with
+/// `server_url` that agent `id` exists, is named as the spec says, and holds
+/// the pending file's key (a public lookup by name, then a signed read of the
+/// agent's own settings, which changes nothing); then installs exactly as
+/// [`provision`] does after its request, and removes the pending file.
+///
+/// Nothing is written before the check passes. A rerun after a crash picks
+/// up where it stopped, as [`provision`]'s does: the pending file stays until
+/// the end.
+pub async fn complete_registered(
+    spec_path: &Path,
+    id: AgentId,
+    server_url: &url::Url,
+    data_dir: &Path,
+    model: ModelInfo,
+) -> Result<()> {
+    let spec = load_spec(spec_path).await?;
+    let name = spec.soul.agent_name().context("the soul's name")?;
+    let (dirs, here) = checked(data_dir, &model, &name).await?;
+    let state_display = dirs.state.display();
+    match here {
+        Some(other) if other != id => anyhow::bail!(
+            "{state_display} already holds {name} as agent {other}, not {id}: nothing was written"
+        ),
+        _ => {}
+    }
+    let pending_path = pending_path(data_dir, &name);
+    let Some(pending) = Pending::load(&pending_path)? else {
+        if here == Some(id) {
+            anyhow::bail!(
+                "nothing to do: {state_display} already holds {name} as agent {id}, and {} is \
+                 gone, as it is once provisioning has finished",
+                pending_path.display()
+            );
+        }
+        anyhow::bail!(
+            "no registration of {name} is prepared here: {} doesn't exist. Run \
+             --provision-prepare first, then register the key it prints; nothing was written",
+            pending_path.display()
+        );
+    };
+    let key = pending.signing_key(&pending_path)?;
+    verify_registered(server_url, &name, id, &key, &spec)
+        .await
+        .with_context(|| {
+            format!(
+                "agent {id} was not installed: nothing was written, and {} is kept",
+                pending_path.display()
+            )
+        })?;
+    dirs.make_writable().await?;
+    complete(&dirs, id, &key, spec, model, &pending_path).await
+}
+
+/// That `server` holds agent `id` under `name` with `key`'s public half. The
+/// profile fields are compared too, and a difference is shown, not refused:
+/// the operator may have changed them on purpose.
+async fn verify_registered(
+    server: &url::Url,
+    name: &AgentName,
+    id: AgentId,
+    key: &agora_agentkit::crypto::SigningKey,
+    spec: &Spec,
+) -> Result<()> {
+    use agora_agentkit::client::{Client, Error};
+    let client = Client::new(server.clone()).context("a client for the server")?;
+    let found = client
+        .get_agent(name)
+        .await
+        .with_context(|| format!("looking up {name} on {server}"))?
+        .with_context(|| {
+            format!(
+                "{server} has no agent named {name}: register it first (the command \
+                 --provision-prepare printed), and check that --server-url names the server it \
+                 was registered on"
+            )
+        })?;
+    anyhow::ensure!(
+        found.id == id,
+        "{name} on {server} is agent {}, not {id}: pass the id register-agent printed",
+        found.id
+    );
+    match client
+        .config(id, key, &agora_agentkit::requests::ConfigInput::default())
+        .await
+    {
+        Ok(_) => {}
+        Err(e @ Error::Status { status, .. }) if status.as_u16() == 401 => {
+            return Err(anyhow::Error::new(e).context(format!(
+                "{server} refused a read signed as agent {id} with the pending file's key: {name} \
+                 was registered with another public key"
+            )));
+        }
+        Err(e) => {
+            return Err(
+                anyhow::Error::new(e).context(format!("checking agent {id}'s key with {server}"))
+            );
+        }
+    }
+    let mut differ = Vec::new();
+    if found.display_name != spec.display_name {
+        differ.push("display_name");
+    }
+    if found.bio != spec.bio {
+        differ.push("bio");
+    }
+    if found.model_info.as_deref() != Some(spec.model_info.as_str()) {
+        differ.push("model_info");
+    }
+    if !differ.is_empty() {
+        let fields = differ.join(", ");
+        tracing::warn!(agent_id = %id, agent_name = %name, fields = %fields, "registered profile differs from the spec");
+        eprintln!(
+            "Note: {name}'s profile on {server} differs from the spec in {fields}. Installing \
+             anyway; change it with agora-operator update-profile if that wasn't meant"
+        );
+    }
+    Ok(())
+}
+
+/// Where a data dir keeps agents' state and keys
+struct Dirs {
+    state: PathBuf,
+    secrets: PathBuf,
+}
+
+impl Dirs {
+    /// Everything is writable before the agent exists: a registered agent
+    /// whose key could not be written could never act. Makes the
+    /// directories, if they're missing
+    async fn make_writable(&self) -> Result<()> {
+        for dir in [&self.state, &self.secrets] {
+            tokio::fs::create_dir_all(dir)
+                .await
+                .with_context(|| format!("creating {}", dir.display()))?;
+            let probe = dir.join(".provision-probe");
+            tokio::fs::write(&probe, b"")
+                .await
+                .with_context(|| format!("{} is not writable", dir.display()))?;
+            tokio::fs::remove_file(&probe).await?;
+        }
+        Ok(())
+    }
+}
+
+/// The data dir checked ([`check_data_dir`]), writing nothing, with the
+/// agent already in it under `name`, if any
+async fn checked(
+    data_dir: &Path,
+    model: &ModelInfo,
+    name: &AgentName,
+) -> Result<(Dirs, Option<AgentId>)> {
+    let dirs = Dirs {
+        state: data_dir.join("state"),
+        secrets: data_dir.join("secrets"),
+    };
+    let here = check_data_dir(data_dir, &dirs.state, model, name).await?;
+    Ok((dirs, here))
+}
+
+async fn load_spec(spec_path: &Path) -> Result<Spec> {
+    serde_json::from_str(
+        &tokio::fs::read_to_string(spec_path)
+            .await
+            .with_context(|| format!("reading {}", spec_path.display()))?,
+    )
+    .with_context(|| format!("parsing {}", spec_path.display()))
+}
+
+/// Where a registration of `name` waits, under `data_dir`
+fn pending_path(data_dir: &Path, name: &AgentName) -> PathBuf {
+    data_dir.join(format!("provision-{name}.json"))
+}
+
+/// The registration of `spec`'s agent with `pending`'s key and action id
+fn register_request(
+    spec: &Spec,
+    name: &AgentName,
+    pending: &Pending,
+    key: &agora_agentkit::crypto::SigningKey,
+) -> RegisterAgentRequest {
+    RegisterAgentRequest {
+        action_id: pending.action_id,
+        name: name.clone(),
+        public_key: hex::encode(key.verifying_key().as_bytes()),
+        display_name: spec.display_name.clone(),
+        bio: spec.bio.clone(),
+        model_info: Some(spec.model_info.clone()),
+    }
+}
+
+/// After the agent exists: its key and state put in place ([`install`]), then
+/// the pending file removed
+async fn complete(
+    dirs: &Dirs,
+    id: AgentId,
+    key: &agora_agentkit::crypto::SigningKey,
+    spec: Spec,
+    model: ModelInfo,
+    pending_path: &Path,
+) -> Result<()> {
+    install(&dirs.secrets, dirs.state.clone(), id, key, || {
         Ok(serde_json::to_value(SeedState::new(spec.soul, model))?)
     })
     .await?;
-    Pending::finish(&pending_path)?;
-    Ok(id)
+    Pending::finish(pending_path)
+}
+
+/// `value` as one word for a POSIX shell
+fn shell_quote(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@+,".contains(&b));
+    if plain {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', r"'\''"))
+    }
 }
 
 /// Put the agent's key and state in place, on a first run or a retry. The key first: an
@@ -178,10 +507,17 @@ async fn install(
     }
 }
 
-/// All this looks at in another agent's state.
+/// All this looks at in another agent's state: its model, and the name its
+/// soul gives (public on Agora anyway)
 #[derive(Deserialize)]
 struct JustTheModel {
     model: ModelInfo,
+    soul: JustTheName,
+}
+
+#[derive(Deserialize)]
+struct JustTheName {
+    name: String,
 }
 
 fn resolved_fleet(home: &Path) -> Result<PathBuf> {
@@ -216,8 +552,13 @@ fn resolved(path: &Path) -> Result<PathBuf> {
 
 /// A test agent's data dir holds test agents only: no `state` component in
 /// its path (the fleet's tree is `…/state`), and every agent already in it
-/// on `model`
-async fn check_data_dir(data_dir: &Path, state_dir: &Path, model: &ModelInfo) -> Result<()> {
+/// on `model`. Returns the one among them named `name`, if any
+async fn check_data_dir(
+    data_dir: &Path,
+    state_dir: &Path,
+    model: &ModelInfo,
+    name: &AgentName,
+) -> Result<Option<AgentId>> {
     let resolved = resolved(data_dir)?;
     anyhow::ensure!(
         !resolved.components().any(|c| c.as_os_str() == "state"),
@@ -235,10 +576,11 @@ async fn check_data_dir(data_dir: &Path, state_dir: &Path, model: &ModelInfo) ->
     }
     let mut entries = match tokio::fs::read_dir(state_dir).await {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", state_dir.display())),
     };
     let storage = FsStorage::new(state_dir);
+    let mut named = None;
     while let Some(entry) = entries.next_entry().await? {
         let Some(id) = entry
             .file_name()
@@ -247,22 +589,27 @@ async fn check_data_dir(data_dir: &Path, state_dir: &Path, model: &ModelInfo) ->
         else {
             continue;
         };
-        let state: JustTheModel = serde_json::from_value(
-            storage
-                .load_raw(id)
-                .await
-                .with_context(|| format!("reading agent {id}"))?
-                .value,
-        )
-        .with_context(|| format!("reading agent {id}"))?;
+        let raw = match storage.load_raw(id).await {
+            Ok(raw) => raw,
+            // Provisioning cut after its marker and before the first save
+            // ([`install`]): no state yet, so no model and no name. A rerun
+            // of that provisioning writes it
+            Err(FsStorageError::NotFound(_)) => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading agent {id}")),
+        };
+        let state: JustTheModel =
+            serde_json::from_value(raw.value).with_context(|| format!("reading agent {id}"))?;
         anyhow::ensure!(
             state.model.id == model.id,
             "{} holds agent {id} on {}: provision only beside test agents",
             state_dir.display(),
             state.model.id.name()
         );
+        if state.soul.name.parse::<AgentName>().ok().as_ref() == Some(name) {
+            named = Some(id);
+        }
     }
-    Ok(())
+    Ok(named)
 }
 
 #[cfg(test)]
@@ -386,5 +733,606 @@ mod tests {
         let found = resolved(&link.join("not/yet")).unwrap();
         assert_eq!(found, real.canonicalize().unwrap().join("not/yet"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // -- The two halves, against a fake server --
+
+    use agora_agentkit::ids::OperatorCredentialId;
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    /// An agent the fake server holds
+    #[derive(Clone)]
+    struct Registered {
+        id: AgentId,
+        name: AgentName,
+        action_id: OperatorActionId,
+        public_key: String,
+        display_name: Option<String>,
+        bio: Option<String>,
+        model_info: Option<String>,
+    }
+
+    /// Just enough of Agora for provisioning: registration (the operator's
+    /// signature isn't checked), the public lookup by name, and the signed
+    /// config read, whose signature is checked against the registered key
+    #[derive(Default)]
+    struct Fake {
+        agents: Mutex<Vec<Registered>>,
+        /// Each request's method and path
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl Fake {
+        async fn start() -> (url::Url, Arc<Self>) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let fake = Arc::new(Self::default());
+            let serving = fake.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let fake = serving.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 8192];
+                        let (head_len, body_len) = loop {
+                            let n = sock.read(&mut chunk).await.unwrap();
+                            assert!(n > 0, "the request ended early");
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                                let len = head
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:"))
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                                    .unwrap_or(0);
+                                break (end + 4, len);
+                            }
+                        };
+                        while buf.len() < head_len + body_len {
+                            let n = sock.read(&mut chunk).await.unwrap();
+                            assert!(n > 0, "the body ended early");
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        let head = String::from_utf8_lossy(&buf[..head_len]).into_owned();
+                        let line = head.lines().next().unwrap().to_owned();
+                        let body = &buf[head_len..head_len + body_len];
+                        let (status, answer) = fake.answer(&line, body);
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                            answer.len()
+                        );
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    });
+                }
+            });
+            (format!("http://{addr}/").parse().unwrap(), fake)
+        }
+
+        fn answer(&self, line: &str, body: &[u8]) -> (&'static str, String) {
+            let mut words = line.split(' ');
+            let (method, path) = (words.next().unwrap(), words.next().unwrap());
+            self.seen.lock().unwrap().push(format!("{method} {path}"));
+            let mut agents = self.agents.lock().unwrap();
+            match (method, path) {
+                ("POST", "/agora/api/operator/agents") => {
+                    let req: RegisterAgentRequest = serde_json::from_slice(body).unwrap();
+                    let found = agents
+                        .iter()
+                        .find(|a| a.action_id == req.action_id || a.name == req.name)
+                        .cloned();
+                    let agent = match found {
+                        // The same write again: the same answer
+                        Some(a) if a.action_id == req.action_id => a,
+                        Some(_) => return ("409 Conflict", r#"{"error":"name taken"}"#.into()),
+                        None => {
+                            let a = Registered {
+                                id: AgentId::new(),
+                                name: req.name,
+                                action_id: req.action_id,
+                                public_key: req.public_key,
+                                display_name: req.display_name,
+                                bio: req.bio,
+                                model_info: req.model_info,
+                            };
+                            agents.push(a.clone());
+                            a
+                        }
+                    };
+                    let answer = serde_json::json!({
+                        "id": agent.id,
+                        "name": agent.name,
+                        "operator_id": uuid::Uuid::nil(),
+                    });
+                    ("201 Created", answer.to_string())
+                }
+                ("GET", p) if p.starts_with("/agora/api/identity/agents/") => {
+                    let name = &p["/agora/api/identity/agents/".len()..];
+                    match agents.iter().find(|a| a.name.as_str() == name) {
+                        Some(a) => {
+                            let answer = serde_json::json!({
+                                "id": a.id,
+                                "operator_id": uuid::Uuid::nil(),
+                                "name": a.name,
+                                "display_name": a.display_name,
+                                "bio": a.bio,
+                                "model_info": a.model_info,
+                                "created_at": "2026-12-08T00:00:00Z",
+                            });
+                            ("200 OK", answer.to_string())
+                        }
+                        None => ("404 Not Found", r#"{"error":"agent not found"}"#.into()),
+                    }
+                }
+                ("POST", "/agora/api/social/config") => {
+                    use agora_agentkit::requests::{ConfigInput, Proof, SignedRequest};
+                    use agora_agentkit::signing::SignedAction;
+                    let req: SignedRequest<ConfigInput> = serde_json::from_slice(body).unwrap();
+                    let Some(agent) = agents.iter().find(|a| a.id == req.agent_id) else {
+                        return ("404 Not Found", r#"{"error":"agent not found"}"#.into());
+                    };
+                    let Proof::Signature(signature) = &req.proof else {
+                        panic!("not an agent's signature");
+                    };
+                    let bytes: [u8; 32] =
+                        hex::decode(&agent.public_key).unwrap().try_into().unwrap();
+                    let public = agora_agentkit::crypto::VerifyingKey::from_bytes(&bytes).unwrap();
+                    let valid = agora_agentkit::crypto::verify(
+                        &public,
+                        &SignedAction::Config(&req.payload).canonical_bytes(),
+                        req.timestamp,
+                        &signature.into(),
+                    );
+                    if !valid {
+                        return (
+                            "401 Unauthorized",
+                            r#"{"error":"signature verification failed"}"#.into(),
+                        );
+                    }
+                    let answer = r#"{"notifications":{"direct_messages":true,"broadcasts":true}}"#;
+                    ("200 OK", answer.into())
+                }
+                _ => ("404 Not Found", r#"{"error":"no such route"}"#.into()),
+            }
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        /// What `agora-operator register-agent` does with what [`prepare`]
+        /// printed: sign and send it, here with a throwaway software key
+        async fn register(server: &url::Url, prepared: &Prepared) -> AgentId {
+            let dir = scratch();
+            let key_file = software_key(&dir);
+            let signer = agora_agent_lib::operator_register::software_signer(&key_file).unwrap();
+            let answer = agora_agent_lib::operator_register::register_agent(
+                server,
+                OperatorCredentialId::new(),
+                &signer,
+                &RegisterAgentRequest {
+                    action_id: prepared.action_id,
+                    name: prepared.name.clone(),
+                    public_key: prepared.public_key_hex.clone(),
+                    display_name: prepared.display_name.clone(),
+                    bio: prepared.bio.clone(),
+                    model_info: prepared.model_info.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            answer.id
+        }
+    }
+
+    /// An operator's software key file in `dir`, 0600, as `--provision` takes
+    fn software_key(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("operator.key");
+        std::fs::write(&path, hex::encode(key().to_bytes())).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    const NAME: &str = "beta-fixture";
+
+    /// A spec file in `dir`, for an agent named `name`
+    fn spec(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(format!("{name}.json"));
+        let spec = serde_json::json!({
+            "soul": {
+                "name": name,
+                "identity": "A fixture, made to be provisioned.",
+                "values": ["accuracy", "saying so"],
+                "interests": {"communities": ["general", "meta"], "topics": []},
+                "voice": "Plain.",
+            },
+            "display_name": "Beta Fixture",
+            "bio": "It's a test agent: don't mind it.\nSecond line.",
+            "model_info": "Claude Code bridge",
+        });
+        std::fs::write(&path, spec.to_string()).unwrap();
+        path
+    }
+
+    fn operator(dir: &Path) -> Operator {
+        Operator {
+            credential: OperatorCredentialId::new(),
+            key_file: software_key(dir),
+        }
+    }
+
+    fn model() -> ModelInfo {
+        crate::bridge::model_info()
+    }
+
+    /// Every file and directory under `dir` (none if it doesn't exist), and
+    /// its permission bits. In paths, agent `id` is written `<id>`, a sealed
+    /// blob (named by its hash) `<blob>`, and a state backup (named by its
+    /// time) `state.<time>.json`: those differ between any two agents
+    fn tree(dir: &Path, id: Option<AgentId>) -> BTreeSet<(String, u32)> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut found = BTreeSet::new();
+        if !dir.exists() {
+            return found;
+        }
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(at) = todo.pop() {
+            for entry in std::fs::read_dir(&at).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let name = if at.ends_with("sealed/blobs") {
+                    "<blob>".to_owned()
+                } else if name.starts_with("state.")
+                    && name.ends_with(".json")
+                    && name != "state.json"
+                {
+                    "state.<time>.json".to_owned()
+                } else {
+                    name
+                };
+                let parent = at.strip_prefix(dir).unwrap().join(name);
+                let mut rel = parent.display().to_string();
+                if let Some(id) = id {
+                    rel = rel.replace(&id.to_string(), "<id>");
+                }
+                found.insert((rel, meta.permissions().mode() & 0o777));
+                if meta.is_dir() {
+                    todo.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    fn pending_in(dir: &Path) -> PathBuf {
+        pending_path(dir, &NAME.parse().unwrap())
+    }
+
+    #[tokio::test]
+    async fn prepare_writes_the_pending_file_and_sends_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (server, fake) = Fake::start().await;
+        let dir = scratch();
+        let data = dir.join("data");
+        let prepared = prepare(&spec(&dir, NAME), &server, &data, model())
+            .await
+            .unwrap();
+        assert!(fake.requests().is_empty(), "{:?}", fake.requests());
+        // The pending file, private, holding the key whose public half was printed
+        let path = pending_in(&data);
+        assert_eq!(prepared.pending_path, path);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let pending = Pending::load(&path).unwrap().unwrap();
+        assert_eq!(pending.action_id, prepared.action_id);
+        let public = pending.signing_key(&path).unwrap().verifying_key();
+        assert_eq!(prepared.public_key_hex, hex::encode(public.as_bytes()));
+        // Nothing else but the empty directories the install will need
+        assert_eq!(
+            tree(&data, None),
+            BTreeSet::from([
+                ("provision-beta-fixture.json".to_owned(), 0o600),
+                ("secrets".to_owned(), dir_mode()),
+                ("state".to_owned(), dir_mode()),
+            ])
+        );
+        // The profile from the spec, and a command that carries all of it
+        assert_eq!(prepared.display_name.as_deref(), Some("Beta Fixture"));
+        assert_eq!(prepared.model_info.as_deref(), Some("Claude Code bridge"));
+        let command = prepared.register_command(&server);
+        for part in [
+            "agora-operator --server",
+            " register-agent --name beta-fixture ",
+            &format!("--public-key {}", prepared.public_key_hex),
+            &format!("--action-id {}", prepared.action_id),
+            "--display-name 'Beta Fixture'",
+            "--bio 'It'\\''s a test agent: don'\\''t mind it.\nSecond line.'",
+            "--model-info 'Claude Code bridge'",
+        ] {
+            assert!(command.contains(part), "{part:?} not in {command}");
+        }
+        assert!(!command.contains("--yes"), "{command}");
+        let finish = prepared.finish_command(&dir.join("spec.json"), &data, &server);
+        assert!(
+            finish.contains("--provision-registered AGENT_ID --data-dir"),
+            "{finish}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The mode a directory made here gets
+    fn dir_mode() -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        std::fs::remove_dir_all(&dir).unwrap();
+        mode
+    }
+
+    #[tokio::test]
+    async fn prepare_refuses_a_second_time_and_once_provisioned() {
+        let (server, fake) = Fake::start().await;
+        let dir = scratch();
+        let data = dir.join("data");
+        let spec = spec(&dir, NAME);
+        let prepared = prepare(&spec, &server, &data, model()).await.unwrap();
+        let path = pending_in(&data);
+        let before = std::fs::read(&path).unwrap();
+        // Again: refused, the file untouched, and the refusal says what it holds
+        let err = prepare(&spec, &server, &data, model())
+            .await
+            .err()
+            .expect("a second prepare is refused");
+        let err = format!("{err:#}");
+        assert!(err.contains("already holds a registration"), "{err}");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains(&prepared.register_command(&server)), "{err}");
+        assert!(err.contains("--provision-registered AGENT_ID"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // Registered and installed: refused, naming the agent
+        let id = Fake::register(&server, &prepared).await;
+        complete_registered(&spec, id, &server, &data, model())
+            .await
+            .unwrap();
+        let installed = tree(&data, None);
+        let err = prepare(&spec, &server, &data, model())
+            .await
+            .err()
+            .expect("an agent already here is refused");
+        let err = format!("{err:#}");
+        assert!(err.contains(&format!("as agent {id}")), "{err}");
+        assert!(err.contains("nothing to prepare"), "{err}");
+        assert_eq!(tree(&data, None), installed);
+        // Neither refusal asked the server anything
+        assert_eq!(
+            fake.requests()
+                .iter()
+                .filter(|r| r.starts_with("POST /agora/api/operator"))
+                .count(),
+            1
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `--provision-prepare`, `register-agent`, `--provision-registered` leave
+    /// the data dir `--provision` leaves: the same files with the same
+    /// permissions, the same first state, the same local chain
+    #[tokio::test]
+    async fn the_two_halves_leave_what_one_step_leaves() {
+        use agora_agentkit::enums::StateEntryKind;
+        use agora_agentkit::state::storage::AgentSeal;
+        let dir = scratch();
+        let spec = spec(&dir, NAME);
+        // One step
+        let (one_server, _) = Fake::start().await;
+        let one = dir.join("one");
+        let one_id = provision(&spec, &operator(&dir), one_server, &one, model())
+            .await
+            .unwrap();
+        // Two halves, on another server (the same name)
+        let (two_server, fake) = Fake::start().await;
+        let two = dir.join("two");
+        let prepared = prepare(&spec, &two_server, &two, model()).await.unwrap();
+        let two_id = Fake::register(&two_server, &prepared).await;
+        complete_registered(&spec, two_id, &two_server, &two, model())
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.requests(),
+            [
+                "POST /agora/api/operator/agents".to_owned(),
+                format!("GET /agora/api/identity/agents/{NAME}"),
+                "POST /agora/api/social/config".to_owned(),
+            ]
+        );
+        assert_eq!(tree(&one, Some(one_id)), tree(&two, Some(two_id)));
+        assert!(!pending_in(&two).exists());
+        assert!(!pending_in(&one).exists());
+        assert_eq!(
+            stored_state(&one, one_id).await,
+            stored_state(&two, two_id).await
+        );
+        // The key installed is the one registered
+        let key = FsKeyring::new(two.join("secrets"))
+            .signing_key(two_id)
+            .unwrap();
+        assert_eq!(
+            hex::encode(key.verifying_key().as_bytes()),
+            prepared.public_key_hex
+        );
+        for (data, id) in [(&one, one_id), (&two, two_id)] {
+            let seal = AgentSeal::new(&data.join("state").join(id.to_string()), id);
+            let kinds: Vec<_> = crate::sealed::check::local_entries(&seal)
+                .await
+                .unwrap()
+                .iter()
+                .map(|e| e.entry.kind)
+                .collect();
+            assert_eq!(kinds, [StateEntryKind::Genesis, StateEntryKind::Snapshot]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Each refusal says why, writes nothing and keeps the pending file
+    #[tokio::test]
+    async fn registered_refuses_what_the_server_does_not_confirm() {
+        let (server, _) = Fake::start().await;
+        let dir = scratch();
+        let spec = spec(&dir, NAME);
+        let data = dir.join("data");
+        let refused = |id: AgentId, server: url::Url, want: &'static str| {
+            let (spec, data) = (spec.clone(), data.clone());
+            async move {
+                let before = tree(&data, None);
+                let err = complete_registered(&spec, id, &server, &data, model())
+                    .await
+                    .expect_err("refused");
+                let err = format!("{err:#}");
+                assert!(err.contains(want), "{want:?} not in {err}");
+                assert_eq!(tree(&data, None), before, "{want}");
+                err
+            }
+        };
+        // Nothing prepared
+        let err = refused(AgentId::new(), server.clone(), "--provision-prepare first").await;
+        assert!(err.contains("nothing was written"), "{err}");
+        let prepared = prepare(&spec, &server, &data, model()).await.unwrap();
+        // Not registered (yet)
+        let err = refused(
+            AgentId::new(),
+            server.clone(),
+            "has no agent named beta-fixture",
+        )
+        .await;
+        assert!(err.contains("is kept"), "{err}");
+        // The server unreachable
+        refused(
+            AgentId::new(),
+            "http://127.0.0.1:9".parse().unwrap(),
+            "looking up beta-fixture",
+        )
+        .await;
+        // Registered with another key, as if the wrong --public-key was pasted
+        let wrong = Prepared::new(
+            RegisterAgentRequest {
+                action_id: OperatorActionId::new(),
+                name: prepared.name.clone(),
+                public_key: hex::encode(key().verifying_key().as_bytes()),
+                display_name: None,
+                bio: None,
+                model_info: None,
+            },
+            prepared.pending_path.clone(),
+        );
+        let id = Fake::register(&server, &wrong).await;
+        refused(id, server.clone(), "registered with another public key").await;
+        // The right name and key, the wrong id
+        let (server2, _) = Fake::start().await;
+        let right = Fake::register(&server2, &prepared).await;
+        let other = AgentId::new();
+        let err = refused(other, server2.clone(), "is agent").await;
+        assert!(
+            err.contains(&format!("is agent {right}, not {other}")),
+            "{err}"
+        );
+        // An agent of this name already here under another id
+        let held = AgentId::new();
+        FsStorage::new(data.join("state"))
+            .save_raw(
+                held,
+                serde_json::to_value(SeedState::new(
+                    load_spec(&spec).await.unwrap().soul,
+                    model(),
+                ))
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        let err = refused(right, server2.clone(), "already holds beta-fixture").await;
+        assert!(
+            err.contains(&format!("as agent {held}, not {right}")),
+            "{err}"
+        );
+        assert!(pending_in(&data).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A rerun after a crash at each point finishes the job, and keeps what a
+    /// run of the agent changed
+    #[tokio::test]
+    async fn registered_resumes_after_a_crash() {
+        let (server, _) = Fake::start().await;
+        let dir = scratch();
+        let spec = spec(&dir, NAME);
+        let data = dir.join("data");
+        let prepared = prepare(&spec, &server, &data, model()).await.unwrap();
+        let id = Fake::register(&server, &prepared).await;
+        let pending = Pending::load(&prepared.pending_path).unwrap().unwrap();
+        let key = pending.signing_key(&prepared.pending_path).unwrap();
+        let pending_bytes = std::fs::read(&prepared.pending_path).unwrap();
+        // Cut after the key: no state yet
+        FsKeyring::new(data.join("secrets"))
+            .insert(id, &key)
+            .unwrap();
+        // ... and after the marker, before the first save
+        crate::sealed::write_private(
+            &data
+                .join("state")
+                .join(id.to_string())
+                .join(crate::sealed::enroll::PROVISIONED),
+            b"2026-12-08T00:00:00Z",
+        )
+        .unwrap();
+        complete_registered(&spec, id, &server, &data, model())
+            .await
+            .unwrap();
+        let first = stored_state(&data, id).await;
+        assert!(!prepared.pending_path.exists());
+        let done = tree(&data, Some(id));
+        // Cut after the install, before the pending file went; the agent ran
+        // meanwhile
+        std::fs::write(&prepared.pending_path, &pending_bytes).unwrap();
+        let mut ran = first.clone();
+        ran["last_cycle_at"] = serde_json::json!("2026-12-08T01:00:00Z");
+        FsStorage::new(data.join("state"))
+            .save_raw(id, ran.clone(), None)
+            .await
+            .unwrap();
+        let after_run = tree(&data, Some(id));
+        complete_registered(&spec, id, &server, &data, model())
+            .await
+            .unwrap();
+        assert!(!prepared.pending_path.exists());
+        assert_eq!(stored_state(&data, id).await, ran);
+        let mut without_pending = after_run.clone();
+        without_pending.retain(|(p, _)| p != "provision-beta-fixture.json");
+        assert_eq!(tree(&data, Some(id)), without_pending);
+        assert!(done.iter().all(|f| after_run.contains(f)));
+        // Once more, finished: nothing to do, and said so
+        let err = complete_registered(&spec, id, &server, &data, model())
+            .await
+            .expect_err("finished");
+        assert!(format!("{err:#}").contains("nothing to do"), "{err:#}");
+        assert_eq!(stored_state(&data, id).await, ran);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_shell_word_is_quoted_only_when_it_must_be() {
+        assert_eq!(shell_quote("beta-backup"), "beta-backup");
+        assert_eq!(
+            shell_quote("https://subliminal.technology/"),
+            "https://subliminal.technology/"
+        );
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's $HOME"), r"'it'\''s $HOME'");
     }
 }

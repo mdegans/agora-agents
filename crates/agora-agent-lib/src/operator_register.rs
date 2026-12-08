@@ -64,7 +64,10 @@ impl Pending {
         Self::load(path)?.with_context(|| format!("{} vanished as it was read", path.display()))
     }
 
-    fn load(path: &Path) -> Result<Option<Self>> {
+    /// What `path` holds, if anything: a registration prepared earlier (the
+    /// seed runner's `--provision-prepare`) or one whose answer was lost.
+    /// `None` only when there is no file; a file that isn't one is an error.
+    pub fn load(path: &Path) -> Result<Option<Self>> {
         let meta = match std::fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
