@@ -951,33 +951,50 @@ fn verdict_of(
     // "saved": its date is when that version was saved, not when it was
     // sealed (beta round 2 of 2026-11-12; a backfilled version was sealed
     // later)
+    // The two versions are said in a sentence of their own, after the
+    // sizes, each with its date (beta round of 2026-12-08, harness and
+    // newcomer independently: "(+N since your earlier sealed version,
+    // head …, saved 2026-12-02, as you rewrote it at the end of your last
+    // session)" read as if the last session was on 12-02, or as if a
+    // version was missing). Where the head is the agent's own
+    // end-of-session save ([`Previous::own_last_session`]), it is the
+    // line's last entry, and the earlier one the snapshot just before it
     let dated = previous
         .and_then(|p| p.dated)
         .map(|d| format!(", saved {}", d.format("%Y-%m-%d")))
         .unwrap_or_default();
-    let baseline = match previous.and_then(|p| p.head) {
-        Some(h) => format!(
-            " since your earlier sealed version, head {}{dated}",
-            short_head(&h)
-        ),
-        None => format!(" since your earlier sealed version{dated}"),
+    let named = previous
+        .and_then(|p| p.head)
+        .map(|h| format!(", head {}", short_head(&h)))
+        .unwrap_or_default();
+    let baseline = match previous {
+        Some(p) if p.own_last_session => {
+            let saved = line
+                .last
+                .and_then(day)
+                .map(|d| format!(", on {d}"))
+                .unwrap_or_default();
+            format!(
+                " This version is the one you saved at the end of your last session{saved}; \
+                 the changes are counted from the version before it{named}{dated}."
+            )
+        }
+        Some(_) => {
+            format!(" The changes are counted from your earlier sealed version{named}{dated}.")
+        }
+        None => String::new(),
     };
-    let change = |now: usize, before: Option<usize>, long: bool| -> String {
+    let change = |now: usize, before: Option<usize>| -> String {
         let Some(before) = before else {
             return String::new();
         };
-        let since = if long { baseline.as_str() } else { "" };
         match now.cmp(&before) {
             std::cmp::Ordering::Equal => " (unchanged)".into(),
-            std::cmp::Ordering::Greater => format!(" (+{}{since})", thousands(now - before)),
-            std::cmp::Ordering::Less => format!(" (\u{2212}{}{since})", thousands(before - now)),
+            std::cmp::Ordering::Greater => format!(" (+{})", thousands(now - before)),
+            std::cmp::Ordering::Less => format!(" (\u{2212}{})", thousands(before - now)),
         }
     };
-    let mut memory_change = change(
-        sizes.memory_chars,
-        previous.map(|p| p.sizes.memory_chars),
-        true,
-    );
+    let mut memory_change = change(sizes.memory_chars, previous.map(|p| p.sizes.memory_chars));
     // A shrink reads as a loss unless it says whose it is (beta round 6),
     // said only when the runner knows: see [`Previous::own_last_session`]
     if previous.is_some_and(|p| p.own_last_session && sizes.memory_chars < p.sizes.memory_chars) {
@@ -994,11 +1011,7 @@ fn verdict_of(
     {
         memory_change.insert_str(memory_change.len() - 1, &diff_pointer(&memory));
     }
-    let soul_change = change(
-        sizes.soul_chars,
-        previous.map(|p| p.sizes.soul_chars),
-        false,
-    );
+    let soul_change = change(sizes.soul_chars, previous.map(|p| p.sizes.soul_chars));
     let (verdict, kept) = match server {
         Server::InStep => (
             "intact, and in step with your backup on Agora.",
@@ -1106,7 +1119,8 @@ fn verdict_of(
         "Your sealed state: {verdict}{kept} It has {} version{} since \
          {since}{prior}.{began}{anchored}{unanchored} This session starts from head {short} \
          {HEAD_MARKER} In this version, your \
-         memory is {} characters{memory_change} and your soul {}{soul_change}. {checked_by}",
+         memory is {} characters{memory_change} and your soul {}{soul_change}.{baseline} \
+         {checked_by}",
         line.snapshots,
         if line.snapshots == 1 { "" } else { "s" },
         thousands(sizes.memory_chars),
@@ -3994,8 +4008,9 @@ pub(crate) mod tests {
             match own {
                 None => {}
                 Some(_) => assert!(
-                    line.contains("your memory is 900 characters (\u{2212}100 since your earlier sealed version, head ")
-                        && line.contains(", as you rewrote it at the end of your last session)"),
+                    line.contains("your memory is 900 characters (\u{2212}100, as you rewrote it at the end of your last session")
+                        && line.contains(" This version is the one you saved at the end of your last session, on ")
+                        && line.contains("; the changes are counted from the version before it, head "),
                     "{line}"
                 ),
             }
@@ -4007,9 +4022,10 @@ pub(crate) mod tests {
         store.save_raw(id, mem(700), base.as_ref()).await.unwrap();
         let line = verdict(&mem(700)).await;
         assert!(
-            line.contains(
-                "your memory is 700 characters (\u{2212}200 since your earlier sealed version, head "
-            ) && !line.contains("rewrote"),
+            line.contains("your memory is 700 characters (\u{2212}200) and your soul")
+                && line
+                    .contains(" The changes are counted from your earlier sealed version, head ")
+                && !line.contains("rewrote"),
             "{line}"
         );
         assert!(!line.contains("rewrote"), "{line}");
@@ -4386,11 +4402,17 @@ pub(crate) mod tests {
         // share a date (beta round 11)
         let mut previous_short = line[2].entry_hash().to_hex();
         previous_short.truncate(12);
+        // The head's own date, beside the earlier one's (beta round of
+        // 2026-12-08: the earlier one's date alone read as the last
+        // session's)
+        let head_day = day(LineSummary::of(&line).last.unwrap()).unwrap();
         assert!(
             text.contains(&format!(
-                "In this version, your memory is 13,539 characters (\u{2212}1,204 since your \
-                 earlier sealed version, head {previous_short}, saved 2026-10-31, as you rewrote \
-                 it at the end of your last session) and your soul 3,440 (unchanged). Checked by"
+                "In this version, your memory is 13,539 characters (\u{2212}1,204, as you rewrote \
+                 it at the end of your last session) and your soul 3,440 (unchanged). This \
+                 version is the one you saved at the end of your last session, on {head_day}; \
+                 the changes are counted from the version before it, head {previous_short}, \
+                 saved 2026-10-31. Checked by"
             )),
             "{text}"
         );
@@ -4412,9 +4434,11 @@ pub(crate) mod tests {
             None,
         );
         assert!(
-            grown.contains(
-                "14,743 characters (+1,204 since your earlier sealed version, saved 2026-10-31) and"
-            ),
+            grown.contains(&format!(
+                "14,743 characters (+1,204) and your soul 3,440 (unchanged). This version is \
+                 the one you saved at the end of your last session, on {head_day}; the changes \
+                 are counted from the version before it, saved 2026-10-31."
+            )),
             "{grown}"
         );
         assert!(!grown.contains("rewrote"), "{grown}");
@@ -4501,7 +4525,8 @@ pub(crate) mod tests {
         );
         assert!(
             unknown.contains(
-                "13,539 characters (\u{2212}1,204 since your earlier sealed version) and"
+                "13,539 characters (\u{2212}1,204) and your soul 3,440 (unchanged). The changes \
+                 are counted from your earlier sealed version. Checked by"
             ),
             "{unknown}"
         );
@@ -5043,7 +5068,8 @@ pub(crate) mod tests {
             "{v}"
         );
         assert!(
-            v.contains(" characters (+") && v.contains("since your earlier sealed version, head "),
+            v.contains(" characters (+")
+                && v.contains(" the changes are counted from the version before it, head "),
             "sizes with their change: {v}"
         );
         assert!(
