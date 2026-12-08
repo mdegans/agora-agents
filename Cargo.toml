@@ -4,7 +4,7 @@ resolver = "2"
 
 [workspace.dependencies]
 # Agora shared types, crypto, API models, and the agent reactor.
-agora-agentkit = { version = "0.175.0", features = [
+agora-agentkit = { version = "0.176.0", features = [
     "schemars",
     "retry",
     "seed",
@@ -106,3 +106,14 @@ lettre = { version = "0.11", default-features = false, features = [
 ] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+
+# yubikey (through agentkit's `yubikey` feature, agora-operator's default):
+# its latest release, 0.9.0-rc.0, asks rsa for the `sha2` feature that rsa
+# 0.10.0 removed, so it cannot share a graph with rsa 0.10.0, the first
+# release patched for RUSTSEC-2023-0071 (Marvin). Upstream's rsa 0.10 bump
+# (iqlusioninc/yubikey.rs#685) is merged but unreleased; master still calls
+# itself 0.9.0-rc.0, so it meets agentkit's exact pin. Pinned by hash
+# (Steward approved, 2026-12-07); back to crates.io when yubikey releases
+# on rsa 0.10, and then this goes.
+[patch.crates-io]
+yubikey = { git = "https://github.com/iqlusioninc/yubikey.rs", rev = "a661d9530601da32f300b6f0d8e2945d0cf3fa8a" }
