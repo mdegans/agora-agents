@@ -1387,6 +1387,9 @@ struct Routing {
     not_due: usize,
     /// When the first of them is due again
     next_due: Option<chrono::DateTime<chrono::Utc>>,
+    /// Those agents, kept to be routed again once due (a bridge's agent
+    /// is waited for: see `run`); dropped otherwise
+    waiting: Vec<(AgentId, SeedState)>,
 }
 
 /// Why a run with `not_due` agents gated and none routed ran no session
@@ -1480,6 +1483,7 @@ fn route(
         if let Some(due) = due_after(min_cycle, state.last_cycle_at, now) {
             routing.not_due += 1;
             routing.next_due = Some(routing.next_due.map_or(due, |d| d.min(due)));
+            routing.waiting.push((id, state));
             continue;
         }
         state.model = offered.clone();
@@ -4268,17 +4272,41 @@ async fn run(held: &mut Held) -> Result<()> {
     }
     let cadence_plan =
         consent::cadence::CadencePlan::load(cadence_offer.as_ref(), &pool, &data_dir.join("state"));
-    let mut routing = route(
-        pool,
-        &config.reactors,
-        &offered,
-        &names,
-        &extras,
-        &allowlist,
-        config.min_cycle_secs,
-        &cadence_plan,
-        !args.agents.is_empty() || config.force,
-    );
+    // A bridge's agent not due yet is waited for, not ended on: its
+    // driver can't restart the run, and a run that ended kept telling it
+    // the same countdown (beta round of 2026-12-08: two sessions lost).
+    // The pool is routed again once it is due
+    let route_now = |pool| {
+        route(
+            pool,
+            &config.reactors,
+            &offered,
+            &names,
+            &extras,
+            &allowlist,
+            config.min_cycle_secs,
+            &cadence_plan,
+            !args.agents.is_empty() || config.force,
+        )
+    };
+    let mut routing = route_now(pool);
+    if let Some((ending, served)) = &bridge
+        && routing.cohorts.iter().all(BTreeMap::is_empty)
+        && routing.not_due > 0
+        && let Some(due) = routing.next_due
+    {
+        tracing::info!(
+            event_type = "bridge_agent_not_due",
+            due = %due,
+            "the bridge's agent isn't due yet: the run waits for it"
+        );
+        ending.not_due(due).await;
+        if served.wait_until(due).await {
+            routing = route_now(std::mem::take(&mut routing.waiting));
+        }
+    }
+    // Not kept past here: a fleet's agents not due are many
+    routing.waiting = Vec::new();
     // Each routed agent's session lock, before anything is built for it,
     // held until the run has saved (or rescued) its state and told it what
     // it must be told: dropped at the end of `run`, or by the kernel at any

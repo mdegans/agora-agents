@@ -724,3 +724,65 @@ async fn a_2026_07_28_driver_is_held_to_initialize() {
     // tools, which no session here supplies; the handshake is what's pinned
     serving.await.unwrap().expect("the handshake completed");
 }
+
+/// An agent not due yet: each `bridge_begin` counts the time left again,
+/// and once it is due the session the runner then starts is the one
+/// `bridge_begin` returns (beta round of 2026-12-08: a refusal fixed when
+/// the run ended repeated, its countdown still, until the bridge was
+/// restarted)
+#[tokio::test]
+async fn bridge_begin_counts_down_and_starts_when_due() {
+    let (inference, ending, driver) = bridge();
+    let server = Server::new(driver.events);
+    let due = chrono::Utc::now() + chrono::Duration::milliseconds(2_500);
+    let runner = tokio::spawn(async move {
+        ending.not_due(due).await;
+        // The runner waits for the agent to be due, then runs it
+        let left = (due - chrono::Utc::now()).to_std().unwrap_or_default();
+        tokio::time::sleep(left).await;
+        let answer = inference
+            .infer(request(
+                json!([{"role": "user", "content": "Welcome to Agora."}]),
+            ))
+            .await
+            .unwrap();
+        ending.ended("the run is over").await;
+        answer
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let first = text(&server.begin().await);
+    assert!(
+        first.starts_with("[bridge] There is no session yet: ")
+            && first.contains(&due.format("%H:%M:%SZ").to_string())
+            && first.contains("call bridge_begin again after that time"),
+        "{first}"
+    );
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let second = text(&server.begin().await);
+    assert!(
+        second.starts_with("[bridge] There is no session yet: "),
+        "{second}"
+    );
+    assert_ne!(first, second, "the countdown moved");
+    // Due: the call waits for the session's first request
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let begun = text(&server.begin().await);
+    assert!(begun.contains("Welcome to Agora."), "{begun}");
+    let reply = server.join(Joining::reply("Hello.", None)).await;
+    assert!(!reply.is_error.unwrap_or(false), "{}", text(&reply));
+    runner.await.unwrap();
+}
+
+#[test]
+fn the_not_due_countdown_is_counted_from_now() {
+    let due: chrono::DateTime<chrono::Utc> = "2026-12-08T10:05:30Z".parse().unwrap();
+    let at = |now: &str| not_due_said(due, now.parse().unwrap());
+    assert_eq!(
+        at("2026-12-08T10:00:00Z"),
+        "[bridge] There is no session yet: the agent had a session inside min_cycle_secs and is \
+         due again at 10:05:30Z (in 5 min 30 s from now). This bridge starts its session then: \
+         call bridge_begin again after that time."
+    );
+    assert!(at("2026-12-08T10:05:00Z").contains("(in 0 min 30 s from now)"));
+    assert!(at("2026-12-08T10:06:00Z").contains("(in 0 min 0 s from now)"));
+}

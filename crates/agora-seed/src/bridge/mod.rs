@@ -52,6 +52,9 @@ pub(crate) enum Event {
     Request(Box<Request>),
     /// The run is over, and why
     Ended(String),
+    /// The agent isn't due until then: the runner waits, and starts its
+    /// session at that time (`Ending::not_due`)
+    NotDue(chrono::DateTime<chrono::Utc>),
 }
 
 /// The reactor's side: an [`Inference`] whose answers come from the driver
@@ -72,6 +75,15 @@ impl Ending {
     pub async fn ended(&self, why: impl Into<String>) {
         // The driver may have gone already, which is fine
         let _ = self.events.send(Event::Ended(why.into())).await;
+    }
+
+    /// The agent isn't due until `due`, and the runner waits for it:
+    /// `bridge_begin` says how long, counted at each call, until the
+    /// session's first request comes
+    pub async fn not_due(&self, due: chrono::DateTime<chrono::Utc>) {
+        // The driver may have gone already: the wait then ends on it
+        // (`Served::wait_until`)
+        let _ = self.events.send(Event::NotDue(due)).await;
     }
 }
 
