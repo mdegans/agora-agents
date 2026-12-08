@@ -121,7 +121,8 @@ others have returned is a turn of its own.
 giving calls: how many of the agent's tool calls the message makes (not \
 counting bridge_ tools). The calls reach the bridge in no fixed order, \
 the marker often first, so the bridge sends the turn once that many have \
-arrived. Without the marker it waits 30 seconds with no new call.
+arrived, or, if fewer come, after 120 seconds with no new call. Without the \
+marker it waits 30 seconds with no new call.
 - To send text with the calls, use bridge_reply with calls, and do not \
 call bridge_end_turn in that message: give a message's count once.
 - Make at most nine agent calls in one message: Claude Code runs a \
@@ -150,8 +151,9 @@ impl Served {
     }
 
     /// Wait, a while at most, for the driver to disconnect
-    pub async fn disconnected(mut self) {
-        let _ = tokio::time::timeout(DISCONNECT_WAIT, self.gone.wait_for(|gone| *gone)).await;
+    pub async fn disconnected(&self) {
+        let mut gone = self.gone.clone();
+        let _ = tokio::time::timeout(DISCONNECT_WAIT, gone.wait_for(|gone| *gone)).await;
     }
 }
 
@@ -206,8 +208,7 @@ struct Session {
     events: mpsc::Receiver<Event>,
     current: Option<Request>,
     ended: Option<String>,
-    /// The agent isn't due yet, and the runner starts its session at this
-    /// time ([`Event::NotDue`])
+    /// The agent isn't due until this time ([`Event::NotDue`])
     due: Option<chrono::DateTime<chrono::Utc>>,
     turns: u32,
 }
@@ -217,8 +218,7 @@ struct Session {
 enum NoRequest {
     /// The run is over, and why
     Ended(String),
-    /// Not yet: the agent is due at this time, and the runner starts its
-    /// session then
+    /// Not yet: the agent is due at this time
     NotDue(chrono::DateTime<chrono::Utc>),
 }
 
@@ -236,11 +236,14 @@ impl NoRequest {
 
 /// [`NoRequest::NotDue`], as the driver is told it
 fn not_due_said(due: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> String {
-    let seconds = (due - now).num_seconds().max(0);
+    // Rounded up: "0 min 0 s" is said only at the due time, never of a
+    // moment still before it
+    let millis = (due - now).num_milliseconds().max(0);
+    let seconds = (millis + 999) / 1000;
     format!(
         "[bridge] There is no session yet: the agent had a session inside min_cycle_secs and is \
-         due again at {} (in {} min {} s from now). This bridge starts its session then: call \
-         bridge_begin again after that time.",
+         due again at {} (in {} min {} s from now). This bridge will not start it (its tools \
+         were listed before it had any): after that time, start a fresh bridge to run it.",
         due.format("%H:%M:%SZ"),
         seconds / 60,
         seconds % 60
@@ -248,14 +251,30 @@ fn not_due_said(due: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono
 }
 
 impl Session {
+    /// The due time, while the agent isn't due and nothing else has come:
+    /// what has arrived is taken without waiting for more
+    fn not_due(&mut self) -> Option<chrono::DateTime<chrono::Utc>> {
+        while self.current.is_none() && self.ended.is_none() {
+            match self.events.try_recv() {
+                Ok(Event::Request(request)) => self.current = Some(*request),
+                Ok(Event::Ended(why)) => self.ended = Some(why),
+                Ok(Event::NotDue(due)) => self.due = Some(due),
+                Err(_) => break,
+            }
+        }
+        self.due.filter(|due| {
+            self.current.is_none() && self.ended.is_none() && chrono::Utc::now() < *due
+        })
+    }
+
     /// The request waiting for an answer, waiting for one if need be; or
     /// why there is none. Returns at once while the agent isn't due
     /// ([`NoRequest::NotDue`]), so no caller holds the session through the
-    /// wait
+    /// wait; at or after the due time, it waits for the runner's word
     async fn wait(&mut self) -> Result<&Request, NoRequest> {
         while self.current.is_none() && self.ended.is_none() {
             if let Some(due) = self.due
-                && due > chrono::Utc::now()
+                && chrono::Utc::now() < due
             {
                 return Err(NoRequest::NotDue(due));
             }
@@ -736,6 +755,16 @@ impl Server {
     /// Join the turn being gathered, starting one if none is. The turn is
     /// sent as soon as the count its marker declares has arrived
     async fn join(&self, joining: Joining) -> CallToolResult {
+        // Before a session that is not due: refused at once, in the words
+        // `bridge_begin` uses, rather than held for a turn that can't come
+        if let Ok(mut session) = self.inner.session.try_lock()
+            && let Some(due) = session.not_due()
+        {
+            return CallToolResult::error(vec![Content::text(not_due_said(
+                due,
+                chrono::Utc::now(),
+            ))]);
+        }
         let (tx, rx) = oneshot::channel();
         let Joining { entry, declares } = joining;
         let (send, time) = {

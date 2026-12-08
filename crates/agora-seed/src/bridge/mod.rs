@@ -52,8 +52,8 @@ pub(crate) enum Event {
     Request(Box<Request>),
     /// The run is over, and why
     Ended(String),
-    /// The agent isn't due until then: the runner waits, and starts its
-    /// session at that time (`Ending::not_due`)
+    /// The agent isn't due until then: the bridge counts down to it, and
+    /// then ends without a session ([`DUE_START_AFRESH`])
     NotDue(chrono::DateTime<chrono::Utc>),
 }
 
@@ -64,6 +64,12 @@ pub struct BridgeInference {
     /// Whether the driver has disconnected
     gone: watch::Receiver<bool>,
 }
+
+/// What the driver is told when a not-due agent's time comes: the session
+/// is not started in this process (see `main.rs`, where the bridge waits)
+pub const DUE_START_AFRESH: &str = "the agent is due now, but this bridge listed its tools \
+     when it had no session, before the agent's existed, and its driver may not see tools \
+     added later. Nothing ran: start a fresh bridge (a new driver) to run the session.";
 
 /// The runner's handle for telling the driver the run is over
 #[derive(Clone)]
@@ -77,9 +83,8 @@ impl Ending {
         let _ = self.events.send(Event::Ended(why.into())).await;
     }
 
-    /// The agent isn't due until `due`, and the runner waits for it:
-    /// `bridge_begin` says how long, counted at each call, until the
-    /// session's first request comes
+    /// The agent isn't due until `due`: `bridge_begin` says how long,
+    /// counted at each call, until the runner's ending comes
     pub async fn not_due(&self, due: chrono::DateTime<chrono::Utc>) {
         // The driver may have gone already: the wait then ends on it
         // (`Served::wait_until`)

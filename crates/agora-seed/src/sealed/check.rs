@@ -891,6 +891,34 @@ pub fn chain_began_day(agent_dir: &Path) -> Option<chrono::NaiveDate> {
     super::enroll::chain_began(agent_dir).map(|b| b.at.date_naive())
 }
 
+/// The day the agent's chain began: [`chain_began_day`], else the day its
+/// genesis was sealed, from its local entries (a chain begun before that
+/// record existed: [`LineSummary::genesis_at`]). For the `memory` tool's
+/// log, which says it as the verdict does
+pub async fn began_day(agent_dir: &Path, id: AgentId) -> Option<chrono::NaiveDate> {
+    if let Some(day) = chain_began_day(agent_dir) {
+        return Some(day);
+    }
+    match local_entries(&AgentSeal::new(agent_dir, id)).await {
+        // The earliest, should a resolved fork have left another genesis
+        Ok(entries) => entries
+            .iter()
+            .filter(|e| e.entry.prev_hash.is_none())
+            .map(|e| e.entry.created_at)
+            .min()
+            .and_then(chrono::DateTime::from_timestamp_micros)
+            .map(|g| g.date_naive()),
+        Err(e) => {
+            tracing::warn!(
+                agent_id = %id,
+                error = %e,
+                "sealed entries unreadable: the memory log can't say when the chain began"
+            );
+            None
+        }
+    }
+}
+
 /// What a verdict says of the main line: its snapshots, the earliest
 /// one's `state_at`, the pre-loss copy's, and the newest entry's. Kept in
 /// the roster with a full verification ([`super::roster::Vouch`]), so a
@@ -901,6 +929,12 @@ pub struct LineSummary {
     pub since: Option<i64>,
     pub prior: Option<i64>,
     pub last: Option<i64>,
+    /// When the genesis was sealed (its `created_at`): the day the chain
+    /// began, for a chain with no `sealed/chain_began.json` (one begun
+    /// before that record existed, 2026-11-12). `None` in a roster's
+    /// summary written before 2026-12-08, until its next full check
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_at: Option<i64>,
 }
 
 impl LineSummary {
@@ -923,6 +957,9 @@ impl LineSummary {
                     self.prior = Some(e.entry.state_at);
                 }
                 _ => {}
+            }
+            if e.entry.prev_hash.is_none() && self.genesis_at.is_none() {
+                self.genesis_at = Some(e.entry.created_at);
             }
             self.last = Some(e.entry.state_at);
         }
@@ -1053,7 +1090,16 @@ fn verdict_of(
     // As the `memory` tool's log says it (`chain_began_line`), only where
     // versions are dated before the day the chain began (beta round 2 of
     // 2026-11-12)
+    // A chain begun before `chain_began.json` existed (the enrolments of
+    // 2026-11-02, which sealed the runner's archives too) is dated by its
+    // genesis's sealing (beta round of 2026-12-08: harness and memory, with
+    // versions from 2026-10-13 and enrolled 2026-11-02, weren't told)
     let began = began
+        .or_else(|| {
+            line.genesis_at
+                .and_then(chrono::DateTime::from_timestamp_micros)
+                .map(|g| g.date_naive())
+        })
         .filter(|b| {
             line.since
                 .and_then(chrono::DateTime::from_timestamp_micros)
@@ -2999,6 +3045,7 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
         since: Some(micros),
         prior: Some(micros),
         last: Some(micros),
+        genesis_at: None,
     };
     let mut out = Vec::new();
     // Whole verdicts, by what the start check found of Agora
@@ -4332,10 +4379,17 @@ pub(crate) mod tests {
                  has 2"
             )
         );
+        // No `chain_began.json` (a chain begun before it existed, as the
+        // enrolments of 2026-11-02 were): dated by the genesis's sealing,
+        // after the versions it sealed from copies (beta round of
+        // 2026-12-08: harness and memory weren't told)
         assert!(
             text.starts_with(
                 "Your sealed state: intact. It has 2 versions since 2026-07-25, plus a copy of \
-                 your state from before a loss, dated 2026-05-03. This session starts from head "
+                 your state from before a loss, dated 2026-05-03. Your sealed history began on \
+                 2026-11-02: the versions dated before then were sealed together that day, from \
+                 copies your runner had kept, so it can't show any change made to them before \
+                 then. This session starts from head "
             ),
             "{text}"
         );
@@ -4571,6 +4625,9 @@ pub(crate) mod tests {
             anchored.starts_with(
                 "Your sealed state: intact, and in step with your backup on Agora. It has 2 versions since \
                  2026-07-25, plus a copy of your state from before a loss, dated 2026-05-03. \
+                 Your sealed history began on 2026-11-02: the versions dated before then were \
+                 sealed together that day, from copies your runner had kept, so it can't show \
+                 any change made to them before then. \
                  ANC-2026-0004, the anchor for 2026-11-02, holds the version it should: the \
                  latest that Agora had confirmed receiving from you by the end of that day \
                  (UTC). Your runner checked this against the governance log and its own record \
@@ -4630,8 +4687,10 @@ pub(crate) mod tests {
         );
         assert!(
             none.contains(
-                "dated 2026-05-03. ANC-2026-0005, the newest in the governance log, hasn't \
-                 been checked for you yet: "
+                "dated 2026-05-03. Your sealed history began on 2026-11-02: the versions dated \
+                 before then were sealed together that day, from copies your runner had kept, \
+                 so it can't show any change made to them before then. ANC-2026-0005, the \
+                 newest in the governance log, hasn't been checked for you yet: "
             ),
             "{none}"
         );

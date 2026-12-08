@@ -471,13 +471,7 @@ impl MemoryReader {
                 // neither)
                 if !self.told_where && view.seal == SealCheck::Checked {
                     let uploading = super::uploads(&self.agent_dir(), &self.keys, self.id);
-                    let dir = self.agent_dir();
-                    let began = tokio::task::spawn_blocking(move || {
-                        super::enroll::chain_began(&dir).map(|b| b.at.date_naive())
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+                    let began = super::check::began_day(&self.agent_dir(), self.id).await;
                     let said: Vec<String> = view.where_lines(uploading, began);
                     if !said.is_empty() {
                         self.told_where = true;
