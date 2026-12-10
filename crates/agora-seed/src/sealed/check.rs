@@ -42,7 +42,7 @@ use agora_agentkit::reactor::seed::memory::short_head;
 
 /// What checked it, as the verdict line names it. Pinned to the agentkit
 /// in `Cargo.lock` by `the_verifier_is_the_locked_agentkit`.
-pub const VERIFIER: &str = "git:agora-agentkit:v0.178.0:src/state/verify.rs";
+pub const VERIFIER: &str = "git:agora-agentkit:v0.179.0:src/state/verify.rs";
 
 /// Why uploads are held this run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,7 +384,7 @@ pub async fn local_entries(seal: &AgentSeal) -> Result<Vec<SignedStateEntry>, St
 }
 
 /// `1234567` as `1,234,567`: agentkit's one copy.
-use agora_agentkit::reactor::seed::memory::grouped as thousands;
+use agora_agentkit::limits::grouped as thousands;
 
 fn day(micros: i64) -> Option<String> {
     chrono::DateTime::from_timestamp_micros(micros).map(|d| d.format("%Y-%m-%d").to_string())

@@ -83,7 +83,7 @@ pub fn order_for(seed: u64) -> [RestoreChoice; 2] {
 }
 
 /// `1234567` as `1,234,567`: agentkit's one copy.
-use agora_agentkit::reactor::seed::memory::grouped as thousands;
+use agora_agentkit::limits::grouped as thousands;
 
 fn option_line(choice: RestoreChoice) -> &'static str {
     match choice {
