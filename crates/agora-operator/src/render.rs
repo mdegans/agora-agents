@@ -7,7 +7,7 @@ use agora_agentkit::ids::MessageId;
 use agora_agentkit::moderation::ReversalStatus;
 use agora_agentkit::operator::{
     AgentGroupsResponse, AgentRef, BulkSudoResponse, CancelReason, CredentialContestResponse,
-    CredentialRef, FactorRef, MarkRepliesReadResponse, OperatorActionDetail,
+    CredentialRef, DmUnopened, FactorRef, MarkRepliesReadResponse, OperatorActionDetail,
     OperatorAgentsResponse, OperatorConfigChange, OperatorConfigResponse, OperatorLogResponse,
     OperatorMessageContent, OperatorMessagesResponse, OperatorModerationResponse, PosterTarget,
     RecordDefect, ScheduledMessagesResponse, SendOperatorMessageResponse, SuspensionCauseRecord,
@@ -319,16 +319,26 @@ pub fn log(r: &OperatorLogResponse) -> String {
                     copy,
                     copy_public,
                     passkey,
-                } => format!(
-                    "created DM key {key} for your operator poster {poster} ({}), \
-                     with passkey copy key {copy} ({copy_public}) for passkey {passkey}",
-                    dm_key_public(public)
-                ),
+                    retired,
+                } => {
+                    let mut s = format!(
+                        "created DM key {key} for your operator poster {poster} ({}), \
+                         with passkey copy key {copy} ({copy_public}) for passkey {passkey}",
+                        dm_key_public(public)
+                    );
+                    // A reset's: the live generation no passkey in effect
+                    // could open (agentkit 0.184)
+                    if let Some(retired) = retired {
+                        let _ = write!(s, "; a reset, retiring {retired}");
+                    }
+                    s
+                }
                 OperatorActionDetail::DmCopyAdd {
                     copy,
                     copy_kind,
                     passkey,
                     copy_public,
+                    approval,
                 } => {
                     let mut s = format!(
                         "added {} copy key {copy} ({copy_public}) to the DM keys",
@@ -337,13 +347,13 @@ pub fn log(r: &OperatorLogResponse) -> String {
                     if let Some(passkey) = passkey {
                         let _ = write!(s, ", for passkey {passkey}");
                     }
+                    let _ = write!(s, ", approved in entry {approval}");
                     s
                 }
                 OperatorActionDetail::DmCopyRemove {
                     copy,
                     copy_kind,
                     passkey,
-                    suspension,
                     rotation_due,
                 } => {
                     let mut s = format!(
@@ -353,20 +363,62 @@ pub fn log(r: &OperatorLogResponse) -> String {
                     if let Some(passkey) = passkey {
                         let _ = write!(s, ", for passkey {passkey}");
                     }
+                    rotation_note(&mut s, rotation_due);
+                    s
+                }
+                // A revoked passkey's copy key, kept but never served or
+                // used again (agentkit 0.184)
+                OperatorActionDetail::DmCopyWithhold {
+                    copy,
+                    passkey,
+                    suspension,
+                    rotation_due,
+                    unopened,
+                } => {
+                    let mut s = format!(
+                        "withheld copy key {copy} of revoked passkey {passkey} (kept, never \
+                         served or used again)"
+                    );
                     if let Some(suspension) = suspension {
                         let _ = write!(s, ", with its passkey's suspension ({suspension})");
                     }
-                    if !rotation_due.is_empty() {
-                        let due: Vec<String> = rotation_due.iter().map(ToString::to_string).collect();
+                    rotation_note(&mut s, rotation_due);
+                    for DmUnopened { poster, keys } in unopened {
                         let _ = write!(
                             s,
-                            "; DM key{} now due to rotate: {}",
-                            plural(due.len()),
-                            due.join(", ")
+                            "; no passkey in effect opens DM key{} {} of operator poster {poster}",
+                            plural(keys.len()),
+                            key_list(keys)
                         );
                     }
                     s
                 }
+                OperatorActionDetail::DmCopyApprove {
+                    poster,
+                    copy,
+                    copy_public,
+                    passkey,
+                    keys,
+                } => format!(
+                    "passkey {passkey} approved giving copy key {copy} ({copy_public}) the \
+                     wraps of DM key{} {} of your operator poster {poster}",
+                    plural(keys.len()),
+                    key_list(keys)
+                ),
+                OperatorActionDetail::DmCopyAccept {
+                    poster,
+                    copy,
+                    passkey,
+                    keys,
+                    replaced,
+                    approval,
+                } => format!(
+                    "passkey {passkey} accepted {} for its copy key {copy} of DM key{} {} of \
+                     your operator poster {poster}, approved in entry {approval}",
+                    if *replaced { "replaced wraps" } else { "the wraps" },
+                    plural(keys.len()),
+                    key_list(keys)
+                ),
                 OperatorActionDetail::DmKeyRotate {
                     poster,
                     key,
@@ -690,6 +742,26 @@ pub fn settings(r: &OperatorConfigResponse) -> String {
 
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
+}
+
+/// DM key generations by id, `a, b`
+fn key_list(keys: &[agora_agentkit::ids::OperatorDmKeyId]) -> String {
+    keys.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// "; DM keys now due to rotate: …", when any are
+fn rotation_note(s: &mut String, due: &[agora_agentkit::ids::OperatorDmKeyId]) {
+    if !due.is_empty() {
+        let _ = write!(
+            s,
+            "; DM key{} now due to rotate: {}",
+            plural(due.len()),
+            key_list(due)
+        );
+    }
 }
 
 /// The first line of `body`, cut to fit a line
@@ -1024,6 +1096,7 @@ mod tests {
                 copy,
                 copy_public,
                 passkey,
+                retired: None,
             },
         );
         assert!(
@@ -1033,6 +1106,27 @@ mod tests {
             )),
             "{text}"
         );
+        assert!(!text.contains("a reset"), "{text}");
+        // A reset names the generation it retired (agentkit 0.184)
+        let text = entry_text(
+            None,
+            OperatorActionDetail::DmKeyCreate {
+                poster,
+                key,
+                public,
+                copy,
+                copy_public,
+                passkey,
+                retired: Some(retired),
+            },
+        );
+        assert!(
+            text.contains(&format!(
+                "for passkey {passkey}; a reset, retiring {retired}"
+            )),
+            "{text}"
+        );
+        let approval = OperatorActionId::new();
         let text = entry_text(
             None,
             OperatorActionDetail::DmCopyAdd {
@@ -1040,33 +1134,94 @@ mod tests {
                 copy_kind: DmCopyKind::Passkey,
                 passkey: Some(passkey),
                 copy_public,
+                approval,
             },
         );
         assert!(
             text.contains(&format!(
                 "added passkey copy key {copy} ({copy_public}) to the DM keys, for passkey \
-                 {passkey}"
+                 {passkey}, approved in entry {approval}"
             )),
             "{text}"
         );
-        let suspension = OperatorActionId::new();
         let text = entry_text(
             None,
             OperatorActionDetail::DmCopyRemove {
                 copy,
                 copy_kind: DmCopyKind::Passkey,
                 passkey: Some(passkey),
-                suspension: Some(suspension),
                 rotation_due: vec![key],
             },
         );
         assert!(
             text.contains(&format!(
-                "removed passkey copy key {copy} from the DM keys, for passkey {passkey}, with \
-                 its passkey's suspension ({suspension}); DM key now due to rotate: {key}"
+                "removed passkey copy key {copy} from the DM keys, for passkey {passkey}; DM \
+                 key now due to rotate: {key}"
             )),
             "{text}"
         );
+        // A revoked passkey's copy key is withheld, not removed (agentkit 0.184)
+        let suspension = OperatorActionId::new();
+        let text = entry_text(
+            None,
+            OperatorActionDetail::DmCopyWithhold {
+                copy,
+                passkey,
+                suspension: Some(suspension),
+                rotation_due: vec![key],
+                unopened: vec![DmUnopened {
+                    poster,
+                    keys: vec![key, retired],
+                }],
+            },
+        );
+        assert!(
+            text.contains(&format!(
+                "withheld copy key {copy} of revoked passkey {passkey} (kept, never served or \
+                 used again), with its passkey's suspension ({suspension}); DM key now due to \
+                 rotate: {key}; no passkey in effect opens DM keys {key}, {retired} of \
+                 operator poster {poster}"
+            )),
+            "{text}"
+        );
+        let text = entry_text(
+            None,
+            OperatorActionDetail::DmCopyApprove {
+                poster,
+                copy,
+                copy_public,
+                passkey,
+                keys: vec![key],
+            },
+        );
+        assert!(
+            text.contains(&format!(
+                "passkey {passkey} approved giving copy key {copy} ({copy_public}) the wraps \
+                 of DM key {key} of your operator poster {poster}"
+            )),
+            "{text}"
+        );
+        for (replaced, what) in [(false, "the wraps"), (true, "replaced wraps")] {
+            let text = entry_text(
+                None,
+                OperatorActionDetail::DmCopyAccept {
+                    poster,
+                    copy,
+                    passkey,
+                    keys: vec![key, retired],
+                    replaced,
+                    approval,
+                },
+            );
+            assert!(
+                text.contains(&format!(
+                    "passkey {passkey} accepted {what} for its copy key {copy} of DM keys \
+                     {key}, {retired} of your operator poster {poster}, approved in entry \
+                     {approval}"
+                )),
+                "{text}"
+            );
+        }
         let text = entry_text(
             None,
             OperatorActionDetail::DmKeyRotate {
