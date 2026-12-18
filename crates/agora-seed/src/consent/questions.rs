@@ -61,7 +61,7 @@ impl Ask for ReviewQuestion {
         "review"
     }
 
-    fn question(&self) -> Content {
+    fn question(&self, _max_tokens: u32) -> Content {
         self.content.clone()
     }
 
@@ -99,7 +99,7 @@ impl Ask for ModelSwapQuestion {
         OfferKind::ModelSwap.question()
     }
 
-    fn question(&self) -> Content {
+    fn question(&self, _max_tokens: u32) -> Content {
         self.put.question()
     }
 
@@ -173,7 +173,7 @@ impl<C: Offer, const N: usize> Ask for OfferQuestion<C, N> {
         C::KIND.question()
     }
 
-    fn question(&self) -> Content {
+    fn question(&self, _max_tokens: u32) -> Content {
         self.put.question()
     }
 
@@ -219,7 +219,7 @@ impl Ask for CadenceQuestion {
         OfferKind::Cadence.question()
     }
 
-    fn question(&self) -> Content {
+    fn question(&self, _max_tokens: u32) -> Content {
         self.put.question()
     }
 
@@ -353,7 +353,7 @@ mod tests {
                 ..put()
             },
         };
-        let t = super::super::prompt::tests::text(&q.question());
+        let t = super::super::prompt::tests::text(&q.question(q.max_tokens()));
         assert!(t.starts_with("The next question"), "{t}");
         assert!(t.ends_with("\n\nBody."), "{t}");
         assert_eq!(q.name(), "offer:role");
