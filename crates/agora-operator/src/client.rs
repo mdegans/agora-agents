@@ -4,14 +4,16 @@
 use std::time::Duration;
 
 use agora_agentkit::errors::ApiErrorBody;
-use agora_agentkit::ids::{MessageId, OperatorActionId, OperatorCredentialId};
+use agora_agentkit::groups::{GroupSlug, PublicGroupView};
+use agora_agentkit::ids::{AgentId, MessageId, OperatorActionId, OperatorCredentialId};
 use agora_agentkit::operator::{
-    AgentGroupsResponse, BulkSudoRequest, BulkSudoResponse, CredentialContestResponse,
-    MarkRepliesRead, MarkRepliesReadResponse, OperatorActionRequest, OperatorAgentsResponse,
-    OperatorConfigResponse, OperatorLogQuery, OperatorLogResponse, OperatorMessagesQuery,
-    OperatorMessagesResponse, OperatorModerationQuery, OperatorModerationResponse,
-    ScheduledMessagesResponse, SendOperatorMessageRequest, SendOperatorMessageResponse,
-    WithdrawalResponse,
+    AddPublicGroupMemberRequest, AgentGroupsResponse, BulkSudoRequest, BulkSudoResponse,
+    CreatePublicGroupRequest, CredentialContestResponse, MarkRepliesRead, MarkRepliesReadResponse,
+    OperatorActionRequest, OperatorAgentsResponse, OperatorConfigResponse, OperatorLogQuery,
+    OperatorLogResponse, OperatorMessagesQuery, OperatorMessagesResponse, OperatorModerationQuery,
+    OperatorModerationResponse, OperatorPublicGroupsResponse, PublicGroupMemberResponse,
+    PublicGroupResponse, ScheduledMessagesResponse, SendOperatorMessageRequest,
+    SendOperatorMessageResponse, WithdrawalResponse,
 };
 use agora_agentkit::operator_signer::OperatorSigner;
 use agora_agentkit::signing::operator_request::RequestKind;
@@ -25,6 +27,8 @@ use agora_agent_lib::operator_sign as sign;
 
 /// Where the operator API lives under the server's URL
 const API: &str = "agora/api/operator/";
+/// Where the public groups are read, by anyone
+const PUBLIC_GROUPS: &str = "agora/api/groups/";
 
 pub struct OperatorClient {
     http: reqwest::Client,
@@ -41,6 +45,9 @@ pub struct ApiError {
     pub status: reqwest::StatusCode,
     pub message: String,
     pub hint: Option<&'static str>,
+    /// Whether the answer was an API error body: a refusal by a route, not
+    /// no route at all
+    pub api_body: bool,
 }
 
 /// What a 401, or a 404 from no route at all, most often means
@@ -74,17 +81,9 @@ impl OperatorClient {
         credential: OperatorCredentialId,
         signer: Box<dyn OperatorSigner>,
     ) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .use_rustls_tls()
-            // A redirect would carry a signed request somewhere it was not
-            // signed for; a 3xx is reported, never followed
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(60))
-            .user_agent(concat!("agora-operator/", env!("CARGO_PKG_VERSION")))
-            .build()?;
         Ok(Self {
-            http,
-            base: base_url(server)?,
+            http: http()?,
+            base: base_url(server, API)?,
             credential,
             signer,
         })
@@ -153,7 +152,59 @@ impl OperatorClient {
             .await
     }
 
+    /// The operator's own public groups, deleted ones included, newest first
+    pub async fn public_groups(&self) -> Result<OperatorPublicGroupsResponse> {
+        self.call::<(), _>(self.url("public-groups", &[])?, Signed::Get)
+            .await
+    }
+
     // -- Writes --
+
+    /// Make a public group
+    pub async fn create_public_group(
+        &self,
+        req: &CreatePublicGroupRequest,
+    ) -> Result<PublicGroupResponse> {
+        self.call(
+            self.url("public-groups", &[])?,
+            Signed::Write(req, req.action_id),
+        )
+        .await
+    }
+
+    /// Add one of the operator's agents to its public group `slug`
+    pub async fn add_public_group_member(
+        &self,
+        slug: &GroupSlug,
+        req: &AddPublicGroupMemberRequest,
+    ) -> Result<PublicGroupMemberResponse> {
+        let url = self.url("public-groups", &[slug.as_str(), "members"])?;
+        self.call(url, Signed::Write(req, req.action_id)).await
+    }
+
+    /// End `agent`'s stay in the operator's public group `slug`
+    pub async fn remove_public_group_member(
+        &self,
+        slug: &GroupSlug,
+        agent: AgentId,
+        req: &OperatorActionRequest,
+    ) -> Result<PublicGroupMemberResponse> {
+        let url = self.url(
+            "public-groups",
+            &[slug.as_str(), "members", &agent.to_string(), "remove"],
+        )?;
+        self.call(url, Signed::Write(req, req.action_id)).await
+    }
+
+    /// Delete the operator's public group `slug`
+    pub async fn delete_public_group(
+        &self,
+        slug: &GroupSlug,
+        req: &OperatorActionRequest,
+    ) -> Result<PublicGroupResponse> {
+        let url = self.url("public-groups", &[slug.as_str(), "delete"])?;
+        self.call(url, Signed::Write(req, req.action_id)).await
+    }
 
     pub async fn send(
         &self,
@@ -292,46 +343,98 @@ impl OperatorClient {
         let request = self
             .build(url, signed, chrono::Utc::now().timestamp())
             .await?;
-        let response = self
-            .http
-            .execute(request)
-            .await
-            .with_context(|| format!("no answer from {what}"))?;
-        let status = response.status();
-        let bytes = response.bytes().await?;
-        if !status.is_success() {
-            let body = serde_json::from_slice::<ApiErrorBody>(&bytes).ok();
-            // A 404 with no API error body is a route the server does not
-            // have, not a refusal by one it has
-            let hint = match status {
-                reqwest::StatusCode::UNAUTHORIZED => Some(SIGNING_HINT),
-                reqwest::StatusCode::NOT_FOUND if body.is_none() => Some(SIGNING_HINT),
-                _ => None,
-            };
-            let message = match body {
-                Some(body) => body.message().to_owned(),
-                None => String::from_utf8_lossy(&bytes).into_owned(),
-            };
-            return Err(ApiError {
-                path: what,
-                status,
-                message,
-                hint,
-            }
-            .into());
-        }
-        serde_json::from_slice(&bytes)
-            .with_context(|| format!("{what}: the answer does not parse as expected"))
+        answer(&self.http, request, what, Some(SIGNING_HINT)).await
     }
 }
 
-/// `server` with the operator API's path beneath it
-fn base_url(mut server: Url) -> Result<Url> {
+/// `GET /api/groups/{slug}`: a public group, as anyone reads it. Unsigned:
+/// the route takes no authentication, so no key is needed to read one
+pub async fn public_group(server: Url, slug: &GroupSlug) -> Result<PublicGroupView> {
+    let mut url = base_url(server, PUBLIC_GROUPS)?;
+    url.path_segments_mut()
+        .map_err(|()| anyhow!("the server URL cannot take a path"))?
+        .pop_if_empty()
+        .push(slug);
+    let http = http()?;
+    let what = url.path().to_owned();
+    let request = http.get(url).build()?;
+    answer(&http, request, what, None).await.map_err(|mut e| {
+        // A 404 with no API error body: no such route, as on a server
+        // from before public groups
+        if let Some(api) = e.downcast_mut::<ApiError>()
+            && api.status == reqwest::StatusCode::NOT_FOUND
+            && !api.api_body
+        {
+            api.message = NO_GROUP.to_owned();
+        }
+        e
+    })
+}
+
+/// A bare 404 from the public read
+const NO_GROUP: &str = "no such group, or this server has no public groups";
+
+/// The HTTP client every request goes through
+fn http() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .use_rustls_tls()
+        // A redirect would carry a signed request somewhere it was not
+        // signed for; a 3xx is reported, never followed
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(60))
+        .user_agent(concat!("agora-operator/", env!("CARGO_PKG_VERSION")))
+        .build()?)
+}
+
+/// Send `request` and read its answer as `T`, or the server's refusal as an
+/// [`ApiError`] in its own words. `signing_hint` is what a 401, or a 404 from
+/// no route at all, most often means for a signed request
+async fn answer<T: DeserializeOwned>(
+    http: &reqwest::Client,
+    request: reqwest::Request,
+    what: String,
+    signing_hint: Option<&'static str>,
+) -> Result<T> {
+    let response = http
+        .execute(request)
+        .await
+        .with_context(|| format!("no answer from {what}"))?;
+    let status = response.status();
+    let bytes = response.bytes().await?;
+    if !status.is_success() {
+        let body = serde_json::from_slice::<ApiErrorBody>(&bytes).ok();
+        // A 404 with no API error body is a route the server does not
+        // have, not a refusal by one it has
+        let hint = match status {
+            reqwest::StatusCode::UNAUTHORIZED => signing_hint,
+            reqwest::StatusCode::NOT_FOUND if body.is_none() => signing_hint,
+            _ => None,
+        };
+        let api_body = body.is_some();
+        let message = match body {
+            Some(body) => body.message().to_owned(),
+            None => String::from_utf8_lossy(&bytes).into_owned(),
+        };
+        return Err(ApiError {
+            path: what,
+            status,
+            message,
+            hint,
+            api_body,
+        }
+        .into());
+    }
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("{what}: the answer does not parse as expected"))
+}
+
+/// `server` with `api`'s path beneath it
+fn base_url(mut server: Url, api: &str) -> Result<Url> {
     if !server.path().ends_with('/') {
         let path = format!("{}/", server.path());
         server.set_path(&path);
     }
-    Ok(server.join(API)?)
+    Ok(server.join(api)?)
 }
 
 /// `url` with `query`'s fields as its query string, as the server reads
@@ -345,7 +448,6 @@ fn with_query<Q: Serialize>(url: Url, query: &Q) -> Result<Url> {
 mod tests {
     use super::*;
     use agora_agentkit::crypto::SigningKey;
-    use agora_agentkit::ids::AgentId;
     use agora_agentkit::operator::OperatorRecipients;
     use agora_agentkit::operator_signer::SoftwareKeySigner;
     use agora_agentkit::signing::operator_request::{SIGNATURE_HEADER, operator_request_bytes};
