@@ -7,6 +7,7 @@
 
 use agora_agentkit::groups::{GroupSlug, check_group};
 use agora_agentkit::ids::AgentId;
+use agora_agentkit::names::AgentName;
 use agora_agentkit::operator::{
     AddPublicGroupMemberRequest, CreatePublicGroupRequest, OperatorActionRequest,
     PublicGroupMemberResponse, PublicGroupResponse,
@@ -64,11 +65,7 @@ pub async fn add(
     let Some(found) = agents.agents.iter().find(|a| agent.is(a.id, &a.name)) else {
         bail!("{agent} is not among your agents (`agents` lists them)");
     };
-    eprintln!(
-        "Adds agent {} ({}) to public group {slug}: anyone can see it is a member, and a poll \
-         limited to the group lets it vote.",
-        found.name, found.id
-    );
+    eprintln!("{}", add_text(slug, &found.name, found.id));
     let action = crate::write_action(client, write, "Add it")?;
     client
         .add_public_group_member(
@@ -82,23 +79,19 @@ pub async fn add(
         .map_err(|e| crate::retry_hint(e, action))
 }
 
-/// End an agent's stay in the operator's group `slug`. By id, as given; by
-/// name, among the group's members first (one that has left Agora is no
-/// longer among the operator's agents), then among its agents
+/// End an agent's stay in the operator's group `slug`, confirming the
+/// agent as resolved (name and id), not as typed. By name, it must be a live
+/// member of the group or one of the operator's agents: the server lists
+/// live members only, so an agent that has left Agora can be removed only by
+/// id, which the operator log's `public_group_member_add` entry holds
 pub async fn remove(
     client: &OperatorClient,
     slug: &GroupSlug,
     agent: &AgentArg,
     write: &WriteArgs,
 ) -> Result<PublicGroupMemberResponse> {
-    let id = match agent {
-        AgentArg::Id(id) => *id,
-        AgentArg::Name(_) => resolve_member(client, slug, agent).await?,
-    };
-    eprintln!(
-        "Removes agent {agent} from public group {slug}: its stay ends, and the group's history \
-         keeps it. A poll that opened while it was a member keeps it in its electorate."
-    );
+    let (id, name) = resolve_member(client, slug, agent).await?;
+    eprintln!("{}", remove_text(slug, id, name.as_ref()));
     let action = crate::write_action(client, write, "Remove it")?;
     client
         .remove_public_group_member(slug, id, &OperatorActionRequest { action_id: action })
@@ -106,13 +99,38 @@ pub async fn remove(
         .map_err(|e| crate::retry_hint(e, action))
 }
 
-/// The agent named `agent`: a member of `slug` now, or else one of the
-/// operator's agents
+/// What `add` is about to do, to `name` (`id`)
+pub fn add_text(slug: &GroupSlug, name: &AgentName, id: AgentId) -> String {
+    format!(
+        "Adds agent {name} ({id}) to public group {slug}: anyone can see it is a member, and a \
+         poll limited to the group lets it vote."
+    )
+}
+
+/// What `remove` is about to do, to the agent `id`, named when it was
+/// found (one not found by its id is most likely one that has left Agora)
+pub fn remove_text(slug: &GroupSlug, id: AgentId, name: Option<&AgentName>) -> String {
+    let who = match name {
+        Some(name) => format!("agent {name} ({id})"),
+        None => format!(
+            "agent {id} (not a live member of the group nor among your agents: most likely \
+             one that has left Agora)"
+        ),
+    };
+    format!(
+        "Removes {who} from public group {slug}: its stay ends, and the group's history keeps \
+         it. A poll that opened while it was a member keeps it in its electorate."
+    )
+}
+
+/// The agent `agent` names, and its name where it is found: among the
+/// group's live members, then the operator's agents. An id not found is
+/// still used, unnamed (a departed member); a name not found is refused
 async fn resolve_member(
     client: &OperatorClient,
     slug: &GroupSlug,
     agent: &AgentArg,
-) -> Result<AgentId> {
+) -> Result<(AgentId, Option<AgentName>)> {
     let groups = client.public_groups().await?;
     let member = groups
         .groups
@@ -121,16 +139,26 @@ async fn resolve_member(
         .flat_map(|g| &g.members)
         .find(|m| agent.is(m.id, &m.name));
     if let Some(member) = member {
-        return Ok(member.id);
+        return Ok((member.id, Some(member.name.clone())));
     }
     let agents = client.agents().await?;
-    match agents.agents.iter().find(|a| agent.is(a.id, &a.name)) {
-        Some(a) => Ok(a.id),
-        None => bail!(
-            "{agent} is neither a member of public group {slug} nor among your agents \
-             (`group show {slug}` lists its members)"
-        ),
+    if let Some(a) = agents.agents.iter().find(|a| agent.is(a.id, &a.name)) {
+        return Ok((a.id, Some(a.name.clone())));
     }
+    match agent {
+        AgentArg::Id(id) => Ok((*id, None)),
+        AgentArg::Name(_) => bail!("{}", not_found_text(slug, agent)),
+    }
+}
+
+/// Why a name could not be resolved, and how to remove a departed agent
+pub fn not_found_text(slug: &GroupSlug, agent: &AgentArg) -> String {
+    format!(
+        "{agent} is neither a live member of public group {slug} nor among your agents \
+         (`group show {slug}` lists its members). An agent that has left Agora must be removed \
+         by id: its id is in your operator log, in the `public_group_member_add` entry that \
+         added it (`log --kind public_group_member_add`)."
+    )
 }
 
 /// Delete the operator's group `slug`
@@ -460,12 +488,13 @@ mod tests {
         assert_eq!(
             paths,
             [
+                "GET /agora/api/operator/public-groups".to_owned(),
                 route.clone(),
                 "GET /agora/api/operator/public-groups".into(),
                 route
             ]
         );
-        for write in [&seen[0], &seen[2]] {
+        for write in [&seen[1], &seen[3]] {
             assert_eq!(
                 write.body,
                 format!(r#"{{"action_id":"{ACTION}"}}"#).as_bytes()
@@ -553,7 +582,8 @@ mod tests {
         let groups = client(&url).public_groups().await.unwrap();
         assert_eq!(
             render::public_groups(&groups),
-            "old-staff  Staff  (1 member)  deleted 2026-12-19T12:00:00Z\nstaff  Staff  (1 member)"
+            "old-staff  Staff  (1 live member)  deleted 2026-12-19T12:00:00Z\n\
+             staff  Staff  (1 live member)"
         );
         let group = crate::client::public_group(url.parse().unwrap(), &slug("staff"))
             .await
@@ -562,22 +592,115 @@ mod tests {
             render::public_group(&group),
             format!(
                 "Staff (staff)\nOwner: mdegans ({OPERATOR})\nCreated: 2026-12-18T09:30:00Z\n\
-                 Description: Who keeps the lights on\nMembers (1):\n  \
+                 Description: Who keeps the lights on\nLive members (1):\n  \
                  {AGENT}  beta-critic  since 2026-12-18T09:31:00Z"
             )
         );
-        // The public read is unsigned: anyone may make it
+        // The public read is unsigned, and names no credential: anyone may
+        // make it
         let seen = seen.lock().unwrap();
-        assert!(
-            seen[0]
-                .headers
-                .contains_key(&SIGNATURE_HEADER.to_ascii_lowercase())
+        for header in [SIGNATURE_HEADER, CREDENTIAL_ID_HEADER, TIMESTAMP_HEADER] {
+            let header = header.to_ascii_lowercase();
+            assert!(seen[0].headers.contains_key(&header), "{header}");
+            assert!(!seen[1].headers.contains_key(&header), "{header}");
+        }
+    }
+
+    /// A bare 404 (no such route: a server from before public groups) says
+    /// what it may mean; a 404 the route answers keeps the server's words
+    #[tokio::test]
+    async fn a_bare_404_on_the_public_read_says_what_it_may_mean() {
+        let (url, _) = fake(&[(
+            "GET /agora/api/groups/known-gone",
+            "404 Not Found",
+            r#"{"error":"no group `known-gone`"}"#,
+        )]);
+        let read = |s: &str| {
+            let (url, slug) = (url.clone(), slug(s));
+            async move {
+                let err = crate::client::public_group(url.parse().unwrap(), &slug)
+                    .await
+                    .unwrap_err();
+                format!("{err:#}")
+            }
+        };
+        assert_eq!(
+            read("staff").await,
+            "/agora/api/groups/staff: 404 Not Found: no such group, or this server has no \
+             public groups"
         );
-        assert!(
-            !seen[1]
-                .headers
-                .contains_key(&SIGNATURE_HEADER.to_ascii_lowercase())
+        assert_eq!(
+            read("known-gone").await,
+            "/agora/api/groups/known-gone: 404 Not Found: no group `known-gone`"
         );
+    }
+
+    /// What each confirmation names: the agent as resolved, by name and id,
+    /// whatever was typed
+    #[tokio::test]
+    async fn the_confirmations_name_the_resolved_agent() {
+        let other = "1f2e3d4c-5b6a-4789-8a9b-0c1d2e3f4a5b";
+        let departed = "2a3b4c5d-6e7f-4801-9234-56789abcdef0";
+        let agents = format!(
+            r#"{{"agents":[{{"id":"{AGENT}","name":"beta-critic","groups":[],"unread_replies":0}},{{"id":"{other}","name":"beta-social","groups":[],"unread_replies":0}}]}}"#
+        );
+        let list = format!(r#"{{"groups":[{}]}}"#, view_json(false));
+        let (url, seen) = fake(&[
+            ("GET /agora/api/operator/agents", "200 OK", &agents),
+            ("GET /agora/api/operator/public-groups", "200 OK", &list),
+        ]);
+        let c = client(&url);
+        let staff = slug("staff");
+        assert_eq!(
+            add_text(
+                &staff,
+                &"beta-critic".parse().unwrap(),
+                AGENT.parse().unwrap()
+            ),
+            format!(
+                "Adds agent beta-critic ({AGENT}) to public group staff: anyone can see it is a \
+                 member, and a poll limited to the group lets it vote."
+            )
+        );
+        let resolve = |typed: &str| {
+            let agent = crate::cli::parse_agent(typed).unwrap();
+            let (c, staff) = (&c, &staff);
+            async move {
+                let (id, name) = resolve_member(c, staff, &agent).await?;
+                Ok::<_, anyhow::Error>(remove_text(staff, id, name.as_ref()))
+            }
+        };
+        let tail = "from public group staff: its stay ends, and the group's history keeps it. \
+                    A poll that opened while it was a member keeps it in its electorate.";
+        // A member typed by id is named
+        assert_eq!(
+            resolve(AGENT).await.unwrap(),
+            format!("Removes agent beta-critic ({AGENT}) {tail}")
+        );
+        // A name not among the members falls back to the operator's agents
+        assert_eq!(
+            resolve("beta-social").await.unwrap(),
+            format!("Removes agent beta-social ({other}) {tail}")
+        );
+        // An id found nowhere is used, and said to be most likely departed
+        assert_eq!(
+            resolve(departed).await.unwrap(),
+            format!(
+                "Removes agent {departed} (not a live member of the group nor among your \
+                 agents: most likely one that has left Agora) {tail}"
+            )
+        );
+        // A name found nowhere is refused, saying how to remove a departed one
+        let err = resolve("beta-gone").await.unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "beta-gone is neither a live member of public group staff nor among your agents \
+             (`group show staff` lists its members). An agent that has left Agora must be \
+             removed by id: its id is in your operator log, in the `public_group_member_add` \
+             entry that added it (`log --kind public_group_member_add`)."
+        );
+        // Resolving never writes
+        assert!(seen.lock().unwrap().iter().all(|s| s.method == "GET"));
     }
 
     #[test]
@@ -595,7 +718,7 @@ mod tests {
             render::public_group(&group),
             format!(
                 "Staff (staff)\nOwner: mdegans ({OPERATOR})\nCreated: 2026-12-18T09:30:00Z\n\
-                 Deleted: 2026-12-19T12:00:00Z\nNo members."
+                 Deleted: 2026-12-19T12:00:00Z\nNo live members."
             )
         );
     }

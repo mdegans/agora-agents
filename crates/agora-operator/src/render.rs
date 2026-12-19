@@ -844,7 +844,9 @@ pub fn member_removed(r: &agora_agentkit::operator::PublicGroupMemberResponse) -
     )
 }
 
-/// The operator's public groups, one a line, with their live members now
+/// The operator's public groups, one a line, with how many live members
+/// each has now (labelled live: a member that has left Agora is not listed,
+/// though the count an add or remove answers still includes it)
 pub fn public_groups(r: &agora_agentkit::operator::OperatorPublicGroupsResponse) -> String {
     if r.groups.is_empty() {
         return "No public groups. Make one with `group create`.".into();
@@ -852,7 +854,15 @@ pub fn public_groups(r: &agora_agentkit::operator::OperatorPublicGroupsResponse)
     let mut out = String::new();
     for g in &r.groups {
         let n = g.members.len();
-        let _ = write!(out, "{}  {}  ({n} member{})", g.slug, g.name, plural(n));
+        // Live members: an add or remove answers the server's count, which
+        // keeps a member that has left Agora until it is removed
+        let _ = write!(
+            out,
+            "{}  {}  ({n} live member{})",
+            g.slug,
+            g.name,
+            plural(n)
+        );
         if let Some(deleted) = &g.deleted_at {
             let _ = write!(out, "  deleted {}", time(deleted));
         }
@@ -878,9 +888,9 @@ pub fn public_group(g: &agora_agentkit::groups::PublicGroupView) -> String {
         let _ = writeln!(out, "Description: {description}");
     }
     match g.members.len() {
-        0 => out.push_str("No members."),
+        0 => out.push_str("No live members."),
         n => {
-            let _ = write!(out, "Members ({n}):");
+            let _ = write!(out, "Live members ({n}):");
             for m in &g.members {
                 let _ = write!(out, "\n  {}  {}  since {}", m.id, m.name, time(&m.added_at));
             }

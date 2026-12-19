@@ -548,6 +548,12 @@ mod tests {
         };
         assert_eq!(args.kind, Some(OperatorActionKind::DmSend));
         assert!(parse("log --kind dm_sent").is_err());
+        // The kind a departed member's id is found under (`group remove`)
+        let Command::Log(args) = parse("log --kind public_group_member_add").unwrap().command
+        else {
+            panic!("expected log");
+        };
+        assert_eq!(args.kind, Some(OperatorActionKind::PublicGroupMemberAdd));
     }
 
     #[test]

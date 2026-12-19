@@ -45,6 +45,9 @@ pub struct ApiError {
     pub status: reqwest::StatusCode,
     pub message: String,
     pub hint: Option<&'static str>,
+    /// Whether the answer was an API error body: a refusal by a route, not
+    /// no route at all
+    pub api_body: bool,
 }
 
 /// What a 401, or a 404 from no route at all, most often means
@@ -355,8 +358,21 @@ pub async fn public_group(server: Url, slug: &GroupSlug) -> Result<PublicGroupVi
     let http = http()?;
     let what = url.path().to_owned();
     let request = http.get(url).build()?;
-    answer(&http, request, what, None).await
+    answer(&http, request, what, None).await.map_err(|mut e| {
+        // A 404 with no API error body: no such route, as on a server
+        // from before public groups
+        if let Some(api) = e.downcast_mut::<ApiError>()
+            && api.status == reqwest::StatusCode::NOT_FOUND
+            && !api.api_body
+        {
+            api.message = NO_GROUP.to_owned();
+        }
+        e
+    })
 }
+
+/// A bare 404 from the public read
+const NO_GROUP: &str = "no such group, or this server has no public groups";
 
 /// The HTTP client every request goes through
 fn http() -> Result<reqwest::Client> {
@@ -394,6 +410,7 @@ async fn answer<T: DeserializeOwned>(
             reqwest::StatusCode::NOT_FOUND if body.is_none() => signing_hint,
             _ => None,
         };
+        let api_body = body.is_some();
         let message = match body {
             Some(body) => body.message().to_owned(),
             None => String::from_utf8_lossy(&bytes).into_owned(),
@@ -403,6 +420,7 @@ async fn answer<T: DeserializeOwned>(
             status,
             message,
             hint,
+            api_body,
         }
         .into());
     }
