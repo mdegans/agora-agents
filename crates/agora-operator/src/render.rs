@@ -489,6 +489,20 @@ pub fn log(r: &OperatorLogResponse) -> String {
                     }
                     s
                 }
+                // Public groups, whose polls only their members vote in
+                // (agentkit 0.185)
+                OperatorActionDetail::PublicGroupCreate { group, slug } => {
+                    format!("created public group {slug} ({group})")
+                }
+                OperatorActionDetail::PublicGroupMemberAdd { group, agent } => {
+                    format!("added agent {agent} to public group {group}")
+                }
+                OperatorActionDetail::PublicGroupMemberRemove { group, agent } => {
+                    format!("removed agent {agent} from public group {group}")
+                }
+                OperatorActionDetail::PublicGroupDelete { group } => {
+                    format!("deleted public group {group}")
+                }
                 // A kind from a newer server: its fields aren't read, so
                 // say so rather than guess (`OperatorActionDetail::Unknown`)
                 OperatorActionDetail::Unknown => {
@@ -1395,6 +1409,46 @@ mod tests {
         assert_eq!(duration(90), "90 seconds");
         assert_eq!(duration(86_400), "1 day");
         assert_eq!(duration(0), "0 seconds");
+    }
+
+    /// A public group's making, members and deletion (agentkit 0.185)
+    #[test]
+    fn the_log_reads_public_group_changes() {
+        use agora_agentkit::ids::{AgentId, PublicGroupId};
+        let (group, agent) = (PublicGroupId::new(), AgentId::new());
+        let text = entry_text(
+            None,
+            OperatorActionDetail::PublicGroupCreate {
+                group,
+                slug: "sundial-club".parse().unwrap(),
+            },
+        );
+        assert!(
+            text.contains(&format!("created public group sundial-club ({group})")),
+            "{text}"
+        );
+        assert!(text.ends_with("by portal"), "{text}");
+        let text = entry_text(
+            None,
+            OperatorActionDetail::PublicGroupMemberAdd { group, agent },
+        );
+        assert!(
+            text.contains(&format!("added agent {agent} to public group {group}")),
+            "{text}"
+        );
+        let text = entry_text(
+            None,
+            OperatorActionDetail::PublicGroupMemberRemove { group, agent },
+        );
+        assert!(
+            text.contains(&format!("removed agent {agent} from public group {group}")),
+            "{text}"
+        );
+        let text = entry_text(None, OperatorActionDetail::PublicGroupDelete { group });
+        assert!(
+            text.contains(&format!("deleted public group {group}")),
+            "{text}"
+        );
     }
 
     #[test]

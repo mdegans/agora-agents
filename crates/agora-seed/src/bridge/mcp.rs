@@ -121,8 +121,9 @@ others have returned is a turn of its own.
 giving calls: how many of the agent's tool calls the message makes (not \
 counting bridge_ tools). The calls reach the bridge in no fixed order, \
 the marker often first, so the bridge sends the turn once that many have \
-arrived, or, if fewer come, after 120 seconds with no new call. Without the \
-marker it waits 30 seconds with no new call.
+arrived; if no new call comes for 30 seconds in a message without the \
+marker, or for 120 seconds in one with the marker while fewer than its \
+count have arrived, it sends the turn as it is.
 - To send text with the calls, use bridge_reply with calls, and do not \
 call bridge_end_turn in that message: give a message's count once.
 - Make at most nine agent calls in one message: Claude Code runs a \
@@ -241,9 +242,9 @@ fn not_due_said(due: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono
     let millis = (due - now).num_milliseconds().max(0);
     let seconds = (millis + 999) / 1000;
     format!(
-        "[bridge] There is no session yet: the agent had a session inside min_cycle_secs and is \
-         due again at {} (in {} min {} s from now). This bridge will not start it (its tools \
-         were listed before it had any): after that time, start a fresh bridge to run it.",
+        "[bridge] This bridge will not start a session, even once the agent is due: start a \
+         fresh bridge after {} (in {} min {} s from now) to run it. The agent had a session \
+         inside min_cycle_secs, and this bridge listed its tools before it had any.",
         due.format("%H:%M:%SZ"),
         seconds / 60,
         seconds % 60

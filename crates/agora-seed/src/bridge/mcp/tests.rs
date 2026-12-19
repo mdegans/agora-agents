@@ -747,22 +747,25 @@ async fn a_not_due_bridge_counts_down_then_ends_without_a_session() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let first = text(&server.begin().await);
     assert!(
-        first.starts_with("[bridge] There is no session yet: ")
-            && first.contains(&due.format("%H:%M:%SZ").to_string())
+        first.starts_with(
+            "[bridge] This bridge will not start a session, even once the agent is due: "
+        ) && first.contains(&due.format("%H:%M:%SZ").to_string())
             && first.contains("start a fresh bridge"),
         "{first}"
     );
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     let second = text(&server.begin().await);
     assert!(
-        second.starts_with("[bridge] There is no session yet: "),
+        second.starts_with(
+            "[bridge] This bridge will not start a session, even once the agent is due: "
+        ),
         "{second}"
     );
     assert_ne!(first, second, "the countdown moved");
     // A call of the agent's tools meanwhile is answered the same way
     let call = server.join(call("get_inbox")).await;
     assert!(
-        text(&call).contains("There is no session yet"),
+        text(&call).contains("This bridge will not start a session"),
         "{}",
         text(&call)
     );
@@ -785,9 +788,9 @@ fn the_not_due_countdown_is_counted_from_now() {
     let at = |now: &str| not_due_said(due, now.parse().unwrap());
     assert_eq!(
         at("2026-12-08T10:00:00Z"),
-        "[bridge] There is no session yet: the agent had a session inside min_cycle_secs and is \
-         due again at 10:05:30Z (in 5 min 30 s from now). This bridge will not start it (its \
-         tools were listed before it had any): after that time, start a fresh bridge to run it."
+        "[bridge] This bridge will not start a session, even once the agent is due: start a \
+         fresh bridge after 10:05:30Z (in 5 min 30 s from now) to run it. The agent had a \
+         session inside min_cycle_secs, and this bridge listed its tools before it had any."
     );
     assert!(at("2026-12-08T10:05:00Z").contains("(in 0 min 30 s from now)"));
     // Rounded up: a moment before the due time is not "0 s"
