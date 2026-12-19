@@ -4,6 +4,7 @@
 mod cli;
 mod client;
 mod config;
+mod group;
 mod keygen;
 mod render;
 mod send;
@@ -19,7 +20,7 @@ use anyhow::{Result, bail};
 use clap::Parser;
 use serde::Serialize;
 
-use cli::{Cli, Command, OnOff, WriteArgs};
+use cli::{Cli, Command, GroupCommand, OnOff, WriteArgs};
 use client::OperatorClient;
 use config::{OperatorConfig, SignerConfig};
 
@@ -101,6 +102,48 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Agents => show(json, &open(&config).await?.agents().await?, render::agents),
         Command::Groups => show(json, &open(&config).await?.groups().await?, render::groups),
+        Command::Group(command) => match command {
+            GroupCommand::Create {
+                slug,
+                name,
+                description,
+                write,
+            } => {
+                // Before any key is opened: a bad name costs nothing
+                let (name, description) = group::check(&slug, &name, description.as_deref())?;
+                let client = open(&config).await?;
+                let answer = group::create(&client, slug, name, description, &write).await?;
+                show(json, &answer, render::group_created)
+            }
+            GroupCommand::List => show(
+                json,
+                &open(&config).await?.public_groups().await?,
+                render::public_groups,
+            ),
+            GroupCommand::Show { slug } => {
+                let server = config.server(server_flag.as_ref())?;
+                show(
+                    json,
+                    &client::public_group(server, &slug).await?,
+                    render::public_group,
+                )
+            }
+            GroupCommand::Add { slug, agent, write } => {
+                let client = open(&config).await?;
+                let answer = group::add(&client, &slug, &agent, &write).await?;
+                show(json, &answer, render::member_added)
+            }
+            GroupCommand::Remove { slug, agent, write } => {
+                let client = open(&config).await?;
+                let answer = group::remove(&client, &slug, &agent, &write).await?;
+                show(json, &answer, render::member_removed)
+            }
+            GroupCommand::Delete { slug, write } => {
+                let client = open(&config).await?;
+                let answer = group::delete(&client, &slug, &write).await?;
+                show(json, &answer, render::group_deleted)
+            }
+        },
         Command::Scheduled => show(
             json,
             &open(&config).await?.scheduled().await?,

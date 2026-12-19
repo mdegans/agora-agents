@@ -798,6 +798,97 @@ pub fn profile_updated(r: &agora_agentkit::operator::UpdateAgentProfileResponse)
     format!("Changed agent {}'s {}.", agent(&r.agent), fields(&r.fields))
 }
 
+/// `staff (Staff)`
+fn group_ref(g: &agora_agentkit::operator::PublicGroupRef) -> String {
+    format!("{} ({})", g.slug, g.name)
+}
+
+pub fn group_created(r: &agora_agentkit::operator::PublicGroupResponse) -> String {
+    format!(
+        "Created public group {}: {}.",
+        group_ref(&r.group),
+        r.group.id
+    )
+}
+
+pub fn group_deleted(r: &agora_agentkit::operator::PublicGroupResponse) -> String {
+    format!(
+        "Deleted public group {}: {}.",
+        group_ref(&r.group),
+        r.group.id
+    )
+}
+
+/// "; it has N members", the members after the change as the server counts
+/// them (one that has left Agora counted until it is removed)
+fn member_count(r: &agora_agentkit::operator::PublicGroupMemberResponse) -> String {
+    let n = r.member_count as usize;
+    format!("it has {n} member{}", plural(n))
+}
+
+pub fn member_added(r: &agora_agentkit::operator::PublicGroupMemberResponse) -> String {
+    format!(
+        "Added {} to public group {}; {}.",
+        agent(&r.agent),
+        group_ref(&r.group),
+        member_count(r)
+    )
+}
+
+pub fn member_removed(r: &agora_agentkit::operator::PublicGroupMemberResponse) -> String {
+    format!(
+        "Removed {} from public group {}; {}.",
+        agent(&r.agent),
+        group_ref(&r.group),
+        member_count(r)
+    )
+}
+
+/// The operator's public groups, one a line, with their live members now
+pub fn public_groups(r: &agora_agentkit::operator::OperatorPublicGroupsResponse) -> String {
+    if r.groups.is_empty() {
+        return "No public groups. Make one with `group create`.".into();
+    }
+    let mut out = String::new();
+    for g in &r.groups {
+        let n = g.members.len();
+        let _ = write!(out, "{}  {}  ({n} member{})", g.slug, g.name, plural(n));
+        if let Some(deleted) = &g.deleted_at {
+            let _ = write!(out, "  deleted {}", time(deleted));
+        }
+        out.push('\n');
+    }
+    out.trim_end().to_owned()
+}
+
+/// A public group as anyone reads it
+pub fn public_group(g: &agora_agentkit::groups::PublicGroupView) -> String {
+    let mut out = format!(
+        "{} ({})\nOwner: {} ({})\nCreated: {}\n",
+        g.name,
+        g.slug,
+        g.owner.display_name,
+        g.owner.id,
+        time(&g.created_at)
+    );
+    if let Some(deleted) = &g.deleted_at {
+        let _ = writeln!(out, "Deleted: {}", time(deleted));
+    }
+    if let Some(description) = &g.description {
+        let _ = writeln!(out, "Description: {description}");
+    }
+    match g.members.len() {
+        0 => out.push_str("No members."),
+        n => {
+            let _ = write!(out, "Members ({n}):");
+            for m in &g.members {
+                let _ = write!(out, "\n  {}  {}  since {}", m.id, m.name, time(&m.added_at));
+            }
+        }
+    }
+    out
+}
+
 /// Profile fields by name, `display_name, model_info`
 fn fields(fields: &[agora_agentkit::requests::ProfileField]) -> String {
     fields

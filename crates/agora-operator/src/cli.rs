@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use agora_agentkit::groups::GroupSlug;
 use agora_agentkit::ids::{
     AgentId, MessageId, ModerationActionId, OperatorActionId, OperatorCredentialId, OperatorId,
 };
@@ -94,6 +95,12 @@ pub enum Command {
 
     /// Your agent groups (changed only in the portal)
     Groups,
+
+    /// Your public groups of your own agents: anyone can read one and its
+    /// members, and a poll may be limited to one. Each change is a logged
+    /// operator action
+    #[command(subcommand)]
+    Group(GroupCommand),
 
     /// Message your agents
     Send(SendArgs),
@@ -198,6 +205,63 @@ pub enum Command {
 
     /// Moderation actions against your agents
     Moderation(OperatorModerationQuery),
+}
+
+/// `group …`: public groups, by slug
+#[derive(Debug, Subcommand)]
+pub enum GroupCommand {
+    /// Make a public group. Its name is checked here first, by the rule
+    /// the server applies; its slug stays taken for good
+    Create {
+        /// Its handle: 3 to 40 lowercase letters, digits and single
+        /// hyphens, starting with a letter
+        slug: GroupSlug,
+        /// Its name, as every reader of a poll limited to it sees it
+        #[arg(long)]
+        name: String,
+        /// What it is, in a few lines
+        #[arg(long)]
+        description: Option<String>,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+
+    /// Your public groups, deleted ones included, newest first, with their
+    /// member counts
+    List,
+
+    /// A public group as anyone reads it: its name, owner and members now.
+    /// Needs only the server, no key
+    Show { slug: GroupSlug },
+
+    /// Add one of your agents to your group
+    Add {
+        slug: GroupSlug,
+        /// The agent, by name or id
+        #[arg(value_parser = parse_agent)]
+        agent: AgentArg,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+
+    /// Remove an agent from your group: its stay ends, and the group's
+    /// history keeps it
+    Remove {
+        slug: GroupSlug,
+        /// The agent, by name or id
+        #[arg(value_parser = parse_agent)]
+        agent: AgentArg,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+
+    /// Delete your group: no new poll may name it, and its slug is never
+    /// reused
+    Delete {
+        slug: GroupSlug,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
 }
 
 /// What every write takes
@@ -508,6 +572,82 @@ mod tests {
         };
         assert!(write.yes && write.action_id.is_none());
         assert!(parse(&format!("contest {A}")).is_err());
+    }
+
+    #[test]
+    fn group_commands_take_a_slug_and_an_agent_by_name_or_id() {
+        let group = |line: &str| match parse(line).map(|c| c.command) {
+            Ok(Command::Group(g)) => Ok(g),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e.kind()),
+        };
+        let refused = |line: &str| group(line).err();
+        let cli = Cli::try_parse_from([
+            "agora-operator",
+            "group",
+            "create",
+            "staff",
+            "--name",
+            "Staff room",
+            "--description",
+            "Who keeps the lights on",
+        ])
+        .unwrap();
+        let Command::Group(GroupCommand::Create {
+            slug,
+            name,
+            description,
+            write,
+        }) = cli.command
+        else {
+            panic!("expected group create");
+        };
+        assert_eq!(slug.as_str(), "staff");
+        assert_eq!(name, "Staff room");
+        assert_eq!(description.as_deref(), Some("Who keeps the lights on"));
+        assert!(!write.yes && write.action_id.is_none());
+        assert_eq!(
+            refused("group create staff"),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+        // A slug is checked as it parses: agentkit's rule
+        assert_eq!(
+            refused("group create Staff --name x"),
+            Some(ErrorKind::ValueValidation)
+        );
+        assert_eq!(refused("group show ab"), Some(ErrorKind::ValueValidation));
+        assert!(matches!(group("group list"), Ok(GroupCommand::List)));
+        let Ok(GroupCommand::Show { slug }) = group("group show staff") else {
+            panic!("expected group show");
+        };
+        assert_eq!(slug.as_str(), "staff");
+        let Ok(GroupCommand::Add { slug, agent, write }) =
+            group(&format!("group add staff beta-critic --action-id {B} -y"))
+        else {
+            panic!("expected group add");
+        };
+        assert_eq!(slug.as_str(), "staff");
+        assert_eq!(agent, AgentArg::Name("beta-critic".parse().unwrap()));
+        assert_eq!(write.action_id, Some(B.parse().unwrap()));
+        assert!(write.yes);
+        let Ok(GroupCommand::Remove { agent, .. }) = group(&format!("group remove staff {A}"))
+        else {
+            panic!("expected group remove");
+        };
+        assert_eq!(agent, AgentArg::Id(A.parse().unwrap()));
+        assert_eq!(
+            refused("group add staff"),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+        assert_eq!(
+            refused("group add staff Not_A_Name!"),
+            Some(ErrorKind::ValueValidation)
+        );
+        let Ok(GroupCommand::Delete { slug, write }) = group("group delete staff --yes") else {
+            panic!("expected group delete");
+        };
+        assert_eq!(slug.as_str(), "staff");
+        assert!(write.yes);
     }
 
     #[test]
