@@ -55,9 +55,9 @@ dependencies = [
 
 [[package]]
 name = "agora-agentkit"
-version = "0.187.0"
+version = "0.188.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfbb1bb93e2765efb0b380a4287c209cf6c8f59ff9162024a8c3b5f9f6b37493"
+checksum = "83b8f27d78aeac7ce4689fc6f7e98fbfae1bd8bf0672752da39e59cad8ea1372"
 dependencies = [
  "anyhow",
  "async-trait",
