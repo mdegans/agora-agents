@@ -661,14 +661,17 @@ async fn a_long_result_is_paged() {
 }
 
 /// Pages vary in length (each ends at a line break), so the line under a
-/// page gives the exact offset of the next, and an offset that is not a
-/// page's start says what it skipped (beta-governance, 2026-12-22: guessed
-/// offsets skipped 4 and 147 characters with nothing saying so)
+/// page gives the exact offset of the next, and an offset inside a page
+/// says so in facts about the pages alone: where that page runs, what this
+/// read shows, and that its start returns the whole page (beta-governance,
+/// 2026-12-22: guessed offsets skipped 4 and 147 characters with nothing
+/// saying so; beta-critic, 2026-12-22: "were not shown" was untrue after a
+/// read of the page before, and reading the gap repeated the rest)
 #[tokio::test]
-async fn a_guessed_offset_says_what_it_skipped() {
+async fn an_offset_inside_a_page_says_where_the_page_runs() {
     let (_inference, _ending, driver) = bridge();
     let server = Server::new(driver.events);
-    // Pages of RESULT_PAGE - 4 characters (a line break near each end)
+    // Three pages of RESULT_PAGE - 4 characters (a line break near each end)
     let line = format!("{}\n", "a".repeat(RESULT_PAGE - 5));
     let full = line.repeat(3);
     let first = server.paged("toolu_doc", full.clone());
@@ -684,19 +687,33 @@ async fn a_guessed_offset_says_what_it_skipped() {
     // The exact offset: no warning, and the page is the next line whole
     let second = text(&server.result_page("toolu_doc", next));
     assert!(second.starts_with(&line), "{}", &second[..80]);
-    assert!(!second.contains("not where a page starts"));
-    // A round guess skips 4 characters, and is told so
-    let guessed = text(&server.result_page("toolu_doc", RESULT_PAGE));
-    assert!(
-        guessed.starts_with(&format!(
-            "[bridge] Offset {RESULT_PAGE} is not where a page starts (pages end at line \
-             breaks, so their lengths vary). If you read the page before, characters \
-             {next} to {RESULT_PAGE} were not shown: read them with bridge_result, call \
-             `toolu_doc`, offset {next}.\n\n"
-        )),
-        "{}",
-        &guessed[..400]
-    );
+    assert!(!second.contains("is inside the page"));
+    let said = |n: usize, a: usize, b: usize| {
+        format!(
+            "[bridge] Offset {n} is inside the page that runs from {a} to {b} (pages end \
+             at line breaks, so their lengths vary). This read shows {n} to {b}. For the \
+             part before it, {a} to {n}, read bridge_result, call `toolu_doc`, offset \
+             {a}: that returns the whole page {a} to {b}, this part included.\n\n"
+        )
+    };
+    for (n, a, b) in [
+        // Inside the first page
+        (10, 0, next),
+        // Inside a middle page (a round guess, 4 past its start)
+        (RESULT_PAGE, next, 2 * next),
+        // Inside the last page
+        (2 * next + 5, 2 * next, 3 * next),
+    ] {
+        let page = text(&server.result_page("toolu_doc", n));
+        assert!(page.starts_with(&said(n, a, b)), "{n}: {}", &page[..500]);
+        // It shows n to b, and its start returns the whole page, n to b
+        // included
+        let body = &page[said(n, a, b).len()..];
+        assert!(body.starts_with(&full[n..b]), "{n}");
+        let whole = text(&server.result_page("toolu_doc", a));
+        assert!(whole.starts_with(&full[a..b]), "{a}");
+        assert!(!whole.contains("is inside the page"), "{a}");
+    }
     // Following a guessed page's advertised offset reads on from a page
     // start: no warning, no gap, no repeat (review of 0.191)
     let follow = |server: &Server, call: &str, full: &str, guess: usize| {
@@ -706,7 +723,7 @@ async fn a_guessed_offset_says_what_it_skipped() {
         loop {
             let page = text(&server.result_page(call, offset));
             assert_eq!(
-                page.contains("not where a page starts"),
+                page.contains("is inside the page"),
                 first,
                 "offset {offset}: {}",
                 &page[..page.len().min(300)]

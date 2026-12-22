@@ -1307,11 +1307,10 @@ struct Page {
     end: usize,
     total: usize,
     /// When `offset` is not where a page starts, the start of the page
-    /// holding it: a reader who read the page before that one, and
-    /// guessed the next offset, skipped `from..offset` (beta-governance,
-    /// 2026-12-22: guessed offsets skipped 4 and 147 characters with
-    /// nothing saying so)
-    skipped_from: Option<usize>,
+    /// holding it (beta-governance, 2026-12-22: guessed offsets skipped 4
+    /// and 147 characters with nothing saying so). The page then ends at
+    /// `end`, that page's own end
+    page_start: Option<usize>,
 }
 
 impl Page {
@@ -1337,12 +1336,12 @@ impl Page {
         // to that page's end, so the offset it advertises is a page start
         // too, and following it reads on with no gap and no false warning
         let mut start = 0;
-        let mut skipped_from = None;
+        let mut page_start = None;
         let mut inside_ends_at = None;
         while start < offset.min(total) {
             let next = end_from(start);
             if next > offset {
-                skipped_from = Some(start);
+                page_start = Some(start);
                 inside_ends_at = Some(next);
                 break;
             }
@@ -1358,7 +1357,7 @@ impl Page {
             text: chars[from..end].iter().collect(),
             end,
             total,
-            skipped_from,
+            page_start,
         }
     }
 
@@ -1376,11 +1375,18 @@ impl Page {
                 self.total
             ));
         }
-        self.skipped_from.map(|from| {
+        // Only facts about the pages: the bridge can't know what the reader
+        // read before (beta-critic, 2026-12-22: "were not shown" was untrue
+        // after a read of the page before, and reading the part before
+        // returns the whole page, which it didn't say)
+        let end = self.end;
+        self.page_start.map(|start| {
             format!(
-                "[bridge] Offset {offset} is not where a page starts (pages end at line \
-                 breaks, so their lengths vary). If you read the page before, characters \
-                 {from} to {offset} were not shown: read them with {again} offset {from}."
+                "[bridge] Offset {offset} is inside the page that runs from {start} to \
+                 {end} (pages end at line breaks, so their lengths vary). This read shows \
+                 {offset} to {end}. For the part before it, {start} to {offset}, read \
+                 {again} offset {start}: that returns the whole page {start} to {end}, \
+                 this part included."
             )
         })
     }
