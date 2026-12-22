@@ -736,8 +736,10 @@ impl Server {
             .unwrap_or_default();
         let more = match end < total {
             true => format!(
-                " Call again with offset {end} for more: exactly that, as pages vary in length."
+                " Call again with offset {end} for more: exactly that, as pages can vary in length."
             ),
+            // At the end exactly: said, as past it is (beta-harness)
+            false if offset == *total => " The end. Nothing is shown.".to_string(),
             false => " The end.".to_string(),
         };
         CallToolResult::success(vec![Content::text(format!(
@@ -1300,7 +1302,7 @@ mod tests;
 
 /// One page of a text paged in `size` characters, each page but the last
 /// ending at its last line break when there is one in its second half (so
-/// a line, an id, is not split across pages): pages vary in length
+/// a line, an id, is not split across pages): pages can vary in length
 struct Page {
     text: String,
     /// The character after it: where the next page starts
@@ -1383,7 +1385,8 @@ impl Page {
         self.page_start.map(|start| {
             format!(
                 "[bridge] Offset {offset} is inside the page that runs from {start} to \
-                 {end} (pages end at line breaks, so their lengths vary). This read shows \
+                 {end} (pages end at a line break where there is one, so their lengths \
+                 vary). This read shows \
                  {offset} to {end}. For the part before it, {start} to {offset}, read \
                  {again} offset {start}: that returns the whole page {start} to {end}, \
                  this part included."
@@ -1408,12 +1411,18 @@ fn page_of(full: &str, call: &str, offset: usize) -> String {
         out.push_str(&format!(
             "\n\n[bridge] Characters {offset} to {end} of {total} of this result \
              (the agent's model receives it whole). Read on with bridge_result, call \
-             `{call}`, offset {end}: exactly that, as pages vary in length."
+             `{call}`, offset {end}: exactly that, as pages can vary in length."
         ));
-    } else if offset > 0 && offset <= *total {
+    } else if offset > 0 && offset < *total {
         out.push_str(&format!(
             "\n\n[bridge] Characters {offset} to {total} of {total}: the end of this \
              result."
+        ));
+    } else if offset > 0 && offset == *total {
+        // At the end exactly: said, as past it is (beta-harness)
+        out.push_str(&format!(
+            "[bridge] Characters {total} to {total} of {total}: the end of this result. \
+             Nothing is shown."
         ));
     }
     out

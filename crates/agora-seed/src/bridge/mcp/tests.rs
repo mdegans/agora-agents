@@ -679,7 +679,7 @@ async fn an_offset_inside_a_page_says_where_the_page_runs() {
     assert!(
         first.ends_with(&format!(
             "Read on with bridge_result, call `toolu_doc`, offset {next}: exactly that, \
-             as pages vary in length."
+             as pages can vary in length."
         )),
         "{}",
         &first[first.len() - 300..]
@@ -691,7 +691,8 @@ async fn an_offset_inside_a_page_says_where_the_page_runs() {
     let said = |n: usize, a: usize, b: usize| {
         format!(
             "[bridge] Offset {n} is inside the page that runs from {a} to {b} (pages end \
-             at line breaks, so their lengths vary). This read shows {n} to {b}. For the \
+             at a line break where there is one, so their lengths vary). This read shows \
+             {n} to {b}. For the \
              part before it, {a} to {n}, read bridge_result, call `toolu_doc`, offset \
              {a}: that returns the whole page {a} to {b}, this part included.\n\n"
         )
@@ -769,6 +770,14 @@ async fn an_offset_inside_a_page_says_where_the_page_runs() {
     let flat = "f".repeat(3 * RESULT_PAGE);
     server.paged("toolu_flat", flat.clone());
     follow(&server, "toolu_flat", &flat, RESULT_PAGE + 10);
+    // At the end exactly: nothing is shown, and said
+    assert_eq!(
+        text(&server.result_page("toolu_doc", full.len())),
+        format!(
+            "[bridge] Characters {0} to {0} of {0}: the end of this result. Nothing is shown.",
+            full.len()
+        )
+    );
     // Past the end: said, not an empty page
     let past = text(&server.result_page("toolu_doc", full.len() + 5));
     assert!(past.contains("is past the end"), "{past}");
