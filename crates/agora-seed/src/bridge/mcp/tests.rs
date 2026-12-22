@@ -697,6 +697,61 @@ async fn a_guessed_offset_says_what_it_skipped() {
         "{}",
         &guessed[..400]
     );
+    // Following a guessed page's advertised offset reads on from a page
+    // start: no warning, no gap, no repeat (review of 0.191)
+    let follow = |server: &Server, call: &str, full: &str, guess: usize| {
+        let mut seen = full.chars().take(guess).collect::<String>();
+        let mut offset = guess;
+        let mut first = true;
+        loop {
+            let page = text(&server.result_page(call, offset));
+            assert_eq!(
+                page.contains("not where a page starts"),
+                first,
+                "offset {offset}: {}",
+                &page[..page.len().min(300)]
+            );
+            first = false;
+            let body = page
+                .split_once("\n\n")
+                .filter(|_| page.starts_with("[bridge] Offset"))
+                .map_or(page.as_str(), |(_, rest)| rest);
+            let (body, next) = match body.rsplit_once("\n\n[bridge] Characters ") {
+                Some((body, line)) => {
+                    let next = line
+                        .rsplit_once("offset ")
+                        .and_then(|(_, n)| n.split(':').next())
+                        .and_then(|n| n.parse::<usize>().ok());
+                    (body, next)
+                }
+                None => (body, None),
+            };
+            seen.push_str(body);
+            match next {
+                Some(n) => offset = n,
+                None => break,
+            }
+        }
+        assert_eq!(
+            seen.chars().count(),
+            full.chars().count(),
+            "no gap, no repeat"
+        );
+        assert_eq!(seen, full);
+    };
+    follow(&server, "toolu_doc", &full, RESULT_PAGE);
+    // Lines of uneven lengths
+    let uneven: String = (0..400)
+        .map(|i| format!("{}\n", "u".repeat(37 + (i * 7919) % 613)))
+        .collect();
+    server.paged("toolu_uneven", uneven.clone());
+    for guess in [1, 777, RESULT_PAGE + 10, 2 * RESULT_PAGE - 3] {
+        follow(&server, "toolu_uneven", &uneven, guess);
+    }
+    // No line breaks at all: pages of exactly RESULT_PAGE
+    let flat = "f".repeat(3 * RESULT_PAGE);
+    server.paged("toolu_flat", flat.clone());
+    follow(&server, "toolu_flat", &flat, RESULT_PAGE + 10);
     // Past the end: said, not an empty page
     let past = text(&server.result_page("toolu_doc", full.len() + 5));
     assert!(past.contains("is past the end"), "{past}");

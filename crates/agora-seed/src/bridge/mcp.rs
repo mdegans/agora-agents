@@ -1333,19 +1333,27 @@ impl Page {
             }
         };
         // Where pages start, walked from the first, so a page is the same
-        // whichever offset reached it
+        // whichever offset reached it. An offset inside a page is served
+        // to that page's end, so the offset it advertises is a page start
+        // too, and following it reads on with no gap and no false warning
         let mut start = 0;
         let mut skipped_from = None;
+        let mut inside_ends_at = None;
         while start < offset.min(total) {
             let next = end_from(start);
             if next > offset {
                 skipped_from = Some(start);
+                inside_ends_at = Some(next);
                 break;
             }
             start = next;
         }
         let from = offset.min(total);
-        let end = if from < total { end_from(from) } else { total };
+        let end = match inside_ends_at {
+            Some(end) => end,
+            None if from < total => end_from(from),
+            None => total,
+        };
         Self {
             text: chars[from..end].iter().collect(),
             end,
