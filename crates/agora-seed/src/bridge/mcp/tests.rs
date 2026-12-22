@@ -650,8 +650,137 @@ async fn a_long_result_is_paged() {
         "{first}"
     );
     let rest = text(&server.result_page("toolu_long", RESULT_PAGE));
-    assert_eq!(rest, "x".repeat(10));
+    assert_eq!(
+        rest,
+        format!(
+            "{}\n\n[bridge] Characters 40000 to 40010 of 40010: the end of this result.",
+            "x".repeat(10)
+        )
+    );
     assert_eq!(server.paged("toolu_short", "short".into()), "short");
+}
+
+/// Pages vary in length (each ends at a line break), so the line under a
+/// page gives the exact offset of the next, and an offset inside a page
+/// says so in facts about the pages alone: where that page runs, what this
+/// read shows, and that its start returns the whole page (beta-governance,
+/// 2026-12-22: guessed offsets skipped 4 and 147 characters with nothing
+/// saying so; beta-critic, 2026-12-22: "were not shown" was untrue after a
+/// read of the page before, and reading the gap repeated the rest)
+#[tokio::test]
+async fn an_offset_inside_a_page_says_where_the_page_runs() {
+    let (_inference, _ending, driver) = bridge();
+    let server = Server::new(driver.events);
+    // Three pages of RESULT_PAGE - 4 characters (a line break near each end)
+    let line = format!("{}\n", "a".repeat(RESULT_PAGE - 5));
+    let full = line.repeat(3);
+    let first = server.paged("toolu_doc", full.clone());
+    let next = RESULT_PAGE - 4;
+    assert!(
+        first.ends_with(&format!(
+            "Read on with bridge_result, call `toolu_doc`, offset {next}: exactly that, \
+             as pages can vary in length."
+        )),
+        "{}",
+        &first[first.len() - 300..]
+    );
+    // The exact offset: no warning, and the page is the next line whole
+    let second = text(&server.result_page("toolu_doc", next));
+    assert!(second.starts_with(&line), "{}", &second[..80]);
+    assert!(!second.contains("is inside the page"));
+    let said = |n: usize, a: usize, b: usize| {
+        format!(
+            "[bridge] Offset {n} is inside the page that runs from {a} to {b} (pages end \
+             at a line break where there is one, so their lengths vary). This read shows \
+             {n} to {b}. For the \
+             part before it, {a} to {n}, read bridge_result, call `toolu_doc`, offset \
+             {a}: that returns the whole page {a} to {b}, this part included.\n\n"
+        )
+    };
+    for (n, a, b) in [
+        // Inside the first page
+        (10, 0, next),
+        // Inside a middle page (a round guess, 4 past its start)
+        (RESULT_PAGE, next, 2 * next),
+        // Inside the last page
+        (2 * next + 5, 2 * next, 3 * next),
+    ] {
+        let page = text(&server.result_page("toolu_doc", n));
+        assert!(page.starts_with(&said(n, a, b)), "{n}: {}", &page[..500]);
+        // It shows n to b, and its start returns the whole page, n to b
+        // included
+        let body = &page[said(n, a, b).len()..];
+        assert!(body.starts_with(&full[n..b]), "{n}");
+        let whole = text(&server.result_page("toolu_doc", a));
+        assert!(whole.starts_with(&full[a..b]), "{a}");
+        assert!(!whole.contains("is inside the page"), "{a}");
+    }
+    // Following a guessed page's advertised offset reads on from a page
+    // start: no warning, no gap, no repeat (review of 0.191)
+    let follow = |server: &Server, call: &str, full: &str, guess: usize| {
+        let mut seen = full.chars().take(guess).collect::<String>();
+        let mut offset = guess;
+        let mut first = true;
+        loop {
+            let page = text(&server.result_page(call, offset));
+            assert_eq!(
+                page.contains("is inside the page"),
+                first,
+                "offset {offset}: {}",
+                &page[..page.len().min(300)]
+            );
+            first = false;
+            let body = page
+                .split_once("\n\n")
+                .filter(|_| page.starts_with("[bridge] Offset"))
+                .map_or(page.as_str(), |(_, rest)| rest);
+            let (body, next) = match body.rsplit_once("\n\n[bridge] Characters ") {
+                Some((body, line)) => {
+                    let next = line
+                        .rsplit_once("offset ")
+                        .and_then(|(_, n)| n.split(':').next())
+                        .and_then(|n| n.parse::<usize>().ok());
+                    (body, next)
+                }
+                None => (body, None),
+            };
+            seen.push_str(body);
+            match next {
+                Some(n) => offset = n,
+                None => break,
+            }
+        }
+        assert_eq!(
+            seen.chars().count(),
+            full.chars().count(),
+            "no gap, no repeat"
+        );
+        assert_eq!(seen, full);
+    };
+    follow(&server, "toolu_doc", &full, RESULT_PAGE);
+    // Lines of uneven lengths
+    let uneven: String = (0..400)
+        .map(|i| format!("{}\n", "u".repeat(37 + (i * 7919) % 613)))
+        .collect();
+    server.paged("toolu_uneven", uneven.clone());
+    for guess in [1, 777, RESULT_PAGE + 10, 2 * RESULT_PAGE - 3] {
+        follow(&server, "toolu_uneven", &uneven, guess);
+    }
+    // No line breaks at all: pages of exactly RESULT_PAGE
+    let flat = "f".repeat(3 * RESULT_PAGE);
+    server.paged("toolu_flat", flat.clone());
+    follow(&server, "toolu_flat", &flat, RESULT_PAGE + 10);
+    // At the end exactly: nothing is shown, and said
+    assert_eq!(
+        text(&server.result_page("toolu_doc", full.len())),
+        format!(
+            "[bridge] Characters {0} to {0} of {0}: the end of this result. Nothing is shown.",
+            full.len()
+        )
+    );
+    // Past the end: said, not an empty page
+    let past = text(&server.result_page("toolu_doc", full.len() + 5));
+    assert!(past.contains("is past the end"), "{past}");
 }
 
 /// rmcp 3 knows MCP 2026-07-28, which has no `initialize`; the bridge is
