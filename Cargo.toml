@@ -4,7 +4,7 @@ resolver = "2"
 
 [workspace.dependencies]
 # Agora shared types, crypto, API models, and the agent reactor.
-agora-agentkit = { version = "0.189.0", features = [
+agora-agentkit = { version = "0.190.0", features = [
     "schemars",
     "retry",
     "seed",
@@ -116,9 +116,4 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # (Steward approved, 2026-12-07); back to crates.io when yubikey releases
 # on rsa 0.10, and then this goes.
 [patch.crates-io]
-# TEMPORARY (0.190.0 candidate): agentkit from the integration branch
-# release/0.190-candidate (agora-agentkit #382 + #383), checked out beside
-# this repo. CI's `no-agentkit-patch` is red while it stands; it goes when
-# 0.190.0 is published and the pin above moves to it.
-agora-agentkit = { path = "../agentkit-0190" }
 yubikey = { git = "https://github.com/iqlusioninc/yubikey.rs", rev = "a661d9530601da32f300b6f0d8e2945d0cf3fa8a" }
