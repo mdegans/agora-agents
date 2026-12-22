@@ -724,22 +724,25 @@ impl Server {
                 "[bridge] No request yet: call bridge_begin first.",
             )]);
         };
-        let total = raw.chars().count();
-        let mut page: String = raw.chars().skip(offset).take(RAW_PAGE).collect();
         // At a line break, as result pages end (beta-newcomer, 2026-10-14:
         // pages broke mid-JSON)
-        if offset + RAW_PAGE < total
-            && let Some(cut) = page.rfind('\n').filter(|&i| i > page.len() / 2)
-        {
-            page.truncate(cut + 1);
-        }
-        let end = offset + page.chars().count();
+        let page = Page::of(&raw, offset, RAW_PAGE);
+        let Page {
+            text, end, total, ..
+        } = &page;
+        let warning = page
+            .warning(offset, None)
+            .map(|w| format!("{w}\n"))
+            .unwrap_or_default();
         let more = match end < total {
-            true => format!(" Call again with offset {end} for more."),
-            false => String::new(),
+            true => format!(
+                " Call again with offset {end} for more: exactly that, as pages vary in length."
+            ),
+            false => " The end.".to_string(),
         };
         CallToolResult::success(vec![Content::text(format!(
-            "[bridge] Characters {offset} to {end} of {total}.{more}\n{page}"
+            "{warning}[bridge] Characters {} to {end} of {total}.{more}\n{text}",
+            offset.min(*total)
         ))])
     }
 
@@ -1295,24 +1298,109 @@ impl ServerHandler for Server {
 #[cfg(test)]
 mod tests;
 
-/// One page of a long result, saying where it continues
+/// One page of a text paged in `size` characters, each page but the last
+/// ending at its last line break when there is one in its second half (so
+/// a line, an id, is not split across pages): pages vary in length
+struct Page {
+    text: String,
+    /// The character after it: where the next page starts
+    end: usize,
+    total: usize,
+    /// When `offset` is not where a page starts, the start of the page
+    /// holding it: a reader who read the page before that one, and
+    /// guessed the next offset, skipped `from..offset` (beta-governance,
+    /// 2026-12-22: guessed offsets skipped 4 and 147 characters with
+    /// nothing saying so)
+    skipped_from: Option<usize>,
+}
+
+impl Page {
+    fn of(full: &str, offset: usize, size: usize) -> Self {
+        let chars: Vec<char> = full.chars().collect();
+        let total = chars.len();
+        let end_from = |start: usize| -> usize {
+            let take = (total - start).min(size);
+            let page = &chars[start..start + take];
+            if start + size < total
+                && let Some(cut) = page
+                    .iter()
+                    .rposition(|&c| c == '\n')
+                    .filter(|&i| i > take / 2)
+            {
+                start + cut + 1
+            } else {
+                start + take
+            }
+        };
+        // Where pages start, walked from the first, so a page is the same
+        // whichever offset reached it
+        let mut start = 0;
+        let mut skipped_from = None;
+        while start < offset.min(total) {
+            let next = end_from(start);
+            if next > offset {
+                skipped_from = Some(start);
+                break;
+            }
+            start = next;
+        }
+        let from = offset.min(total);
+        let end = if from < total { end_from(from) } else { total };
+        Self {
+            text: chars[from..end].iter().collect(),
+            end,
+            total,
+            skipped_from,
+        }
+    }
+
+    /// What is said above a page whose offset was not a page's start, or
+    /// past the end; nothing when it was
+    fn warning(&self, offset: usize, call: Option<&str>) -> Option<String> {
+        let again = match call {
+            Some(call) => format!("bridge_result, call `{call}`,"),
+            None => "bridge_raw_prompt".to_string(),
+        };
+        if offset > self.total {
+            return Some(format!(
+                "[bridge] Offset {offset} is past the end: there are {} characters. \
+                 Nothing is shown.",
+                self.total
+            ));
+        }
+        self.skipped_from.map(|from| {
+            format!(
+                "[bridge] Offset {offset} is not where a page starts (pages end at line \
+                 breaks, so their lengths vary). If you read the page before, characters \
+                 {from} to {offset} were not shown: read them with {again} offset {from}."
+            )
+        })
+    }
+}
+
+/// One page of a long result, saying where it continues: the exact offset
+/// to pass next, and where it ends, the end
 fn page_of(full: &str, call: &str, offset: usize) -> String {
-    let total = full.chars().count();
-    let mut page: String = full.chars().skip(offset).take(RESULT_PAGE).collect();
-    // End a page at its last line break, when there is one in its second
-    // half, so a line (an id) is not split across pages
-    if offset + RESULT_PAGE < total
-        && let Some(cut) = page.rfind('\n').filter(|&i| i > page.len() / 2)
-    {
-        page.truncate(cut + 1);
-    }
-    let end = offset + page.chars().count();
-    match end < total {
-        true => format!(
-            "{page}\n\n[bridge] Characters {offset} to {end} of {total} of this result \
+    let page = Page::of(full, offset, RESULT_PAGE);
+    let Page {
+        text, end, total, ..
+    } = &page;
+    let mut out = page
+        .warning(offset, Some(call))
+        .map(|w| format!("{w}\n\n"))
+        .unwrap_or_default();
+    out.push_str(text);
+    if end < total {
+        out.push_str(&format!(
+            "\n\n[bridge] Characters {offset} to {end} of {total} of this result \
              (the agent's model receives it whole). Read on with bridge_result, call \
-             `{call}`, offset {end}."
-        ),
-        false => page,
+             `{call}`, offset {end}: exactly that, as pages vary in length."
+        ));
+    } else if offset > 0 && offset <= *total {
+        out.push_str(&format!(
+            "\n\n[bridge] Characters {offset} to {total} of {total}: the end of this \
+             result."
+        ));
     }
+    out
 }

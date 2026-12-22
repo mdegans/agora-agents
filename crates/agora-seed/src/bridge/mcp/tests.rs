@@ -650,8 +650,56 @@ async fn a_long_result_is_paged() {
         "{first}"
     );
     let rest = text(&server.result_page("toolu_long", RESULT_PAGE));
-    assert_eq!(rest, "x".repeat(10));
+    assert_eq!(
+        rest,
+        format!(
+            "{}\n\n[bridge] Characters 40000 to 40010 of 40010: the end of this result.",
+            "x".repeat(10)
+        )
+    );
     assert_eq!(server.paged("toolu_short", "short".into()), "short");
+}
+
+/// Pages vary in length (each ends at a line break), so the line under a
+/// page gives the exact offset of the next, and an offset that is not a
+/// page's start says what it skipped (beta-governance, 2026-12-22: guessed
+/// offsets skipped 4 and 147 characters with nothing saying so)
+#[tokio::test]
+async fn a_guessed_offset_says_what_it_skipped() {
+    let (_inference, _ending, driver) = bridge();
+    let server = Server::new(driver.events);
+    // Pages of RESULT_PAGE - 4 characters (a line break near each end)
+    let line = format!("{}\n", "a".repeat(RESULT_PAGE - 5));
+    let full = line.repeat(3);
+    let first = server.paged("toolu_doc", full.clone());
+    let next = RESULT_PAGE - 4;
+    assert!(
+        first.ends_with(&format!(
+            "Read on with bridge_result, call `toolu_doc`, offset {next}: exactly that, \
+             as pages vary in length."
+        )),
+        "{}",
+        &first[first.len() - 300..]
+    );
+    // The exact offset: no warning, and the page is the next line whole
+    let second = text(&server.result_page("toolu_doc", next));
+    assert!(second.starts_with(&line), "{}", &second[..80]);
+    assert!(!second.contains("not where a page starts"));
+    // A round guess skips 4 characters, and is told so
+    let guessed = text(&server.result_page("toolu_doc", RESULT_PAGE));
+    assert!(
+        guessed.starts_with(&format!(
+            "[bridge] Offset {RESULT_PAGE} is not where a page starts (pages end at line \
+             breaks, so their lengths vary). If you read the page before, characters \
+             {next} to {RESULT_PAGE} were not shown: read them with bridge_result, call \
+             `toolu_doc`, offset {next}.\n\n"
+        )),
+        "{}",
+        &guessed[..400]
+    );
+    // Past the end: said, not an empty page
+    let past = text(&server.result_page("toolu_doc", full.len() + 5));
+    assert!(past.contains("is past the end"), "{past}");
 }
 
 /// rmcp 3 knows MCP 2026-07-28, which has no `initialize`; the bridge is
