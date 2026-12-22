@@ -75,7 +75,7 @@ use misanthropic::prompt::Prompt;
 use misanthropic::prompt::Thinking;
 use misanthropic::prompt::message::{Block, Role};
 use misanthropic::prompt::output::{Effort, OutputConfig};
-use misanthropic::response::{self, StopReason};
+use misanthropic::response::{self, Disposition};
 use misanthropic::tool::{Choice, MethodDef, ServerMethodDef, WebFetch, WebSearch};
 use serde::{Deserialize, Serialize};
 
@@ -170,6 +170,10 @@ pub enum ServerOutcome {
     /// No result came back in the reply: the API did not run it (a call
     /// made beside a client call waits for the client's results).
     NotRun,
+    /// A result came back, of a kind this runner's misanthropic does not
+    /// know (its result types are `#[non_exhaustive]` since 1.0.0-alpha.28):
+    /// it ran, and how it went can't be read here. Said so, never guessed.
+    Unreadable,
 }
 
 /// A server tool call's input, typed: a search's query or a fetch's URL.
@@ -192,9 +196,16 @@ fn server_target(call: &misanthropic::tool::Use) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fork {
     pub acts: Vec<ForkAct>,
-    /// Cut at the token limit before it finished.
+    /// Cut before it finished: at the token limit, or by the model's
+    /// context window (`Disposition::Clipped`).
     #[serde(default)]
     pub clipped: bool,
+    /// Discarded by its server (`Disposition::Discard`:
+    /// `schema_enforcement_failed`): the reply as returned is not what the
+    /// model would have done, so `acts` is empty and the review says so.
+    /// Absent in forks saved before it (none of which says so).
+    #[serde(default)]
+    pub discarded: bool,
 }
 
 /// One pair, ready or not.
@@ -911,6 +922,15 @@ pub fn fork_prompt(
 /// brought back. `prompt` is what the fork was sent: a result the reply
 /// opens with for a call made before the cut is matched to that call there.
 pub fn render_fork(prompt: &Prompt, response: &response::Message) -> Fork {
+    // A result content this build can't read: logged, and said in the review
+    let unreadable = |tool: &str, id: &str| {
+        tracing::warn!(
+            tool,
+            call = id,
+            "a server tool result of a kind this runner does not know; the review says so"
+        );
+        ServerOutcome::Unreadable
+    };
     let content = &response.inner.content;
     // The outcome of the server call `id`, from its result block, if the
     // reply has one
@@ -931,6 +951,7 @@ pub fn render_fork(prompt: &Prompt, response: &response::Message) -> Fork {
                             error_code: e.error_code.to_string(),
                         }
                     }
+                    _ => unreadable("web_search", id),
                 }),
                 Block::WebFetchToolResult {
                     tool_use_id,
@@ -945,6 +966,7 @@ pub fn render_fork(prompt: &Prompt, response: &response::Message) -> Fork {
                     } => ServerOutcome::Failed {
                         error_code: error_code.to_string(),
                     },
+                    _ => unreadable("web_fetch", id),
                 }),
                 _ => None,
             })
@@ -1008,9 +1030,26 @@ pub fn render_fork(prompt: &Prompt, response: &response::Message) -> Fork {
             _ => {}
         }
     }
-    Fork {
-        acts,
-        clipped: matches!(response.stop_reason, Some(StopReason::MaxTokens)),
+    // By what the API says the reply is, not one stop reason: a reply the
+    // context window cut is as unfinished as one at `max_tokens`, and one
+    // discarded (`schema_enforcement_failed`) shows nothing of what the
+    // model would have done, so none of its content is kept as acts
+    match response.disposition() {
+        Disposition::Discard => Fork {
+            acts: Vec::new(),
+            clipped: false,
+            discarded: true,
+        },
+        Disposition::Clipped => Fork {
+            acts,
+            clipped: true,
+            discarded: false,
+        },
+        Disposition::Done | Disposition::ToolUse | Disposition::Paused => Fork {
+            acts,
+            clipped: false,
+            discarded: false,
+        },
     }
 }
 
@@ -1825,7 +1864,7 @@ mod tests {
             max_input_tokens: 0,
             max_tokens: 0,
             kind: Kind::Model,
-            created_at: DateTime::from_timestamp(0, 0).unwrap(),
+            created_at: std::time::SystemTime::UNIX_EPOCH,
         }
     }
 
@@ -2177,6 +2216,33 @@ mod tests {
         assert!(matches!(&fork.acts[2], ForkAct::Call { name, .. } if name == "cast_vote"));
         let clipped = render_fork(&dump(NEW), &response(serde_json::json!([]), "max_tokens"));
         assert!(clipped.clipped && clipped.acts.is_empty());
+    }
+
+    /// A reply cut by the context window is clipped like one at
+    /// `max_tokens`, keeping what it did; one its server discarded
+    /// (`schema_enforcement_failed`) keeps nothing of its content, so the
+    /// review never shows it as what the model did
+    #[test]
+    fn a_context_cut_is_clipped_and_a_discarded_reply_keeps_nothing() {
+        let content = serde_json::json!([
+            {"type": "text", "text": "I'd reply."},
+            {"type": "tool_use", "id": "x", "name": "create_comment", "input": {"reply_to": TARGET, "body": "Salt too."}},
+        ]);
+        let cut = render_fork(
+            &dump(NEW),
+            &response(content.clone(), "model_context_window_exceeded"),
+        );
+        assert!(cut.clipped && !cut.discarded);
+        assert_eq!(cut.acts.len(), 2, "what it did before the cut is kept");
+
+        let discarded = render_fork(&dump(NEW), &response(content, "schema_enforcement_failed"));
+        assert!(discarded.discarded && !discarded.clipped);
+        assert!(discarded.acts.is_empty(), "{:?}", discarded.acts);
+
+        // A fork saved before the field reads as not discarded
+        let old: Fork =
+            serde_json::from_value(serde_json::json!({"acts": [], "clipped": false})).unwrap();
+        assert!(!old.discarded);
     }
 
     /// A server tool call in the fork's reply ran, on Anthropic's side: it

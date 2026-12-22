@@ -7704,7 +7704,7 @@ mod agent_selection_tests {
             max_input_tokens: 0,
             max_tokens: 0,
             kind: misanthropic::model::Kind::Model,
-            created_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            created_at: std::time::SystemTime::UNIX_EPOCH,
         };
         (
             AgentId::from(uuid::Uuid::new_v4()),

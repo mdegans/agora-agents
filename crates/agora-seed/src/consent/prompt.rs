@@ -496,6 +496,8 @@ fn really_ran(outcome: &ServerOutcome) -> bool {
         ServerOutcome::Done => true,
         ServerOutcome::Failed { error_code } => error_kind(error_code) == ErrorKind::Failed,
         ServerOutcome::NotRun => false,
+        // A result came back: it ran, however it went
+        ServerOutcome::Unreadable => true,
     }
 }
 
@@ -560,6 +562,10 @@ fn render_server(
             ErrorKind::Unknown => format!("this came back with an error: `{error_code}`"),
         },
         ServerOutcome::NotRun => "no result came back; it was not run here".to_string(),
+        ServerOutcome::Unreadable => "this ran, on Anthropic's side, and its result came back \
+                                      in a form this runner can't read, so how it went is not \
+                                      known"
+            .to_string(),
     };
     if earlier {
         format!(
@@ -572,6 +578,15 @@ fn render_server(
 }
 
 fn render_fork_acts(fork: &Fork, original: &Written, model: &str, view: ReviewView<'_>) -> String {
+    // Discarded by its server: nothing of the reply is a reply, so nothing
+    // of it is shown, and the line says so in place of "produced nothing
+    // visible", which would read as what the model did
+    if fork.discarded {
+        return format!(
+            "({model}'s reply from that point was discarded by its server, so this shows \
+             nothing of what {model} would have done.)"
+        );
+    }
     let by = view.fork();
     let mut parts: Vec<String> = Vec::new();
     for act in &fork.acts {
@@ -1359,6 +1374,7 @@ pub(crate) mod tests {
                                 },
                             ],
                             clipped: false,
+                            discarded: false,
                         },
                         prompt_sha256: "ab".into(),
                         adjusted: vec![Adjustment::ModelLine, Adjustment::TrialCountdown],
@@ -1440,6 +1456,46 @@ pub(crate) mod tests {
             unreachable!()
         };
         *adjusted = to;
+    }
+
+    /// A fork its server discarded is said to be that, and shows nothing as
+    /// what the other model did; one cut short (the length limit, or the
+    /// context window: both `clipped`) keeps what it did and says it was cut
+    #[test]
+    fn a_discarded_or_cut_fork_is_said_as_such() {
+        let mut forks = sample_forks();
+        {
+            let PairOutcome::Ready { fork, .. } = &mut forks.pairs[0].outcome else {
+                unreachable!()
+            };
+            fork.acts.clear();
+            fork.discarded = true;
+        }
+        let t = review_with(&forks, cx());
+        assert!(
+            t.contains(
+                "**What Qwen 3.6 wrote from the same point:**\n\n(Qwen 3.6's reply from that \
+                 point was discarded by its server, so this shows nothing of what Qwen 3.6 \
+                 would have done.)"
+            ),
+            "{t}"
+        );
+        assert!(!t.contains("produced nothing visible"), "{t}");
+
+        let mut forks = sample_forks();
+        {
+            let PairOutcome::Ready { fork, .. } = &mut forks.pairs[0].outcome else {
+                unreachable!()
+            };
+            fork.clipped = true;
+        }
+        let t = review_with(&forks, cx());
+        assert!(t.contains("Rivers forget."), "{t}");
+        assert!(
+            t.contains("(It reached the length limit before it finished.)"),
+            "{t}"
+        );
+        assert!(!t.contains("discarded by its server"), "{t}");
     }
 
     fn set_acts(forks: &mut ReviewForks, acts: Vec<ForkAct>) {
@@ -1525,6 +1581,29 @@ pub(crate) mod tests {
     /// then it names the kinds that did. Each call is a line: what it asked
     /// for, under the reader's policy as the sample's author-less titles,
     /// and how it went, never what came back.
+    #[test]
+    fn review_says_when_a_server_result_cannot_be_read() {
+        use crate::consent::forks::ServerOutcome;
+        let mut forks = sample_forks();
+        set_acts(
+            &mut forks,
+            vec![ForkAct::Server {
+                tool: "web_search".into(),
+                target: Some("q".into()),
+                outcome: ServerOutcome::Unreadable,
+                earlier: false,
+            }],
+        );
+        let t = review_with(&forks, cx());
+        for line in [
+            "It asked to search the web for \"q\" (this ran, on Anthropic's side, and its result \
+             came back in a form this runner can't read, so how it went is not known).",
+            "the web searches marked below as run did run",
+        ] {
+            assert!(t.contains(line), "{line}\n\n{t}");
+        }
+    }
+
     #[test]
     fn review_says_which_server_calls_ran() {
         use crate::consent::forks::ServerOutcome;
