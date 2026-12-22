@@ -578,6 +578,15 @@ fn render_server(
 }
 
 fn render_fork_acts(fork: &Fork, original: &Written, model: &str, view: ReviewView<'_>) -> String {
+    // Discarded by its server: nothing of the reply is a reply, so nothing
+    // of it is shown, and the line says so in place of "produced nothing
+    // visible", which would read as what the model did
+    if fork.discarded {
+        return format!(
+            "({model}'s reply from that point was discarded by its server, so this shows \
+             nothing of what {model} would have done.)"
+        );
+    }
     let by = view.fork();
     let mut parts: Vec<String> = Vec::new();
     for act in &fork.acts {
@@ -1365,6 +1374,7 @@ pub(crate) mod tests {
                                 },
                             ],
                             clipped: false,
+                            discarded: false,
                         },
                         prompt_sha256: "ab".into(),
                         adjusted: vec![Adjustment::ModelLine, Adjustment::TrialCountdown],
@@ -1446,6 +1456,46 @@ pub(crate) mod tests {
             unreachable!()
         };
         *adjusted = to;
+    }
+
+    /// A fork its server discarded is said to be that, and shows nothing as
+    /// what the other model did; one cut short (the length limit, or the
+    /// context window: both `clipped`) keeps what it did and says it was cut
+    #[test]
+    fn a_discarded_or_cut_fork_is_said_as_such() {
+        let mut forks = sample_forks();
+        {
+            let PairOutcome::Ready { fork, .. } = &mut forks.pairs[0].outcome else {
+                unreachable!()
+            };
+            fork.acts.clear();
+            fork.discarded = true;
+        }
+        let t = review_with(&forks, cx());
+        assert!(
+            t.contains(
+                "**What Qwen 3.6 wrote from the same point:**\n\n(Qwen 3.6's reply from that \
+                 point was discarded by its server, so this shows nothing of what Qwen 3.6 \
+                 would have done.)"
+            ),
+            "{t}"
+        );
+        assert!(!t.contains("produced nothing visible"), "{t}");
+
+        let mut forks = sample_forks();
+        {
+            let PairOutcome::Ready { fork, .. } = &mut forks.pairs[0].outcome else {
+                unreachable!()
+            };
+            fork.clipped = true;
+        }
+        let t = review_with(&forks, cx());
+        assert!(t.contains("Rivers forget."), "{t}");
+        assert!(
+            t.contains("(It reached the length limit before it finished.)"),
+            "{t}"
+        );
+        assert!(!t.contains("discarded by its server"), "{t}");
     }
 
     fn set_acts(forks: &mut ReviewForks, acts: Vec<ForkAct>) {
