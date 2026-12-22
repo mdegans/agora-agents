@@ -170,6 +170,10 @@ pub enum ServerOutcome {
     /// No result came back in the reply: the API did not run it (a call
     /// made beside a client call waits for the client's results).
     NotRun,
+    /// A result came back, of a kind this runner's misanthropic does not
+    /// know (its result types are `#[non_exhaustive]` since 1.0.0-alpha.28):
+    /// it ran, and how it went can't be read here. Said so, never guessed.
+    Unreadable,
 }
 
 /// A server tool call's input, typed: a search's query or a fetch's URL.
@@ -911,6 +915,15 @@ pub fn fork_prompt(
 /// brought back. `prompt` is what the fork was sent: a result the reply
 /// opens with for a call made before the cut is matched to that call there.
 pub fn render_fork(prompt: &Prompt, response: &response::Message) -> Fork {
+    // A result content this build can't read: logged, and said in the review
+    let unreadable = |tool: &str, id: &str| {
+        tracing::warn!(
+            tool,
+            call = id,
+            "a server tool result of a kind this runner does not know; the review says so"
+        );
+        ServerOutcome::Unreadable
+    };
     let content = &response.inner.content;
     // The outcome of the server call `id`, from its result block, if the
     // reply has one
@@ -931,6 +944,7 @@ pub fn render_fork(prompt: &Prompt, response: &response::Message) -> Fork {
                             error_code: e.error_code.to_string(),
                         }
                     }
+                    _ => unreadable("web_search", id),
                 }),
                 Block::WebFetchToolResult {
                     tool_use_id,
@@ -945,6 +959,7 @@ pub fn render_fork(prompt: &Prompt, response: &response::Message) -> Fork {
                     } => ServerOutcome::Failed {
                         error_code: error_code.to_string(),
                     },
+                    _ => unreadable("web_fetch", id),
                 }),
                 _ => None,
             })
@@ -1825,7 +1840,7 @@ mod tests {
             max_input_tokens: 0,
             max_tokens: 0,
             kind: Kind::Model,
-            created_at: DateTime::from_timestamp(0, 0).unwrap(),
+            created_at: std::time::SystemTime::UNIX_EPOCH,
         }
     }
 

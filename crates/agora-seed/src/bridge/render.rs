@@ -11,17 +11,37 @@ use misanthropic::prompt::{Message, Prompt};
 
 /// Blocks as the driver reads them
 pub fn blocks(content: &Content) -> String {
-    content.markdown_custom(Options::transcript()).to_string()
+    shown("blocks", content.markdown_custom(Options::transcript()))
 }
 
 /// One message, headed by its role
 pub fn message(message: &Message) -> String {
-    message.markdown_custom(Options::transcript()).to_string()
+    shown("message", message.markdown_custom(Options::transcript()))
 }
 
 /// The whole prompt: system, tool definitions, then every message
 pub fn prompt(prompt: &Prompt) -> String {
-    prompt.markdown_custom(Options::transcript()).to_string()
+    shown("prompt", prompt.markdown_custom(Options::transcript()))
+}
+
+/// The rendered text, or, where misanthropic could not render it (since
+/// 1.0.0-alpha.28 rendering returns a `Result`), a line saying so in its
+/// place: the driver is told what it is missing and where to read it
+/// instead, and the failure is logged
+fn shown(
+    what: &'static str,
+    rendered: Result<misanthropic::markdown::Markdown, misanthropic::markdown::Error>,
+) -> String {
+    match rendered {
+        Ok(markdown) => markdown.to_string(),
+        Err(error) => {
+            tracing::error!(part = what, %error, "bridge: could not render as Markdown");
+            format!(
+                "[bridge] This {what} could not be rendered as Markdown ({error}), so it is \
+                 not shown here. `bridge_raw_prompt` with `format: \"json\"` has all of it."
+            )
+        }
+    }
 }
 
 /// What the request asks of the reply beyond its messages: a response

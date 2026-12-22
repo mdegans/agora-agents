@@ -222,13 +222,18 @@ async fn ensure_encryption_key(
 /// `Display` re-renders the Markdown, escaping `[`, `*` and the like, which
 /// is not what the agent reads (2026-10-26). Without the newline that ends
 /// the last block: the caller prints a line
+///
+/// Thinking is printed, as it was before misanthropic 1.0.0-alpha.28 hid it
+/// by default (`with_thinking`). Where misanthropic cannot render the
+/// content, the line says so in its place.
 fn as_sent(content: &Content) -> String {
-    let text = content
-        .markdown_custom(Options {
-            verbatim: true,
-            ..Options::default()
-        })
-        .to_string();
+    let text = match content.markdown_custom(Options::default().verbatim().with_thinking()) {
+        Ok(markdown) => markdown.to_string(),
+        Err(error) => {
+            tracing::error!(%error, "could not render a turn as Markdown");
+            format!("(this turn could not be rendered as Markdown: {error})\n")
+        }
+    };
     text.strip_suffix('\n').map(str::to_owned).unwrap_or(text)
 }
 
@@ -240,5 +245,19 @@ mod tests {
     fn text_is_printed_as_sent_not_escaped() {
         let content = Content::from("⋯ [02a8b828] **bold** _x_");
         assert_eq!(as_sent(&content), "⋯ [02a8b828] **bold** _x_");
+    }
+
+    /// Thinking is printed (misanthropic 1.0.0-alpha.28 hides it unless
+    /// asked), as before the bump
+    #[test]
+    fn thinking_is_printed() {
+        let content: Content = serde_json::from_value(serde_json::json!([
+            { "type": "thinking", "thinking": "Weighing the thread.", "signature": "sig" },
+            { "type": "text", "text": "A reply." },
+        ]))
+        .unwrap();
+        let shown = as_sent(&content);
+        assert!(shown.contains("Weighing the thread."), "{shown}");
+        assert!(shown.contains("A reply."), "{shown}");
     }
 }

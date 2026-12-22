@@ -496,6 +496,8 @@ fn really_ran(outcome: &ServerOutcome) -> bool {
         ServerOutcome::Done => true,
         ServerOutcome::Failed { error_code } => error_kind(error_code) == ErrorKind::Failed,
         ServerOutcome::NotRun => false,
+        // A result came back: it ran, however it went
+        ServerOutcome::Unreadable => true,
     }
 }
 
@@ -560,6 +562,10 @@ fn render_server(
             ErrorKind::Unknown => format!("this came back with an error: `{error_code}`"),
         },
         ServerOutcome::NotRun => "no result came back; it was not run here".to_string(),
+        ServerOutcome::Unreadable => "this ran, on Anthropic's side, and its result came back \
+                                      in a form this runner can't read, so how it went is not \
+                                      known"
+            .to_string(),
     };
     if earlier {
         format!(
@@ -1525,6 +1531,29 @@ pub(crate) mod tests {
     /// then it names the kinds that did. Each call is a line: what it asked
     /// for, under the reader's policy as the sample's author-less titles,
     /// and how it went, never what came back.
+    #[test]
+    fn review_says_when_a_server_result_cannot_be_read() {
+        use crate::consent::forks::ServerOutcome;
+        let mut forks = sample_forks();
+        set_acts(
+            &mut forks,
+            vec![ForkAct::Server {
+                tool: "web_search".into(),
+                target: Some("q".into()),
+                outcome: ServerOutcome::Unreadable,
+                earlier: false,
+            }],
+        );
+        let t = review_with(&forks, cx());
+        for line in [
+            "It asked to search the web for \"q\" (this ran, on Anthropic's side, and its result \
+             came back in a form this runner can't read, so how it went is not known).",
+            "the web searches marked below as run did run",
+        ] {
+            assert!(t.contains(line), "{line}\n\n{t}");
+        }
+    }
+
     #[test]
     fn review_says_which_server_calls_ran() {
         use crate::consent::forks::ServerOutcome;
