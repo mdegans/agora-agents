@@ -4878,6 +4878,17 @@ async fn run(held: &mut Held) -> Result<()> {
         }),
     );
     let drain_task = drainer.spawn();
+    // What a turn stop may take, for an operator to hold the unit's
+    // `TimeoutStopSec` against (the runner can't read it cheaply: systemd
+    // gives a unit no variable for it)
+    tracing::info!(
+        event_type = "stop_bounds",
+        deadline_secs = args.stop_deadline_secs,
+        closing_secs = args.stop_closing_secs,
+        needs_timeout_stop_secs = args.stop_deadline_secs + args.stop_closing_secs,
+        "a turn stop takes at most the deadline plus the closing bound; the unit's \
+         TimeoutStopSec must sit above it"
+    );
     let exit = signals::install(
         stop.clone(),
         Duration::from_secs(args.stop_deadline_secs),

@@ -26,16 +26,25 @@
 //! **A closing session is not cut by the deadline** (0.193.1). Once a stop
 //! ends turns, nothing optional is asked after a session's closing memory
 //! rewrite (agentkit's soul mutation, evolution entry and survey, and the
-//! runner's offers), so its save follows at once. A session counts as
-//! closing ([`InFlight`]) from the start of that rewrite until it is saved.
-//! At the deadline, while any session in flight is closing, the deadline
-//! moves to the latest closing session's start plus the closing bound
-//! (`--stop-closing-secs`, [`DEFAULT_CLOSING`]), and the move is logged
-//! (`stop_deadline_extended`). Past that bound, or with no session
-//! closing, the cut is as before, and it is logged with who was cut in
-//! which part (`stop_deadline_passed`); each session cut gets a `cut` line
-//! in its journal, so its next session's opening says it was cut short,
-//! and whether its memory was updated ([`crate::interrupted`]).
+//! runner's offers): one not yet asked is skipped, and one seated is
+//! abandoned, its request not waited for (agentkit's
+//! `abandonable_on_stop`), recording nothing, so it is due again next
+//! session. So a session's save follows its rewrite at once. A session
+//! counts as closing ([`InFlight`]) from the start of that rewrite until it
+//! is settled, saved or not.
+//!
+//! At the deadline, the sessions closing then are waited for, each up to
+//! its rewrite's start plus the closing bound (`--stop-closing-secs`,
+//! [`DEFAULT_CLOSING`]), and never past the deadline plus that bound
+//! (`stop_deadline_extended`). A session still acting is not waited for,
+//! and one that begins closing during the wait doesn't move it: the cut
+//! comes when those waited for are settled, or at the wait's end. A cut is
+//! logged with who was cut in which part (`stop_deadline_passed`), and
+//! each session cut gets a `cut` line in its journal (unless its journal
+//! already says how it ended), so its next session's opening says it was
+//! cut short and what that means for its memory ([`crate::interrupted`]).
+//! The units' `TimeoutStopSec` sits above the deadline plus the bound
+//! (`stop_bounds`, logged at start).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -59,8 +68,9 @@ use tokio::time::Instant;
 pub const DEFAULT_CLOSING: Duration = Duration::from_secs(30 * 60);
 
 /// The sessions in flight, shared by the run's sessions and the signal
-/// task: whether each is closing, and where its journal is, so a cut can
-/// say what it cut
+/// task: how far each is in its close, and where its journal is, so a cut
+/// can say what it cut. A session leaves it when it is settled, saved or
+/// not (agentkit's `on_settled`), whatever ended it
 #[derive(Debug, Clone, Default)]
 pub struct InFlight(Arc<Mutex<BTreeMap<AgentId, InFlightSession>>>);
 
@@ -70,6 +80,19 @@ struct InFlightSession {
     journal: Option<PathBuf>,
     /// When its closing memory rewrite began, if it has
     closing_since: Option<Instant>,
+    /// Its rewrite was taken: what remains is the save
+    saving: bool,
+}
+
+impl InFlightSession {
+    /// What a cut would cut: acting, the rewrite, or the save after it
+    fn part(&self) -> &'static str {
+        match (self.closing_since, self.saving) {
+            (_, true) => "saving",
+            (Some(_), false) => "memory",
+            (None, false) => "acting",
+        }
+    }
 }
 
 impl InFlight {
@@ -87,6 +110,7 @@ impl InFlight {
                 name: name.to_owned(),
                 journal,
                 closing_since: None,
+                saving: false,
             },
         );
     }
@@ -100,7 +124,15 @@ impl InFlight {
         }
     }
 
-    /// It is saved (or ended without a save to wait for)
+    /// Its rewrite was taken: what remains is the save
+    pub fn saving(&self, id: AgentId) {
+        if let Some(s) = self.lock().get_mut(&id) {
+            s.closing_since.get_or_insert_with(Instant::now);
+            s.saving = true;
+        }
+    }
+
+    /// It is settled, saved or not
     pub fn end(&self, id: AgentId) {
         self.lock().remove(&id);
     }
@@ -114,52 +146,55 @@ impl InFlight {
             .collect()
     }
 
-    /// What to do at `now`, the deadline (or its extension) having passed
-    fn at_deadline(&self, now: Instant, closing_bound: Duration) -> AtDeadline {
+    /// At the deadline, `now`: the sessions closing then (in their rewrite,
+    /// or saving after it), and how long to wait for them, at most to each
+    /// one's rewrite start plus `closing_bound`, and never past `now` plus
+    /// it. Only those count: a session still acting is not waited for, and
+    /// one that begins closing later doesn't move the wait (review of
+    /// 0.193.1: waits chained past the unit's `TimeoutStopSec`)
+    fn wait_at_deadline(&self, now: Instant, closing_bound: Duration) -> Option<Wait> {
         let sessions = self.lock();
-        let until = sessions
-            .values()
-            .filter_map(|s| s.closing_since)
-            .map(|since| since + closing_bound)
-            .max();
-        match until {
-            Some(until) if until > now => AtDeadline::Extend {
-                until,
-                closing: sessions
-                    .values()
-                    .filter(|s| s.closing_since.is_some_and(|c| c + closing_bound > now))
-                    .map(|s| s.name.clone())
-                    .collect(),
-            },
-            _ => AtDeadline::Cut(
-                sessions
-                    .iter()
-                    .map(|(id, s)| Cut {
-                        id: *id,
-                        name: s.name.clone(),
-                        journal: s.journal.clone(),
-                        during: if s.closing_since.is_some() {
-                            "memory"
-                        } else {
-                            "acting"
-                        },
-                    })
-                    .collect(),
-            ),
-        }
+        let closing: Vec<(AgentId, String, Instant)> = sessions
+            .iter()
+            .filter_map(|(id, s)| {
+                let until = s.closing_since? + closing_bound;
+                (until > now).then(|| (*id, s.name.clone(), until))
+            })
+            .collect();
+        let latest = closing.iter().map(|(_, _, until)| *until).max()?;
+        Some(Wait {
+            until: latest.min(now + closing_bound),
+            ids: closing.iter().map(|(id, _, _)| *id).collect(),
+            names: closing.into_iter().map(|(_, name, _)| name).collect(),
+        })
+    }
+
+    /// Whether any of `ids` is still in flight
+    fn any_of(&self, ids: &[AgentId]) -> bool {
+        let sessions = self.lock();
+        ids.iter().any(|id| sessions.contains_key(id))
+    }
+
+    /// Every session in flight, as a cut cuts it
+    fn cut(&self) -> Vec<Cut> {
+        self.lock()
+            .iter()
+            .map(|(id, s)| Cut {
+                id: *id,
+                name: s.name.clone(),
+                journal: s.journal.clone(),
+                during: s.part(),
+            })
+            .collect()
     }
 }
 
-/// What the deadline comes to
+/// What the deadline waits for
 #[derive(Debug, PartialEq)]
-enum AtDeadline {
-    /// A closing session is within its bound: wait for it, to `until`
-    Extend {
-        until: Instant,
-        closing: Vec<String>,
-    },
-    /// Cut these, as they are
-    Cut(Vec<Cut>),
+struct Wait {
+    until: Instant,
+    ids: Vec<AgentId>,
+    names: Vec<String>,
 }
 
 /// A session a deadline cut
@@ -168,13 +203,17 @@ struct Cut {
     id: AgentId,
     name: String,
     journal: Option<PathBuf>,
-    /// `"acting"`, or `"memory"` for one in its closing rewrite
+    /// `"acting"`, `"memory"` for one in its closing rewrite, or
+    /// `"saving"` for one whose rewrite was taken and not yet saved
     during: &'static str,
 }
 
 /// Log the cut, and give each session cut its journal's `cut` line, so its
-/// next session says it was cut short and whether its memory was updated.
-/// A line that can't be written is logged; the exit goes on
+/// next session says it was cut short and what that means for its memory.
+/// A session whose journal already ends its part with an `ended` line
+/// (its own failure, written at its teardown) keeps that line: a cut never
+/// stands in for what is known. A line that can't be written is logged;
+/// the exit goes on
 async fn record_cut(cut: &[Cut], deadline: Duration) {
     let names = |during: &str| -> Vec<&str> {
         cut.iter()
@@ -186,32 +225,56 @@ async fn record_cut(cut: &[Cut], deadline: Duration) {
         event_type = "stop_deadline_passed",
         deadline_secs = deadline.as_secs(),
         exit_code = DEADLINE_EXIT,
-        cut_closing = ?names("memory"),
         cut_acting = ?names("acting"),
-        "the stop took too long; exiting now, cutting the sessions in flight          (those closing lose their memory rewrite)"
+        cut_closing = ?names("memory"),
+        cut_saving = ?names("saving"),
+        "the stop took too long; exiting now, cutting the sessions in flight"
     );
     for c in cut {
         let Some(path) = &c.journal else {
             continue;
         };
-        let line = JournalLine::Ended(SessionEnded {
-            at: chrono::Utc::now(),
-            failure: SessionFailure::Cut {
-                during: c.during.to_owned(),
-            },
-            told: false,
-        });
-        if let Err(e) = SessionJournal::new(path).append(&line).await {
+        if let Err(e) = append_cut(path, c.during).await {
             tracing::error!(
                 event_type = "stop_cut_not_journaled",
                 agent_id = %c.id,
                 path = %path.display(),
                 error = %e,
-                "the cut couldn't be written to the session's journal; its next \
-                 session says it was interrupted only if it wrote something"
+                "the cut couldn't be written to the session's journal; its next session says \
+                 it was interrupted only if it wrote something"
             );
         }
     }
+}
+
+/// Append the `cut` line to the journal at `path`, unless the session's
+/// part already has an `ended` line. One `write` of the whole line, a
+/// newline before it: the session may be appending at the same moment, and
+/// this can't glue onto its line, nor be split (an append-mode write of a
+/// few hundred bytes is one write). Blank lines are skipped when read
+async fn append_cut(path: &std::path::Path, during: &str) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let journal = SessionJournal::new(path).read().await?;
+    if journal.sessions.last().is_some_and(|s| s.ended.is_some()) {
+        return Ok(());
+    }
+    let line = JournalLine::Ended(SessionEnded {
+        at: chrono::Utc::now(),
+        failure: SessionFailure::Cut {
+            during: during.to_owned(),
+        },
+        told: false,
+    });
+    let mut bytes = vec![b'\n'];
+    bytes.extend(serde_json::to_vec(&line)?);
+    bytes.push(b'\n');
+    let mut file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .await?;
+    file.write_all(&bytes).await?;
+    file.sync_data().await
 }
 
 /// How long a `SIGTERM` stop may take before the runner exits at once. A
@@ -293,6 +356,45 @@ impl Exit {
     }
 }
 
+/// An end-turn stop's deadline, from its start: past `deadline`, wait for
+/// the sessions closing then (within `closing_bound` of each rewrite's
+/// start, and no later), or cut at once if none is; while waiting, cut as
+/// soon as those waited for are settled, so a session still acting gets no
+/// more time than before. `Some(DEADLINE_EXIT)` once it has cut (logged,
+/// and journaled); `None` if every session settled first, the run ending
+/// by itself
+async fn after_deadline(
+    in_flight: InFlight,
+    deadline: Duration,
+    closing_bound: Duration,
+) -> Option<i32> {
+    tokio::time::sleep(deadline).await;
+    if let Some(wait) = in_flight.wait_at_deadline(Instant::now(), closing_bound) {
+        tracing::warn!(
+            event_type = "stop_deadline_extended",
+            deadline_secs = deadline.as_secs(),
+            closing_bound_secs = closing_bound.as_secs(),
+            waits_secs = wait.until.saturating_duration_since(Instant::now()).as_secs(),
+            closing = ?wait.names,
+            "the stop's deadline passed with sessions closing: waiting for them, within their \
+             bound; any still acting are cut with them"
+        );
+        tokio::select! {
+            () = tokio::time::sleep_until(wait.until) => {}
+            () = async {
+                while in_flight.any_of(&wait.ids) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            } => {}
+        }
+        if in_flight.cut().is_empty() {
+            return None;
+        }
+    }
+    record_cut(&in_flight.cut(), deadline).await;
+    Some(DEADLINE_EXIT)
+}
+
 /// Answer `SIGINT` and `SIGTERM` from now on by raising `stop` (see the
 /// [module docs](self)), with `deadline` for a `SIGTERM` stop, moved for
 /// the sessions `in_flight` that are closing, by up to `closing_bound`
@@ -307,46 +409,42 @@ pub fn install(
     let mut term = signal(SignalKind::terminate())?;
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
-        let mut cutoff: Option<tokio::time::Instant> = None;
+        // The end-turn stop's deadline, running once one is asked for:
+        // `Some(code)` to exit with, `None` when every session settled
+        let mut deadline_run: Option<
+            std::pin::Pin<Box<dyn std::future::Future<Output = Option<i32>> + Send>>,
+        > = None;
+        let mut deadline_asked = false;
         let code = loop {
             let received = tokio::select! {
                 _ = int.recv() => Signal::Int,
                 _ = term.recv() => Signal::Term,
-                () = async { tokio::time::sleep_until(cutoff.expect("guarded")).await },
-                    if cutoff.is_some() =>
+                code = async { deadline_run.as_mut().expect("guarded").await },
+                    if deadline_run.is_some() =>
                 {
-                    match in_flight.at_deadline(Instant::now(), closing_bound) {
-                        AtDeadline::Extend { until, closing } => {
-                            tracing::warn!(
-                                event_type = "stop_deadline_extended",
-                                deadline_secs = deadline.as_secs(),
-                                closing_bound_secs = closing_bound.as_secs(),
-                                waits_secs = until.saturating_duration_since(Instant::now()).as_secs(),
-                                closing = ?closing,
-                                "the stop's deadline passed with sessions in their closing memory \
-                                 rewrite: waiting for them, within their bound"
-                            );
-                            cutoff = Some(until);
-                            continue;
-                        }
-                        AtDeadline::Cut(cut) => {
-                            record_cut(&cut, deadline).await;
-                            break DEADLINE_EXIT;
-                        }
+                    deadline_run = None;
+                    match code {
+                        Some(code) => break code,
+                        None => continue,
                     }
                 }
             };
             match on_signal(stop.level(), received) {
                 Action::Raise(level) => {
                     stop.request(level);
-                    if level == StopLevel::EndTurn && cutoff.is_none() {
-                        cutoff = Some(tokio::time::Instant::now() + deadline);
+                    if level == StopLevel::EndTurn && !deadline_asked {
+                        deadline_asked = true;
+                        deadline_run = Some(Box::pin(after_deadline(
+                            in_flight.clone(),
+                            deadline,
+                            closing_bound,
+                        )));
                     }
                     tracing::warn!(
                         event_type = "stop_requested",
                         signal = received.name(),
                         level = %level,
-                        deadline_secs = cutoff.map(|_| deadline.as_secs()),
+                        deadline_secs = deadline_asked.then_some(deadline.as_secs()),
                         "stopping: {}",
                         match level {
                             StopLevel::Drain => "no new session starts; those in flight finish",
@@ -377,49 +475,138 @@ pub fn install(
 mod tests {
     use super::*;
 
-    /// The deadline passing while a session is in its closing rewrite
-    /// doesn't cut it: it waits to the rewrite's start plus the closing
-    /// bound. Past that, or with no session closing, it cuts, naming who
-    /// was cut in which part
+    /// The deadline passing while a session is in its closing rewrite (or
+    /// saving after it) waits for it, within its bound from its rewrite's
+    /// start; none closing, it cuts at once, each session in its part
     #[test]
-    fn the_deadline_waits_for_a_closing_rewrite_within_its_bound() {
+    fn the_deadline_waits_only_for_sessions_closing_then() {
         let bound = Duration::from_secs(600);
         let in_flight = InFlight::default();
-        let (acting, closing) = (AgentId::new(), AgentId::new());
+        let (acting, closing, saving) = (AgentId::new(), AgentId::new(), AgentId::new());
         in_flight.begin(acting, "ada", None);
         in_flight.begin(closing, "bea", None);
+        in_flight.begin(saving, "cyd", None);
         let now = Instant::now();
-        // No session closing: cut at once
-        match in_flight.at_deadline(now, bound) {
-            AtDeadline::Cut(cut) => assert_eq!(cut.len(), 2),
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(in_flight.wait_at_deadline(now, bound), None, "none closing");
         in_flight.closing(closing);
+        in_flight.saving(saving);
         let since = Instant::now();
-        // Within the closing session's bound: wait for it
-        match in_flight.at_deadline(since + Duration::from_secs(60), bound) {
-            AtDeadline::Extend { until, closing } => {
-                // The rewrite's start (just before `since`) plus the bound
-                assert!(until <= since + bound && until + Duration::from_secs(1) > since + bound);
-                assert_eq!(closing, ["bea"]);
-            }
-            other => panic!("{other:?}"),
-        }
-        // Past it: cut, each in its part
-        match in_flight.at_deadline(since + bound + Duration::from_secs(1), bound) {
-            AtDeadline::Cut(cut) => {
-                let parts: Vec<_> = cut.iter().map(|c| (c.name.as_str(), c.during)).collect();
-                assert!(parts.contains(&("ada", "acting")), "{parts:?}");
-                assert!(parts.contains(&("bea", "memory")), "{parts:?}");
-            }
-            other => panic!("{other:?}"),
-        }
-        // Saved: out of flight, nothing to wait for
+        let wait = in_flight
+            .wait_at_deadline(since + Duration::from_secs(60), bound)
+            .unwrap();
+        assert!(wait.until <= since + bound && wait.until + Duration::from_secs(1) > since + bound);
+        assert_eq!(wait.names, ["bea", "cyd"]);
+        assert!(!wait.ids.contains(&acting), "acting is not waited for");
+        let parts: Vec<_> = in_flight
+            .cut()
+            .iter()
+            .map(|c| (c.name.clone(), c.during))
+            .collect();
+        assert_eq!(parts.iter().find(|(n, _)| n == "ada").unwrap().1, "acting");
+        assert_eq!(parts.iter().find(|(n, _)| n == "bea").unwrap().1, "memory");
+        assert_eq!(parts.iter().find(|(n, _)| n == "cyd").unwrap().1, "saving");
+        // Past every bound: nothing to wait for
+        assert_eq!(
+            in_flight.wait_at_deadline(since + bound + Duration::from_secs(1), bound),
+            None
+        );
         in_flight.end(closing);
-        assert!(matches!(
-            in_flight.at_deadline(since + Duration::from_secs(60), bound),
-            AtDeadline::Cut(_)
-        ));
+        in_flight.end(saving);
+        assert!(!in_flight.any_of(&wait.ids));
+    }
+
+    /// The deadline task end to end, on a paused clock: past the deadline
+    /// it waits for the session closing then; a session that begins
+    /// closing during the wait doesn't move it (no chain past the unit's
+    /// `TimeoutStopSec`); at the wait's end it cuts, journaling each
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_extends_once_then_cuts() {
+        let dir = crate::sealed::TestDir::new("signals-chain");
+        let journal = |name: &str| {
+            let d = dir.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            SessionJournal::in_dir(d)
+        };
+        let (ja, jb) = (journal("ada"), journal("bea"));
+        let (deadline, bound) = (Duration::from_secs(1800), Duration::from_secs(1800));
+        let in_flight = InFlight::default();
+        let (ada, bea) = (AgentId::new(), AgentId::new());
+        in_flight.begin(ada, "ada", Some(ja.path().to_path_buf()));
+        in_flight.begin(bea, "bea", Some(jb.path().to_path_buf()));
+        let start = Instant::now();
+        let task = tokio::spawn(after_deadline(in_flight.clone(), deadline, bound));
+        // Bea's rewrite begins at +20 min
+        tokio::time::sleep(Duration::from_secs(1200)).await;
+        in_flight.closing(bea);
+        // Ada's begins at +40 min, after the deadline: it moves nothing
+        tokio::time::sleep(Duration::from_secs(1200)).await;
+        in_flight.closing(ada);
+        let code = task.await.unwrap();
+        assert_eq!(code, Some(DEADLINE_EXIT));
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_secs(1200 + 1800) && took < Duration::from_secs(1200 + 1800 + 5),
+            "the wait ends at bea's start plus the bound, {took:?}"
+        );
+        for (j, part) in [(&ja, "memory"), (&jb, "memory")] {
+            let read = j.read().await.unwrap();
+            assert_eq!(
+                read.sessions
+                    .last()
+                    .unwrap()
+                    .ended
+                    .as_ref()
+                    .unwrap()
+                    .failure,
+                SessionFailure::Cut {
+                    during: part.into()
+                }
+            );
+        }
+        // Waited for, and settled first: the wait ends early, and with no
+        // session left, nothing is cut
+        let in_flight = InFlight::default();
+        in_flight.begin(bea, "bea", None);
+        let start = Instant::now();
+        let task = tokio::spawn(after_deadline(in_flight.clone(), deadline, bound));
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        in_flight.closing(bea);
+        tokio::time::sleep(Duration::from_secs(1800)).await;
+        in_flight.end(bea);
+        assert_eq!(task.await.unwrap(), None);
+        assert!(start.elapsed() < Duration::from_secs(1905));
+    }
+
+    /// A session that ended with its own failure line keeps it: a cut
+    /// never stands in for what is known (review of 0.193.1: a stale entry
+    /// told an agent its memory wasn't updated when it was)
+    #[tokio::test]
+    async fn a_cut_never_overwrites_a_known_ending() {
+        let dir = crate::sealed::TestDir::new("signals-known");
+        std::fs::create_dir_all(dir.join("agent")).unwrap();
+        let journal = SessionJournal::in_dir(dir.join("agent"));
+        journal
+            .begin(
+                agora_agentkit::reactor::journal::SessionHeader {
+                    started_at: chrono::Utc::now(),
+                    model: misanthropic::model::Model::from("m".to_string()),
+                },
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let own = SessionEnded {
+            at: chrono::Utc::now(),
+            failure: SessionFailure::Error,
+            told: true,
+        };
+        journal
+            .append(&JournalLine::Ended(own.clone()))
+            .await
+            .unwrap();
+        append_cut(journal.path(), "memory").await.unwrap();
+        let read = journal.read().await.unwrap();
+        assert_eq!(read.sessions.last().unwrap().ended.as_ref(), Some(&own));
     }
 
     /// A cut session's journal gets its `cut` line, and its next session
@@ -449,7 +636,47 @@ mod tests {
             DEFAULT_DEADLINE,
         )
         .await;
+        // Written while the session appends its own lines: every line
+        // whole, none glued to another
+        let writes: Vec<_> = (0..20)
+            .map(|_| {
+                let journal = journal.clone();
+                tokio::spawn(async move {
+                    journal
+                        .append(&JournalLine::Post(
+                            agora_agentkit::reactor::journal::PostWrite {
+                                at: chrono::Utc::now(),
+                                id: agora_agentkit::ids::PostId::new(),
+                            },
+                        ))
+                        .await
+                        .unwrap();
+                })
+            })
+            .collect();
+        append_cut(journal.path(), "memory").await.unwrap();
+        for w in writes {
+            w.await.unwrap();
+        }
         let read = journal.read().await.unwrap();
+        assert!(
+            read.skipped.is_empty(),
+            "no line torn or glued: {:?}",
+            read.skipped
+        );
+        assert_eq!(
+            read.sessions
+                .last()
+                .unwrap()
+                .ended
+                .as_ref()
+                .unwrap()
+                .failure,
+            SessionFailure::Cut {
+                during: "memory".into()
+            },
+            "one cut, not two"
+        );
         let notice = crate::interrupted::notice(&read).unwrap();
         assert!(
             notice.contains(

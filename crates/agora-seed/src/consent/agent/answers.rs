@@ -1473,6 +1473,19 @@ where
     }
 
     fn seated(&mut self, ask: &SealQuestion, _: Mark) {
+        if self
+            .sealed
+            .ledger
+            .as_ref()
+            .is_some_and(|l| l.reoffer.is_some())
+        {
+            tracing::info!(
+                event_type = "sealed_state_reoffer_put",
+                agent = %self.inner.state().soul.name,
+                agent_id = %self.inner.id(),
+                "the sealed-state question its operator re-opened is put"
+            );
+        }
         // Who the text it reads says acts on a yes, for its ask's record
         self.sealed_operator_acts = Some(self.sealed_asked().operator_acts);
         let order = offer::names(&ask.order);
