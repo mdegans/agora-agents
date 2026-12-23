@@ -221,6 +221,13 @@ pub struct ConsentRuntime {
     /// on its yes ([`crate::sealed::auto`]); off unless
     /// [`Self::with_sealed_opt_in`] (a dry run, the tests).
     pub sealed_opt_in: Option<Arc<crate::sealed::auto::OptInQueue>>,
+    /// The run's stop and its sessions in flight ([`crate::signals`]): a
+    /// session reads the stop (nothing optional is asked after its closing
+    /// rewrite once it ends turns) and reports whether it is closing. A
+    /// stop never raised, and a registry nobody reads, unless
+    /// [`Self::with_stop`]
+    pub stop: agora_agentkit::reactor::Stop,
+    pub in_flight: crate::signals::InFlight,
 }
 
 /// Lines the sealed-state start check left for an agent's intro.
@@ -279,10 +286,23 @@ impl ConsentRuntime {
             )),
             client,
             sealed_opt_in: None,
+            stop: agora_agentkit::reactor::Stop::new(),
+            in_flight: crate::signals::InFlight::default(),
         })
     }
 
     /// Mail the operator on the events [`crate::alerts`] covers.
+    /// The run's stop and the registry its signal task reads
+    pub fn with_stop(
+        mut self,
+        stop: agora_agentkit::reactor::Stop,
+        in_flight: crate::signals::InFlight,
+    ) -> Self {
+        self.stop = stop;
+        self.in_flight = in_flight;
+        self
+    }
+
     pub fn with_alerts(mut self, alerts: crate::alerts::Alerter) -> Self {
         self.alerts = alerts;
         self

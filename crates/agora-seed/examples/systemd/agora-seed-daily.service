@@ -18,8 +18,9 @@ Type=oneshot
 TimeoutStartSec=20h
 # Stopping (agora-agents#293), as for the continuous unit: SIGTERM closes
 # each session after its turn (a batch round on Haiku), within the runner's
-# 30 min deadline (past it, 124: a failure, mailed); TimeoutStopSec sits
-# above it. A slow batch round can run past the deadline. A reboot during the run
+# 30 min deadline (past it, 124: a failure, mailed), and a session in its
+# closing memory rewrite up to 30 min from the rewrite's start
+# (--stop-closing-secs); TimeoutStopSec sits above the two. A slow batch round can run past the deadline. A reboot during the run
 # cuts it (the user manager gets 5 s): an agent whose cut session wrote
 # something is told next session, and the timer, having fired, does not
 # run the day again. Agents whose sessions had not started wait for
@@ -31,7 +32,7 @@ KillMode=mixed
 # never claims past what the limit leaves, and alerts
 # session_locks_capped when it can't claim them all.
 LimitNOFILE=65536
-TimeoutStopSec=35min
+TimeoutStopSec=65min
 SuccessExitStatus=3 130 143
 # 75: the sealed-state start check refused agents and nobody ran (a
 # failure, so it mails). Oneshot, never restarted; listed so a Restart= added

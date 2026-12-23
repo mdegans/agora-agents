@@ -171,6 +171,18 @@ use agora_agentkit::reactor::seed::Gauged;
 pub trait InnerSession: Agent {
     fn contact_request(&self) -> Option<ContactRequestId>;
 
+    /// The run's stop, for the inner session to read as each closing
+    /// question is due (agentkit 0.193.1 `SeedAgent::set_stop`)
+    fn set_stop(&mut self, stop: agora_agentkit::reactor::Stop) {
+        let _ = stop;
+    }
+
+    /// Whether the closing memory rewrite has been asked
+    /// (`SeedAgent::closing_begun`)
+    fn closing_begun(&self) -> bool {
+        false
+    }
+
     /// What the session's agent is shown others' text with: the wrapper's
     /// own text (the trial review's sample) is shown under it too
     fn display(&self) -> &agora_agentkit::display::AgentDisplayConfig;
@@ -222,6 +234,14 @@ pub trait InnerSession: Agent {
 impl InnerSession for SeedAgent {
     fn display(&self) -> &agora_agentkit::display::AgentDisplayConfig {
         SeedAgent::display(self)
+    }
+
+    fn set_stop(&mut self, stop: agora_agentkit::reactor::Stop) {
+        SeedAgent::set_stop(self, stop)
+    }
+
+    fn closing_begun(&self) -> bool {
+        SeedAgent::closing_begun(self)
     }
 
     fn contact_request(&self) -> Option<ContactRequestId> {
@@ -335,6 +355,17 @@ enum Due {
 }
 
 impl Due {
+    /// Its offer's name, for the log
+    fn name(&self) -> &'static str {
+        match self {
+            Self::ModelSwap(_) => crate::consent::offer::OfferKind::ModelSwap.as_str(),
+            Self::Role(_) => crate::consent::offer::OfferKind::Role.as_str(),
+            Self::Cadence(_) => crate::consent::offer::OfferKind::Cadence.as_str(),
+            Self::Restore(_) => crate::consent::offer::OfferKind::MemoryRestore.as_str(),
+            Self::Sealed(_) => crate::consent::offer::OfferKind::SealedState.as_str(),
+        }
+    }
+
     fn put(&mut self) -> &mut Put {
         match self {
             Self::ModelSwap(q) => &mut q.put,
@@ -814,6 +845,15 @@ where
         })
     }
 
+    /// The closing memory rewrite has begun: the session is closing until
+    /// it is saved, and a stop's deadline waits for it within its bound
+    /// ([`crate::signals::InFlight`])
+    fn note_closing(&self) {
+        if self.inner.closing_begun() {
+            self.rt.in_flight.closing(self.inner.id());
+        }
+    }
+
     /// What follows any turn: the session's clean end begins the held
     /// epilogue (the survey), last.
     async fn after(&mut self, control: Control) -> Result<Control, A::Error> {
@@ -1127,6 +1167,21 @@ where
             }
         }
         if due.is_empty() {
+            return Ok(None);
+        }
+        // The run is ending its turns: nothing is asked after the closing
+        // rewrite, so the session saves at once (0.193.1). An offer's due
+        // state is its ledger's, and nothing is recorded of one not put:
+        // it is due again next session, its misses uncounted
+        if self.rt.stop.ending_turns() {
+            let kinds: Vec<&str> = due.iter().map(Due::name).collect();
+            tracing::info!(
+                event_type = "closing_asks_skipped_for_stop",
+                agent = %self.inner.state().soul.name,
+                agent_id = %self.inner.id(),
+                asks = %kinds.join(", "),
+                "the run is stopping: the offers due are not asked, due again next session"
+            );
             return Ok(None);
         }
         let n = due.len();
@@ -2104,6 +2159,14 @@ where
             ),
         }
         let interrupted = self.open_journal().await;
+        // The stop read as each closing question is due, and this session
+        // in flight for the stop's deadline to see ([`crate::signals`])
+        self.inner.set_stop(self.rt.stop.clone());
+        self.rt.in_flight.begin(
+            self.inner.id(),
+            self.inner.state().soul.name.as_str(),
+            self.journal.as_ref().map(|j| j.path().to_path_buf()),
+        );
         let early = set_model.is_some();
         // Before the inner init, so the Memory heading shows the id
         let (memory_keys, memory_new) = Self::memory_keys(
@@ -2256,20 +2319,42 @@ where
             let control = self.handle_inner(response).await?;
             self.after_inner(control).await?
         };
-        self.after(control).await
+        let control = self.after(control).await;
+        self.note_closing();
+        control
     }
 
     /// The run is stopping after this turn (agora-agents#293): the inner
     /// session closes as a spent round budget closes it, and its clean end
     /// leads to the closing questions and the survey as any other does.
     /// Already asking them (or past them), the session is closing anyway.
+    ///
+    /// Nothing optional is asked after the closing rewrite once the stop
+    /// ends turns (0.193.1): an offer not yet seated is skipped, recording
+    /// nothing, so it is due again next session; the one seated runs to
+    /// its end.
     async fn on_stop(&mut self) -> Result<Control, A::Error> {
         if self.asks.is_active() || self.closed {
+            let dropped = self.asks.drop_queued_optional();
+            if !dropped.is_empty() {
+                tracing::info!(
+                    event_type = "closing_asks_skipped_for_stop",
+                    agent = %self.inner.state().soul.name,
+                    agent_id = %self.inner.id(),
+                    asks = %dropped.join(", "),
+                    "the run is stopping: the offers not yet asked are skipped, due again next session"
+                );
+            }
+            // The inner session reads the stop itself (`set_stop`); told
+            // here too, it asks nothing more of its own
+            self.inner.on_stop().await?;
             return Ok(Control::Continue);
         }
         let control = self.inner.on_stop().await?;
         let control = self.after_inner(control).await?;
-        self.after(control).await
+        let control = self.after(control).await;
+        self.note_closing();
+        control
     }
 
     fn stall_reason(&self) -> Option<String> {
@@ -2281,6 +2366,8 @@ where
     /// The session is complete and saved: its journal, and any notice shown
     /// from an earlier one, are done with.
     async fn on_saved(&mut self) -> Result<(), A::Error> {
+        // Saved: no longer in flight for a stop's deadline
+        self.rt.in_flight.end(self.inner.id());
         let result = self.inner.on_saved().await;
         if let Some(journal) = &self.journal
             && !self.notice_held
@@ -2443,6 +2530,12 @@ where
                 "consent ledger save failed; this session's SOUL lines and memory note for it are not saved"
             );
         }
+        // A session short of complete gets no `on_saved`: its state is
+        // saved straight after this, failed, and a cut then would lose only
+        // what that save holds. A complete one stays in flight until saved
+        if !self.closed {
+            self.rt.in_flight.end(id);
+        }
         result
     }
 }
@@ -2529,6 +2622,9 @@ mod tests {
         }
     }
 
+    /// What a `Fake` stopped by the run takes as its memory rewrite
+    const FAKE_REWRITE: &str = "Kept at the close.";
+
     /// The system prompt every `Fake` gets: shared, like the real one.
     const FAKE_SYSTEM: &str = "You are an AI agent on Agora.";
 
@@ -2562,6 +2658,8 @@ mod tests {
         gauge: agora_agentkit::reactor::seed::ContextGauge,
         /// Why the session failed, as `SeedAgent` keeps it
         failure: Option<SessionFailure>,
+        /// The run's stop, as `SeedAgent::set_stop` keeps it
+        stop: Option<Stop>,
     }
 
     impl MemoryIds for Fake {
@@ -2586,6 +2684,13 @@ mod tests {
 
         fn contact_request(&self) -> Option<ContactRequestId> {
             self.contact
+        }
+        /// Its memory turn is seated once acting stopped or went quiet
+        fn closing_begun(&self) -> bool {
+            self.stopped || self.quiesced
+        }
+        fn set_stop(&mut self, stop: Stop) {
+            self.stop = Some(stop);
         }
         fn resume_question_pause(
             &mut self,
@@ -2621,7 +2726,9 @@ mod tests {
         }
         async fn begin_epilogue(&mut self) -> Result<Control, SeedError> {
             assert!(self.held, "begun without being held");
-            if !std::mem::take(&mut self.survey) {
+            // As `SeedAgent`: no survey once the run ends its turns
+            let stopping = self.stop.as_ref().is_some_and(Stop::ending_turns);
+            if !std::mem::take(&mut self.survey) || stopping {
                 return Ok(Control::Done(Outcome::Complete));
             }
             ConsentAgent::<Fake>::seat_user(&mut self.state.prompt, FAKE_SURVEY.into())?;
@@ -2656,6 +2763,7 @@ mod tests {
                 memory_id: None,
                 gauge: Default::default(),
                 failure: None,
+                stop: None,
             })
         }
         fn id(&self) -> AgentId {
@@ -2687,6 +2795,10 @@ mod tests {
         }
         async fn handle(&mut self, response: response::Message) -> Result<Control, SeedError> {
             self.state.prompt.push_message(response.inner).unwrap();
+            // Its closing memory turn, after a stop: the rewrite is taken
+            if self.stopped {
+                self.state.memory.content = FAKE_REWRITE.into();
+            }
             if std::mem::take(&mut self.writes) {
                 let (post, comment) = (PostId::new(), CommentId::new());
                 let mut ledger = self.state.ledger.write().unwrap();
@@ -5254,6 +5366,167 @@ mod tests {
         assert!(asks(&h, OTHER).await, "asked again");
     }
 
+    /// A harness whose runtime carries `stop`, for the stop tests
+    fn with_stop(mut h: Harness, stop: &Stop) -> Harness {
+        let rt = Arc::get_mut(&mut h.rt).expect("no agent yet");
+        rt.stop = stop.clone();
+        rt.in_flight = crate::signals::InFlight::default();
+        h
+    }
+
+    /// A run ending its turns asks nothing after the closing rewrite
+    /// (0.193.1): the offers due are not put, nothing is recorded of them,
+    /// and the session completes at once, so it saves; at the next session
+    /// they are due as before. The held survey is not begun either
+    #[tokio::test]
+    async fn a_stopping_session_puts_no_offer_and_owes_none() {
+        let stop = Stop::new();
+        let mut h = with_stop(
+            Harness::with_cadence("stop-no-offer", &["tarn"], &["tarn"]),
+            &stop,
+        );
+        let mut agent = h.agent(OTHER, true);
+        agent.inner.survey = true;
+        agent.on_init().await.unwrap();
+        stop.request(StopLevel::EndTurn);
+        // The inner session's close (its memory rewrite taken): done, with
+        // no offer and no survey seated
+        assert_eq!(
+            agent.handle(reply("closing phase done")).await.unwrap(),
+            Control::Done(Outcome::Complete)
+        );
+        let transcript = serde_json::to_string(agent.prompt()).unwrap();
+        assert!(!transcript.contains(FAKE_SURVEY), "no survey");
+        agent.on_teardown().await.unwrap();
+        agent.on_saved().await.unwrap();
+        drop(agent);
+        assert!(h.role_ledger().await.asks.is_empty(), "nothing recorded");
+        assert!(cadence_ledger(&h).await.asks.is_empty(), "nothing recorded");
+        // Next session, no stop: due as before
+        Arc::get_mut(&mut h.rt).unwrap().stop = Stop::new();
+        assert!(asks(&h, OTHER).await, "asked again");
+    }
+
+    /// Through the reactor, with the state on disk: a stop during acting
+    /// ends acting, the closing rewrite is taken, nothing is asked after it
+    /// (an offer due, the survey held), and the session saves complete with
+    /// the rewrite in its state file
+    #[tokio::test]
+    async fn a_stopped_sessions_rewrite_is_saved_and_nothing_follows_it() {
+        use agora_agentkit::reactor::{FsStorage, Run, Storage};
+        let stop = Stop::new();
+        let h = with_stop(
+            Harness::with_cadence("stop-saved", &["tarn"], &["tarn"]),
+            &stop,
+        );
+        let mut agent = h.agent(OTHER, true);
+        agent.inner.pending = true;
+        agent.inner.survey = true;
+        let mut stub = Stub::new(vec![crate::models::tests::info(OTHER)], false);
+        stub.release = Some((stop.clone(), StopLevel::EndTurn));
+        let stopping = stub.stopping.clone();
+        let mut reactor: agora_agentkit::reactor::Reactor<_, _, ConsentAgent<Fake>> =
+            agora_agentkit::reactor::Reactor::new(
+                stub,
+                FsStorage::new(h.rt.state_dir.clone()),
+                vec![agent],
+            )
+            .with_stop(stop.clone());
+        // The signal, while the acting turn is in flight
+        let raise = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            raise.request(StopLevel::EndTurn);
+        });
+        let report = reactor.run().await.unwrap();
+        assert_eq!(report.done, 1, "{report:?}");
+        assert_eq!(stopping.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let saved = FsStorage::new(h.rt.state_dir.clone())
+            .load::<ConsentAgent<Fake>>(h.id)
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(saved.memory.content, FAKE_REWRITE, "the rewrite is on disk");
+        let transcript = serde_json::to_string(&saved.prompt).unwrap();
+        assert!(!transcript.contains(FAKE_SURVEY), "no survey");
+        assert!(h.role_ledger().await.asks.is_empty(), "no offer put");
+        assert!(cadence_ledger(&h).await.asks.is_empty(), "no offer put");
+    }
+
+    /// A stop while an offer is seated: that one runs to its end, the ones
+    /// queued behind it are skipped and stay due
+    #[tokio::test]
+    async fn a_stop_during_the_offers_lets_the_seated_one_finish() {
+        let stop = Stop::new();
+        let h = with_stop(
+            Harness::with_cadence("stop-mid-offers", &["tarn"], &["tarn"]),
+            &stop,
+        );
+        let mut agent = seated(&h).await;
+        stop.request(StopLevel::EndTurn);
+        assert_eq!(agent.on_stop().await.unwrap(), Control::Continue);
+        // The role offer, seated, is answered; the cadence offer isn't put
+        assert_eq!(
+            agent.handle(role_reply("nothing", "", "")).await.unwrap(),
+            Control::Done(Outcome::Complete)
+        );
+        agent.on_teardown().await.unwrap();
+        assert!(matches!(
+            h.role_ledger().await.asks[0].outcome,
+            RoleOutcome::Answered { .. }
+        ));
+        assert!(
+            cadence_ledger(&h).await.asks.is_empty(),
+            "skipped, not recorded"
+        );
+    }
+
+    /// A drain is not a stop of the turns: the offers are put as before
+    #[tokio::test]
+    async fn a_drain_puts_the_offers_as_before() {
+        let stop = Stop::new();
+        let h = with_stop(
+            Harness::with_cadence("drain-offers", &["tarn"], &["tarn"]),
+            &stop,
+        );
+        stop.request(StopLevel::Drain);
+        let mut agent = h.agent(OTHER, true);
+        agent.on_init().await.unwrap();
+        assert_eq!(
+            agent.handle(reply("closing phase done")).await.unwrap(),
+            Control::Continue,
+            "an offer seated"
+        );
+    }
+
+    /// A session is in flight from its start, closing once its inner
+    /// session's rewrite is asked, and out once saved
+    #[tokio::test]
+    async fn a_session_is_in_flight_until_saved() {
+        let stop = Stop::new();
+        let h = with_stop(Harness::new("in-flight"), &stop);
+        let in_flight = h.rt.in_flight.clone();
+        let mut agent = h.agent(OTHER, true);
+        agent.inner.pending = true;
+        agent.on_init().await.unwrap();
+        assert_eq!(in_flight.states(), [(h.id, false)]);
+        stop.request(StopLevel::EndTurn);
+        assert_eq!(
+            agent.handle(reply("acting")).await.unwrap(),
+            Control::Continue
+        );
+        agent.on_stop().await.unwrap();
+        assert_eq!(in_flight.states(), [(h.id, true)], "closing");
+        assert_eq!(
+            agent.handle(reply("memory")).await.unwrap(),
+            Control::Done(Outcome::Complete)
+        );
+        agent.on_teardown().await.unwrap();
+        assert_eq!(in_flight.states(), [(h.id, true)], "until saved");
+        agent.on_saved().await.unwrap();
+        assert!(in_flight.states().is_empty());
+    }
+
     /// An unreadable model-consent ledger might hide a trial under way:
     /// the role offer waits.
     #[tokio::test]
@@ -6328,8 +6601,13 @@ mod tests {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(5);
-        let exit = crate::signals::install(stop.clone(), std::time::Duration::from_secs(deadline))
-            .unwrap();
+        let exit = crate::signals::install(
+            stop.clone(),
+            std::time::Duration::from_secs(deadline),
+            crate::signals::InFlight::default(),
+            crate::signals::DEFAULT_CLOSING,
+        )
+        .unwrap();
         let report = tokio::select! {
             report = reactor.run() => report.unwrap(),
             code = exit.wait() => {

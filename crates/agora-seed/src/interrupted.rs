@@ -135,6 +135,15 @@ fn failed(session: &JournalSession, ended: &SessionEnded) -> String {
             Some(during.as_str()),
         ),
         SessionFailure::Error => ("a technical error stopped it".to_string(), None),
+        // Written by the runner as a stop's bound passed (0.193.1)
+        SessionFailure::Cut { during } => (
+            format!(
+                "its runner was stopping, and cut it short during {} when the stop's \
+                 time ran out",
+                place(during, None)
+            ),
+            Some(during.as_str()),
+        ),
     };
     let memory = match during {
         Some(d) if before_memory(d) => " Your memory wasn't updated from that session.",
