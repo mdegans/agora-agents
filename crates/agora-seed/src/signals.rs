@@ -45,10 +45,10 @@
 //! ended, or is gone because its save committed), so its next session's
 //! opening says it was cut short and what that means for its memory
 //! ([`crate::interrupted`]). When everything waited for settled with
-//! nothing to cut, the run's own end gets [`END_OF_RUN`] more, then the
-//! runner exits all the same (`stop_end_of_run_overran`). The units'
-//! `TimeoutStopSec` sits above the deadline, the bound and that
-//! (`stop_bounds`, logged at start).
+//! nothing to cut, the runner forces no exit: the run's own end (the
+//! saves' retries, the rescue writes, the drain) is bounded by the units'
+//! `TimeoutStopSec` alone, as before. That sits above the deadline plus
+//! the bound (`stop_bounds`, logged at start).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -258,9 +258,8 @@ async fn record_cut(cut: &[Cut], deadline: Duration) {
                 agent_id = %c.id,
                 path = %path.display(),
                 error = %e,
-                "the cut couldn't be written to the session's journal; its next session is told \
-                 only that it ended without a record of how (or, if it wrote something, that it \
-                 was interrupted)"
+                "the cut couldn't be written to the session's journal; its next session says \
+                 it was interrupted only if it wrote something"
             );
         }
     }
@@ -386,7 +385,11 @@ impl Exit {
 /// more time than before. `Some(DEADLINE_EXIT)` once it has cut (logged,
 /// and journaled); `None` if every session settled first, the run ending
 /// by itself
-async fn after_deadline(in_flight: InFlight, deadline: Duration, closing_bound: Duration) -> i32 {
+async fn after_deadline(
+    in_flight: InFlight,
+    deadline: Duration,
+    closing_bound: Duration,
+) -> Option<i32> {
     tokio::time::sleep(deadline).await;
     if let Some(wait) = in_flight.wait_at_deadline(Instant::now(), closing_bound) {
         tracing::warn!(
@@ -406,29 +409,16 @@ async fn after_deadline(in_flight: InFlight, deadline: Duration, closing_bound: 
                 }
             } => {}
         }
+        // Every session settled: the run's own end (the saves' retries,
+        // the rescue writes, the drain) is left to the unit's
+        // `TimeoutStopSec`, as before 0.193.1, and never cut here
         if in_flight.cut().is_empty() {
-            // Every session settled: what's left is the run's own end
-            // (the end-of-run save retries, the log), given a short bound
-            // of its own and no more, as the deadline was before
-            tokio::time::sleep(END_OF_RUN).await;
-            tracing::error!(
-                event_type = "stop_end_of_run_overran",
-                end_of_run_secs = END_OF_RUN.as_secs(),
-                exit_code = DEADLINE_EXIT,
-                "every session settled, but the run's end took longer than its bound; \
-                 exiting now"
-            );
-            return DEADLINE_EXIT;
+            return None;
         }
     }
     record_cut(&in_flight.cut(), deadline).await;
-    DEADLINE_EXIT
+    Some(DEADLINE_EXIT)
 }
-
-/// How long the run's own end (after every session settled) may take once
-/// a stop's deadline was extended for a closing session. The units'
-/// `TimeoutStopSec` sits above the deadline, the closing bound and this
-pub const END_OF_RUN: Duration = Duration::from_secs(2 * 60);
 
 /// Answer `SIGINT` and `SIGTERM` from now on by raising `stop` (see the
 /// [module docs](self)), with `deadline` for a `SIGTERM` stop, moved for
@@ -444,10 +434,10 @@ pub fn install(
     let mut term = signal(SignalKind::terminate())?;
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
-        // The end-turn stop's deadline, running once one is asked for: the
-        // code to exit with when it passes
+        // The end-turn stop's deadline, running once one is asked for:
+        // `Some(code)` to exit with, `None` when every session settled
         let mut deadline_run: Option<
-            std::pin::Pin<Box<dyn std::future::Future<Output = i32> + Send>>,
+            std::pin::Pin<Box<dyn std::future::Future<Output = Option<i32>> + Send>>,
         > = None;
         let mut deadline_asked = false;
         let code = loop {
@@ -457,7 +447,12 @@ pub fn install(
                 code = async { deadline_run.as_mut().expect("guarded").await },
                     if deadline_run.is_some() =>
                 {
-                    break code;
+                    deadline_run = None;
+                    match code {
+                        Some(code) => break code,
+                        // Nothing left to cut: signals still answered
+                        None => continue,
+                    }
                 }
             };
             match on_signal(stop.level(), received) {
@@ -605,7 +600,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1200)).await;
         in_flight.closing(ada);
         let code = task.await.unwrap();
-        assert_eq!(code, DEADLINE_EXIT);
+        assert_eq!(code, Some(DEADLINE_EXIT));
         let took = start.elapsed();
         assert!(
             took >= Duration::from_secs(1200 + 1800) && took < Duration::from_secs(1200 + 1800 + 5),
@@ -627,8 +622,8 @@ mod tests {
             );
         }
         // Waited for, and settled first: the wait ends early, and with no
-        // session left nothing is cut; the run's end then has
-        // `END_OF_RUN`, no more
+        // session left, nothing is cut and no exit is forced: the run's own
+        // end (its saves' retries, the rescue writes) is never cut here
         let in_flight = InFlight::default();
         in_flight.begin(bea, "bea", None);
         let start = Instant::now();
@@ -637,13 +632,8 @@ mod tests {
         in_flight.closing(bea);
         tokio::time::sleep(Duration::from_secs(1800)).await;
         in_flight.end(bea);
-        let settled = start.elapsed();
-        assert_eq!(task.await.unwrap(), DEADLINE_EXIT);
-        let took = start.elapsed() - settled;
-        assert!(
-            took >= END_OF_RUN && took < END_OF_RUN + Duration::from_secs(5),
-            "{took:?}"
-        );
+        assert_eq!(task.await.unwrap(), None);
+        assert!(start.elapsed() < Duration::from_secs(1905));
     }
 
     /// A session whose save committed has its journal cleared: a cut
@@ -779,7 +769,7 @@ mod tests {
             },
             "one cut, not two"
         );
-        let notice = crate::interrupted::notice(&read, None).unwrap();
+        let notice = crate::interrupted::notice(&read).unwrap();
         assert!(
             notice.contains(
                 "ended early: its runner was stopping, and cut it short during your memory \

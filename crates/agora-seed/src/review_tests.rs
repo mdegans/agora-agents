@@ -200,7 +200,7 @@ async fn a_fleet_with_journalled_keyless_and_unloadable_agents_enrols_and_starts
     for (id, before) in &journalled {
         let journal = FsStorage::new(&state_dir).journal(*id);
         assert_eq!(&std::fs::read(journal.path()).unwrap(), before);
-        assert!(interrupted::notice(&journal.read().await.unwrap(), None).is_some());
+        assert!(interrupted::notice(&journal.read().await.unwrap()).is_some());
     }
 
     // Repaired (the keys put back), a rerun chains them; the unloadable

@@ -20,8 +20,7 @@ TimeoutStartSec=20h
 # each session after its turn (a batch round on Haiku), within the runner's
 # 30 min deadline (past it, 124: a failure, mailed), and a session in its
 # closing memory rewrite up to 30 min from the rewrite's start
-# (--stop-closing-secs), and the run's end 2 min after; TimeoutStopSec sits above the
-# three (62 min). A slow batch round can run past the deadline. A reboot during the run
+# (--stop-closing-secs); TimeoutStopSec sits above the two. A slow batch round can run past the deadline. A reboot during the run
 # cuts it (the user manager gets 5 s): an agent whose cut session wrote
 # something is told next session, and the timer, having fired, does not
 # run the day again. Agents whose sessions had not started wait for

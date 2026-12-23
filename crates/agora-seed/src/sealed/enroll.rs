@@ -2878,7 +2878,7 @@ pub(crate) mod tests {
         // The journal as it was: the next session's notice is still due
         let journal = FsStorage::new(root.join("state")).journal(id);
         assert_eq!(std::fs::read(journal.path()).unwrap(), before);
-        let notice = crate::interrupted::notice(&journal.read().await.unwrap(), None).unwrap();
+        let notice = crate::interrupted::notice(&journal.read().await.unwrap()).unwrap();
         assert!(
             notice.starts_with(crate::interrupted::NOTICE_PREFIX),
             "{notice}"

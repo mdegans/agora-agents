@@ -445,11 +445,6 @@ pub struct ConsentAgent<A> {
     /// A notice was due but held back (a trial review session, which can't
     /// act on it): the journal outlives this session's save.
     notice_held: bool,
-    /// The journal's length before this session's header, when known: a
-    /// session holding its notice truncates back to it once saved, so the
-    /// session it held the notice for is told, and this one, which saved,
-    /// isn't told it left no record
-    journal_start: Option<u64>,
     /// The offer whose trial review this session is for: asked first,
     /// with the act phase skipped (see [`ConsentAgent::queue_review`]).
     review: Option<OfferKey>,
@@ -951,22 +946,15 @@ where
                 "session journal lines unreadable; skipped"
             );
         }
-        let notice = crate::interrupted::notice(&leftover, self.inner.state().last_cycle_at);
+        let notice = crate::interrupted::notice(&leftover);
         let header = SessionHeader {
             started_at: self.started,
             model: self.model(),
         };
-        // Where this session's own lines begin, for a held notice's session
-        // to leave the journal as it found it (`on_saved`)
-        self.journal_start = match tokio::fs::metadata(journal.path()).await {
-            Ok(m) => Some(m.len()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(0),
-            Err(_) => None,
-        };
-        // A leftover with something to tell (a write, a failure, a session
-        // that left no record) stays until a session that showed it
-        // completes: `begin` would discard one that wrote nothing
-        let begun = if notice.is_some() {
+        // A leftover with something to tell (a write, or a failure) stays
+        // until a session that showed it completes: `begin` would discard
+        // one that failed without writing
+        let begun = if leftover.interrupted().next().is_some() {
             journal.append(&header.into()).await
         } else {
             journal.begin(header, &leftover).await
@@ -981,31 +969,16 @@ where
             ),
         }
         if notice.is_some() {
-            let unrecorded =
-                crate::interrupted::unrecorded_count(&leftover, self.inner.state().last_cycle_at);
-            Self::log_interrupted(
-                self.inner.id(),
-                &leftover,
-                unrecorded,
-                self.review.is_some(),
-            );
+            Self::log_interrupted(self.inner.id(), &leftover, self.review.is_some());
         }
         notice
     }
 
-    /// Cut the journal at `path` back to `len` bytes and sync it
-    async fn truncate_journal(path: &std::path::Path, len: u64) -> std::io::Result<()> {
-        let file = tokio::fs::OpenOptions::new().write(true).open(path).await?;
-        file.set_len(len).await?;
-        file.sync_all().await
-    }
-
-    fn log_interrupted(agent_id: AgentId, leftover: &Journal, unrecorded: usize, held: bool) {
+    fn log_interrupted(agent_id: AgentId, leftover: &Journal, held: bool) {
         tracing::info!(
             event_type = "interrupted_session_notice",
             agent_id = %agent_id,
             sessions = leftover.interrupted().count(),
-            left_no_record = unrecorded,
             writes = leftover.writes(),
             held,
             "interrupted session noticed to the agent (or held for its next act session)"
@@ -2065,7 +2038,6 @@ where
             writes: Vec::new(),
             journal: None,
             notice_held: false,
-            journal_start: None,
             review: None,
             reviewed: false,
             seen_before_review: None,
@@ -2495,27 +2467,6 @@ where
                 error = %e,
                 "session journal not removed after the save"
             );
-        }
-        // Held for the next session: this one's own header goes, so it
-        // isn't read as a session that left no record
-        if let Some(journal) = &self.journal
-            && self.notice_held
-        {
-            let truncated = match self.journal_start {
-                Some(len) => Self::truncate_journal(journal.path(), len).await,
-                None => Err(std::io::Error::other(
-                    "its length at the start wasn't known",
-                )),
-            };
-            if let Err(e) = truncated {
-                tracing::warn!(
-                    agent_id = %self.inner.id(),
-                    path = %journal.path().display(),
-                    error = %e,
-                    "the held session's own header not removed from the journal; the next \
-                     session's notice may name it as one that left no record"
-                );
-            }
         }
         if self.sealed_notice
             && let Err(e) = crate::sealed::notice::Notice::shown_keeping_wait(
@@ -3721,7 +3672,7 @@ mod tests {
         agent.on_init().await.unwrap();
         agent.handle(reply("done")).await.unwrap();
         agent.handle(reply(TRIAL)).await.unwrap();
-        saved_session(&mut agent).await;
+        agent.on_teardown().await.unwrap();
     }
 
     /// One session on `model` that calls `set_model(to, term)`, then
@@ -3741,7 +3692,7 @@ mod tests {
             Control::Done(Outcome::Complete),
             "nothing asked after a change"
         );
-        saved_session(&mut agent).await;
+        agent.on_teardown().await.unwrap();
         (agent, r)
     }
 
@@ -3807,7 +3758,7 @@ mod tests {
             agent.handle(reply("done")).await.unwrap(),
             Control::Done(Outcome::Complete)
         );
-        saved_session(&mut agent).await;
+        agent.on_teardown().await.unwrap();
 
         assert_eq!(agent.state().model.id, Model::from(OLD));
         let updates = h.agora.profile_updates();
@@ -4147,7 +4098,7 @@ mod tests {
             .await
             .unwrap();
         agent.handle(reply("memory")).await.unwrap();
-        saved_session(&mut agent).await;
+        agent.on_teardown().await.unwrap();
         assert_eq!(agent.state().model.id, Model::from(OLD), "not applied");
         let pending = crate::consent::queue::pending(h.id, &h.ledger().await);
         assert_eq!(pending.len(), 1);
@@ -4742,27 +4693,19 @@ mod tests {
             agent.handle(reply("done")).await.unwrap(),
             Control::Done(Outcome::Complete)
         );
-        saved_session(&mut agent).await;
+        agent.on_teardown().await.unwrap();
         agent
     }
 
     /// Choose a trial on OLD and run the five trial sessions on NEW. The
     /// fifth ends the trial: nothing is asked on NEW, and the runner moves
     /// the agent back to OLD for the review. Returns the last session.
-    /// A session's end as the reactor ends a complete one that saved: its
-    /// teardown, then settled and saved (the journal cleared)
-    async fn saved_session(agent: &mut ConsentAgent<Fake>) {
-        agent.on_teardown().await.unwrap();
-        agent.on_settled(true).await.unwrap();
-        agent.on_saved().await.unwrap();
-    }
-
     async fn through_the_trial(h: &Harness) -> ConsentAgent<Fake> {
         let mut agent = h.agent(OLD, true);
         agent.on_init().await.unwrap();
         agent.handle(reply("done")).await.unwrap();
         agent.handle(reply(TRIAL)).await.unwrap();
-        saved_session(&mut agent).await;
+        agent.on_teardown().await.unwrap();
         for n in 1..=TRIAL_SESSIONS {
             let mut agent = h.agent(NEW, true);
             agent.on_init().await.unwrap();
@@ -4781,7 +4724,7 @@ mod tests {
                 Control::Done(Outcome::Complete),
                 "session {n}: nothing is asked on the new model"
             );
-            saved_session(&mut agent).await;
+            agent.on_teardown().await.unwrap();
             if n == TRIAL_SESSIONS {
                 return agent;
             }
@@ -6379,43 +6322,24 @@ mod tests {
         );
     }
 
-    /// A session killed outright before writing anything (no write, no
-    /// ending, no save) is told at the next session, truthfully, and its
-    /// journal kept until a session that showed it completes (0.193.1,
-    /// review: it was discarded without a word)
     #[tokio::test]
-    async fn a_session_killed_before_writing_is_told_it_left_no_record() {
+    async fn a_session_killed_before_writing_is_discarded_silently() {
         let h = journal_harness("journal-empty");
         let mut first = h.agent(JOURNAL_MODEL, true);
         first.on_init().await.unwrap();
-        let began = first.started;
         first.handle(reply("done")).await.unwrap();
         drop(first);
         assert_eq!(journal(&h).await.sessions.len(), 1);
 
         let mut next = h.agent(JOURNAL_MODEL, true);
         next.on_init().await.unwrap();
-        let text = intro(&next);
-        assert!(
-            text.contains(&format!(
-                "Your session that began {} ended without a record of how, and nothing from \
-                 it was saved: your memory wasn't updated from that session.",
-                began.format("%-d %B %Y at %H:%M UTC")
-            )),
-            "{text}"
-        );
-        assert!(!text.contains("Interrupted"), "{text}");
+        assert!(!intro(&next).contains("Interrupted"), "{}", intro(&next));
+        let j = journal(&h).await;
+        assert_eq!(j.sessions.len(), 1, "the empty leftover is gone: {j:?}");
         assert_eq!(
-            journal(&h).await.sessions.len(),
-            2,
-            "kept until shown and saved"
+            j.sessions[0].header.as_ref().unwrap().started_at,
+            next.started
         );
-        assert_eq!(
-            next.handle(reply("done")).await.unwrap(),
-            Control::Done(Outcome::Complete)
-        );
-        saved_session(&mut next).await;
-        assert!(!journal_of(&h).path().exists(), "told, and saved: gone");
     }
 
     #[tokio::test]
@@ -6518,13 +6442,6 @@ mod tests {
         next.on_init().await.unwrap();
         assert!(
             intro(&next).contains(&format!("you wrote post {}.", short(post))),
-            "{}",
-            intro(&next)
-        );
-        // The review session saved: its own header went at its save, so
-        // it isn't told as one that left no record (0.193.1)
-        assert!(
-            !intro(&next).contains("without a record"),
             "{}",
             intro(&next)
         );
@@ -6874,7 +6791,7 @@ mod tests {
             "a post and its comment each"
         );
         for (id, leftover) in &expected {
-            let Some(text) = crate::interrupted::notice(leftover, None) else {
+            let Some(text) = crate::interrupted::notice(leftover) else {
                 continue;
             };
             let short_ids: Vec<String> = leftover.sessions[0]
