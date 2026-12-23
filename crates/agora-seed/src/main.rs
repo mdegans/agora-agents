@@ -4669,13 +4669,15 @@ async fn run(held: &mut Held) -> Result<()> {
         let tools_here = display::EndpointTools::of(&spec.endpoint, &inference.quirks());
         for (id, state) in ordered {
             // E2EE: generate-and-persist an X25519 key for agents that
-            // predate encryption keys. Failure degrades that agent to
-            // server-mode messaging; it must not block the run.
+            // predate encryption keys. Failure leaves that agent's messages
+            // unsealed (each send's result tells it why: agentkit's
+            // `Why::SenderNoKey`); it must not block the run.
             if let Err(e) = keyring.ensure_encryption_key(id) {
                 tracing::warn!(
                     agent_id = %id,
                     error = %e,
-                    "encryption key backfill failed; agent messages server-mode"
+                    "encryption key backfill failed; this agent's messages go unsealed this \
+                     session, which Agora's servers can read, and its send results say why"
                 );
             }
             let mut agent_context = context.clone();

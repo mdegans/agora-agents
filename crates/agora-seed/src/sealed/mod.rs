@@ -166,6 +166,74 @@ pub fn uploads(agent_dir: &Path, keys: &KeyStore, id: AgentId) -> bool {
         && uploading::is_uploading(agent_dir, keys, id)
 }
 
+/// Whether the agent's chain is uploaded, for what the agent is told: as
+/// [`uploads`] reads it, but a marker or stop that can't be read is
+/// [`UploadState::Unknown`] (logged), never "doesn't upload". The guard
+/// reads [`uploads`], which fails closed; words must not (review of
+/// agentkit 0.192.0: an unreadable stop file read as "your runner doesn't
+/// back it up").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadState {
+    Uploads,
+    DoesNot,
+    Unknown,
+}
+
+impl UploadState {
+    /// `Some(uploads)`, or `None` when it couldn't be told
+    pub fn known(self) -> Option<bool> {
+        match self {
+            Self::Uploads => Some(true),
+            Self::DoesNot => Some(false),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// [`UploadState`] of `id`: a stop in either copy, or no uploading marker,
+/// is "doesn't upload"; else anything unreadable is unknown.
+pub fn upload_state(agent_dir: &Path, keys: &KeyStore, id: AgentId) -> UploadState {
+    let unknown = |part: &'static str, error: &dyn std::fmt::Display| {
+        tracing::warn!(
+            event_type = "sealed_state_upload_state_unknown",
+            agent_id = %id,
+            part,
+            error = %error,
+            "whether the agent uploads couldn't be told; the memory log says nothing of it"
+        );
+    };
+    let mut doubt = false;
+    match stop::stopped(agent_dir) {
+        Ok(true) => return UploadState::DoesNot,
+        Ok(false) => {}
+        Err(e) => {
+            unknown("stopped", &e);
+            doubt = true;
+        }
+    }
+    match stop::durable(keys, id) {
+        Ok(Some(_)) => return UploadState::DoesNot,
+        Ok(None) => {}
+        Err(e) => {
+            unknown("stopped_durable", &e);
+            doubt = true;
+        }
+    }
+    match uploading::state(agent_dir, keys, id) {
+        uploading::Marker::Absent => UploadState::DoesNot,
+        uploading::Marker::Uploading(_) if !doubt => UploadState::Uploads,
+        uploading::Marker::Uploading(_) => UploadState::Unknown,
+        uploading::Marker::Contradictory(why) => {
+            unknown("uploading", &why);
+            UploadState::Unknown
+        }
+        uploading::Marker::Unreadable(e) => {
+            unknown("uploading", &e);
+            UploadState::Unknown
+        }
+    }
+}
+
 /// The runner's say on who uploads ([`uploads`]), with the keys in its
 /// own secrets tree. Who is chained is `sealed/chained`'s alone.
 #[derive(Debug, Clone)]
