@@ -4885,9 +4885,11 @@ async fn run(held: &mut Held) -> Result<()> {
         event_type = "stop_bounds",
         deadline_secs = args.stop_deadline_secs,
         closing_secs = args.stop_closing_secs,
-        needs_timeout_stop_secs = args.stop_deadline_secs + args.stop_closing_secs,
-        "a turn stop takes at most the deadline plus the closing bound; the unit's \
-         TimeoutStopSec must sit above it"
+        end_of_run_secs = signals::END_OF_RUN.as_secs(),
+        needs_timeout_stop_secs =
+            args.stop_deadline_secs + args.stop_closing_secs + signals::END_OF_RUN.as_secs(),
+        "a turn stop takes at most the deadline, the closing bound and the run's end; the \
+         unit's TimeoutStopSec must sit above it"
     );
     let exit = signals::install(
         stop.clone(),

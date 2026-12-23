@@ -39,11 +39,15 @@
 //! (`stop_deadline_extended`). A session still acting is not waited for,
 //! and one that begins closing during the wait doesn't move it: the cut
 //! comes when those waited for are settled, or at the wait's end. A cut is
-//! logged with who was cut in which part (`stop_deadline_passed`), and
-//! each session cut gets a `cut` line in its journal (unless its journal
-//! already says how it ended), so its next session's opening says it was
-//! cut short and what that means for its memory ([`crate::interrupted`]).
-//! The units' `TimeoutStopSec` sits above the deadline plus the bound
+//! logged with who was cut in which part (`stop_deadline_passed`: acting,
+//! a trial review, the rewrite, the save), and each session cut gets a
+//! `cut` line in its journal (unless its journal already says how it
+//! ended, or is gone because its save committed), so its next session's
+//! opening says it was cut short and what that means for its memory
+//! ([`crate::interrupted`]). When everything waited for settled with
+//! nothing to cut, the run's own end gets [`END_OF_RUN`] more, then the
+//! runner exits all the same (`stop_end_of_run_overran`). The units'
+//! `TimeoutStopSec` sits above the deadline, the bound and that
 //! (`stop_bounds`, logged at start).
 
 use std::collections::BTreeMap;
@@ -82,15 +86,20 @@ struct InFlightSession {
     closing_since: Option<Instant>,
     /// Its rewrite was taken: what remains is the save
     saving: bool,
+    /// A trial review session: its review's answer is recorded only at
+    /// teardown, so a cut before the save loses it with the memory update
+    review: bool,
 }
 
 impl InFlightSession {
-    /// What a cut would cut: acting, the rewrite, or the save after it
+    /// What a cut would cut: acting, the trial review (its rewrite
+    /// included), the rewrite, or the save after it
     fn part(&self) -> &'static str {
-        match (self.closing_since, self.saving) {
-            (_, true) => "saving",
-            (Some(_), false) => "memory",
-            (None, false) => "acting",
+        match (self.closing_since, self.saving, self.review) {
+            (_, true, _) => "saving",
+            (_, false, true) => "review",
+            (Some(_), false, false) => "memory",
+            (None, false, false) => "acting",
         }
     }
 }
@@ -111,8 +120,16 @@ impl InFlight {
                 journal,
                 closing_since: None,
                 saving: false,
+                review: false,
             },
         );
+    }
+
+    /// It is a trial review session
+    pub fn reviewing(&self, id: AgentId) {
+        if let Some(s) = self.lock().get_mut(&id) {
+            s.review = true;
+        }
     }
 
     /// Its closing memory rewrite began (the first call counts)
@@ -227,6 +244,7 @@ async fn record_cut(cut: &[Cut], deadline: Duration) {
         exit_code = DEADLINE_EXIT,
         cut_acting = ?names("acting"),
         cut_closing = ?names("memory"),
+        cut_review = ?names("review"),
         cut_saving = ?names("saving"),
         "the stop took too long; exiting now, cutting the sessions in flight"
     );
@@ -240,22 +258,26 @@ async fn record_cut(cut: &[Cut], deadline: Duration) {
                 agent_id = %c.id,
                 path = %path.display(),
                 error = %e,
-                "the cut couldn't be written to the session's journal; its next session says \
-                 it was interrupted only if it wrote something"
+                "the cut couldn't be written to the session's journal; its next session is told \
+                 only that it ended without a record of how (or, if it wrote something, that it \
+                 was interrupted)"
             );
         }
     }
 }
 
 /// Append the `cut` line to the journal at `path`, unless the session's
-/// part already has an `ended` line. One `write` of the whole line, a
+/// part already has an `ended` line, or the journal has no session open
+/// (none begun, or cleared by a save that committed: never created here,
+/// so a session that saved is never told it may not have). One `write` of
+/// the whole line, a
 /// newline before it: the session may be appending at the same moment, and
 /// this can't glue onto its line, nor be split (an append-mode write of a
 /// few hundred bytes is one write). Blank lines are skipped when read
 async fn append_cut(path: &std::path::Path, during: &str) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let journal = SessionJournal::new(path).read().await?;
-    if journal.sessions.last().is_some_and(|s| s.ended.is_some()) {
+    if journal.sessions.last().is_none_or(|s| s.ended.is_some()) {
         return Ok(());
     }
     let line = JournalLine::Ended(SessionEnded {
@@ -268,11 +290,12 @@ async fn append_cut(path: &std::path::Path, during: &str) -> std::io::Result<()>
     let mut bytes = vec![b'\n'];
     bytes.extend(serde_json::to_vec(&line)?);
     bytes.push(b'\n');
-    let mut file = tokio::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(path)
-        .await?;
+    // Not created: cleared between the read and here, the session saved
+    let mut file = match tokio::fs::OpenOptions::new().append(true).open(path).await {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
     file.write_all(&bytes).await?;
     file.sync_data().await
 }
@@ -363,11 +386,7 @@ impl Exit {
 /// more time than before. `Some(DEADLINE_EXIT)` once it has cut (logged,
 /// and journaled); `None` if every session settled first, the run ending
 /// by itself
-async fn after_deadline(
-    in_flight: InFlight,
-    deadline: Duration,
-    closing_bound: Duration,
-) -> Option<i32> {
+async fn after_deadline(in_flight: InFlight, deadline: Duration, closing_bound: Duration) -> i32 {
     tokio::time::sleep(deadline).await;
     if let Some(wait) = in_flight.wait_at_deadline(Instant::now(), closing_bound) {
         tracing::warn!(
@@ -388,12 +407,28 @@ async fn after_deadline(
             } => {}
         }
         if in_flight.cut().is_empty() {
-            return None;
+            // Every session settled: what's left is the run's own end
+            // (the end-of-run save retries, the log), given a short bound
+            // of its own and no more, as the deadline was before
+            tokio::time::sleep(END_OF_RUN).await;
+            tracing::error!(
+                event_type = "stop_end_of_run_overran",
+                end_of_run_secs = END_OF_RUN.as_secs(),
+                exit_code = DEADLINE_EXIT,
+                "every session settled, but the run's end took longer than its bound; \
+                 exiting now"
+            );
+            return DEADLINE_EXIT;
         }
     }
     record_cut(&in_flight.cut(), deadline).await;
-    Some(DEADLINE_EXIT)
+    DEADLINE_EXIT
 }
+
+/// How long the run's own end (after every session settled) may take once
+/// a stop's deadline was extended for a closing session. The units'
+/// `TimeoutStopSec` sits above the deadline, the closing bound and this
+pub const END_OF_RUN: Duration = Duration::from_secs(2 * 60);
 
 /// Answer `SIGINT` and `SIGTERM` from now on by raising `stop` (see the
 /// [module docs](self)), with `deadline` for a `SIGTERM` stop, moved for
@@ -409,10 +444,10 @@ pub fn install(
     let mut term = signal(SignalKind::terminate())?;
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
-        // The end-turn stop's deadline, running once one is asked for:
-        // `Some(code)` to exit with, `None` when every session settled
+        // The end-turn stop's deadline, running once one is asked for: the
+        // code to exit with when it passes
         let mut deadline_run: Option<
-            std::pin::Pin<Box<dyn std::future::Future<Output = Option<i32>> + Send>>,
+            std::pin::Pin<Box<dyn std::future::Future<Output = i32> + Send>>,
         > = None;
         let mut deadline_asked = false;
         let code = loop {
@@ -422,11 +457,7 @@ pub fn install(
                 code = async { deadline_run.as_mut().expect("guarded").await },
                     if deadline_run.is_some() =>
                 {
-                    deadline_run = None;
-                    match code {
-                        Some(code) => break code,
-                        None => continue,
-                    }
+                    break code;
                 }
             };
             match on_signal(stop.level(), received) {
@@ -495,7 +526,9 @@ mod tests {
             .wait_at_deadline(since + Duration::from_secs(60), bound)
             .unwrap();
         assert!(wait.until <= since + bound && wait.until + Duration::from_secs(1) > since + bound);
-        assert_eq!(wait.names, ["bea", "cyd"]);
+        let mut names = wait.names.clone();
+        names.sort();
+        assert_eq!(names, ["bea", "cyd"]);
         assert!(!wait.ids.contains(&acting), "acting is not waited for");
         let parts: Vec<_> = in_flight
             .cut()
@@ -505,6 +538,25 @@ mod tests {
         assert_eq!(parts.iter().find(|(n, _)| n == "ada").unwrap().1, "acting");
         assert_eq!(parts.iter().find(|(n, _)| n == "bea").unwrap().1, "memory");
         assert_eq!(parts.iter().find(|(n, _)| n == "cyd").unwrap().1, "saving");
+        // A trial review session is cut in its review, its rewrite
+        // included, until the rewrite is taken (0.193.1, review)
+        let review = AgentId::new();
+        in_flight.begin(review, "dee", None);
+        in_flight.reviewing(review);
+        let part = |in_flight: &InFlight| {
+            in_flight
+                .cut()
+                .into_iter()
+                .find(|c| c.id == review)
+                .unwrap()
+                .during
+        };
+        assert_eq!(part(&in_flight), "review");
+        in_flight.closing(review);
+        assert_eq!(part(&in_flight), "review");
+        in_flight.saving(review);
+        assert_eq!(part(&in_flight), "saving");
+        in_flight.end(review);
         // Past every bound: nothing to wait for
         assert_eq!(
             in_flight.wait_at_deadline(since + bound + Duration::from_secs(1), bound),
@@ -528,6 +580,17 @@ mod tests {
             SessionJournal::in_dir(d)
         };
         let (ja, jb) = (journal("ada"), journal("bea"));
+        for j in [&ja, &jb] {
+            j.begin(
+                agora_agentkit::reactor::journal::SessionHeader {
+                    started_at: chrono::Utc::now(),
+                    model: misanthropic::model::Model::from("m".to_string()),
+                },
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        }
         let (deadline, bound) = (Duration::from_secs(1800), Duration::from_secs(1800));
         let in_flight = InFlight::default();
         let (ada, bea) = (AgentId::new(), AgentId::new());
@@ -542,7 +605,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1200)).await;
         in_flight.closing(ada);
         let code = task.await.unwrap();
-        assert_eq!(code, Some(DEADLINE_EXIT));
+        assert_eq!(code, DEADLINE_EXIT);
         let took = start.elapsed();
         assert!(
             took >= Duration::from_secs(1200 + 1800) && took < Duration::from_secs(1200 + 1800 + 5),
@@ -564,7 +627,8 @@ mod tests {
             );
         }
         // Waited for, and settled first: the wait ends early, and with no
-        // session left, nothing is cut
+        // session left nothing is cut; the run's end then has
+        // `END_OF_RUN`, no more
         let in_flight = InFlight::default();
         in_flight.begin(bea, "bea", None);
         let start = Instant::now();
@@ -573,8 +637,46 @@ mod tests {
         in_flight.closing(bea);
         tokio::time::sleep(Duration::from_secs(1800)).await;
         in_flight.end(bea);
-        assert_eq!(task.await.unwrap(), None);
-        assert!(start.elapsed() < Duration::from_secs(1905));
+        let settled = start.elapsed();
+        assert_eq!(task.await.unwrap(), DEADLINE_EXIT);
+        let took = start.elapsed() - settled;
+        assert!(
+            took >= END_OF_RUN && took < END_OF_RUN + Duration::from_secs(5),
+            "{took:?}"
+        );
+    }
+
+    /// A session whose save committed has its journal cleared: a cut
+    /// written then (the stop's deadline passing between the save and the
+    /// session leaving the registry, review of 0.193.1) writes nothing and
+    /// creates no journal, nor does one for a journal never begun, so no
+    /// session that saved is told it may not have
+    #[tokio::test]
+    async fn a_cut_after_the_save_writes_nothing() {
+        let dir = crate::sealed::TestDir::new("signals-saved");
+        std::fs::create_dir_all(dir.join("agent")).unwrap();
+        let journal = SessionJournal::in_dir(dir.join("agent"));
+        // Never begun: no file
+        append_cut(journal.path(), "saving").await.unwrap();
+        assert!(!journal.path().exists(), "never created");
+        // Begun, then cleared by the save
+        journal
+            .begin(
+                agora_agentkit::reactor::journal::SessionHeader {
+                    started_at: chrono::Utc::now(),
+                    model: misanthropic::model::Model::from("m".to_string()),
+                },
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        journal.clear().await.unwrap();
+        append_cut(journal.path(), "saving").await.unwrap();
+        assert!(!journal.path().exists(), "not re-created");
+        // A file with no session in it: nothing to cut
+        std::fs::write(journal.path(), "\n").unwrap();
+        append_cut(journal.path(), "memory").await.unwrap();
+        assert_eq!(std::fs::read_to_string(journal.path()).unwrap(), "\n");
     }
 
     /// A session that ended with its own failure line keeps it: a cut
@@ -677,7 +779,7 @@ mod tests {
             },
             "one cut, not two"
         );
-        let notice = crate::interrupted::notice(&read).unwrap();
+        let notice = crate::interrupted::notice(&read, None).unwrap();
         assert!(
             notice.contains(
                 "ended early: its runner was stopping, and cut it short during your memory \

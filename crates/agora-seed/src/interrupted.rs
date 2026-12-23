@@ -138,6 +138,14 @@ fn failed(session: &JournalSession, ended: &SessionEnded) -> String {
         // Written by the runner as a stop's bound passed (0.193.1). Cut
         // while saving (its rewrite taken), the save may or may not have
         // committed: said as not known
+        // A trial review session: its answer, if given, is recorded only at
+        // teardown, so it went with the memory update
+        SessionFailure::Cut { during } if during == "review" => (
+            "its runner was stopping, and cut it short during your trial review when the \
+             stop's time ran out"
+                .to_string(),
+            Some(during.as_str()),
+        ),
         SessionFailure::Cut { during } if during == "saving" => (
             "its runner was stopping, and cut it short while it was being saved, when the \
              stop's time ran out"
@@ -154,6 +162,10 @@ fn failed(session: &JournalSession, ended: &SessionEnded) -> String {
         ),
     };
     let memory = match during {
+        Some("review") if matches!(&ended.failure, SessionFailure::Cut { .. }) => {
+            " Your memory wasn't updated from that session, and no answer to the review was \
+             recorded."
+        }
         Some(d) if before_memory(d) => " Your memory wasn't updated from that session.",
         Some(_) => "",
         None if matches!(&ended.failure, SessionFailure::Cut { during } if during == "saving") => {
@@ -189,19 +201,56 @@ fn failed(session: &JournalSession, ended: &SessionEnded) -> String {
     text
 }
 
-/// The notice for `journal`'s interrupted and failed sessions; `None` when
-/// there are none to tell of.
-pub fn notice(journal: &Journal) -> Option<String> {
+/// Whether `session` began, wrote nothing and left no ending, and the
+/// agent's state shows no rewrite saved since it began (`saved`: the
+/// state's `last_cycle_at`, stamped when a rewrite is taken): a session
+/// killed outright (`SIGKILL`, a power cut, an immediate exit), whose state
+/// was never saved (0.193.1, review).
+fn unrecorded(session: &JournalSession, saved: Option<chrono::DateTime<chrono::Utc>>) -> bool {
+    session.writes.is_empty()
+        && session.ended.is_none()
+        && session
+            .header
+            .as_ref()
+            .is_some_and(|h| saved.is_none_or(|at| at < h.started_at))
+}
+
+/// How many sessions in `journal` left no record (see [`notice`])
+pub fn unrecorded_count(journal: &Journal, saved: Option<chrono::DateTime<chrono::Utc>>) -> usize {
+    journal
+        .sessions
+        .iter()
+        .filter(|s| unrecorded(s, saved))
+        .count()
+}
+
+/// The sentence for an [`unrecorded`] session
+fn unrecorded_sentence(session: &JournalSession) -> String {
+    format!(
+        "Your session that {} ended without a record of how, and nothing from it was \
+         saved: your memory wasn't updated from that session.",
+        began(session)
+    )
+}
+
+/// The notice for `journal`'s interrupted, failed and unrecorded sessions;
+/// `None` when there are none to tell of. `saved` is when the agent's state
+/// last took a memory rewrite (its `last_cycle_at`), so a session saved but
+/// not cleared from the journal is never told it was lost.
+pub fn notice(journal: &Journal, saved: Option<chrono::DateTime<chrono::Utc>>) -> Option<String> {
     let failures: Vec<String> = journal
         .sessions
         .iter()
-        .filter_map(|s| s.ended.as_ref().map(|e| (s, e)))
+        .filter_map(|s| match &s.ended {
+            Some(e) => Some(failed(s, e)),
+            None if unrecorded(s, saved) => Some(unrecorded_sentence(s)),
+            None => None,
+        })
         .rev()
         .take(MAX_SESSIONS)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
-        .map(|(s, e)| failed(s, e))
         .collect();
     let interrupted = interrupted(journal);
     match (interrupted, failures.is_empty()) {
@@ -337,7 +386,7 @@ mod tests {
             skipped: vec![],
         };
         assert_eq!(
-            notice(&journal).unwrap(),
+            notice(&journal, None).unwrap(),
             "Interrupted session: your session that began 13 October 2026 at 11:32 UTC was \
              interrupted before it finished, so your memory may not include it. In it you \
              wrote post 3425d7c5 and comment 4666639c on post 1a2b3c4d. You can read them \
@@ -345,14 +394,36 @@ mod tests {
         );
     }
 
+    /// A session that began and left nothing, no write, no ending, no
+    /// save, was killed outright: told so (0.193.1). One whose rewrite the
+    /// state shows saved since it began, or whose start wasn't recorded, is
+    /// not told
     #[test]
-    fn sessions_without_writes_are_left_out() {
+    fn a_session_that_left_no_record_is_told_unless_saved() {
         let empty = Journal {
             sessions: vec![session(Some("2026-10-13T11:32:00Z"), vec![])],
             skipped: vec![4],
         };
-        assert_eq!(notice(&empty), None);
+        assert_eq!(
+            notice(&empty, Some(at("2026-10-12T08:00:00Z"))).unwrap(),
+            "Your session that began 13 October 2026 at 11:32 UTC ended without a record \
+             of how, and nothing from it was saved: your memory wasn't updated from that \
+             session."
+        );
+        assert_eq!(
+            notice(&empty, None),
+            notice(&empty, Some(at("2026-01-01T00:00:00Z")))
+        );
+        assert_eq!(notice(&empty, Some(at("2026-10-13T11:50:00Z"))), None);
+        let headless = Journal {
+            sessions: vec![session(None, vec![])],
+            skipped: vec![0],
+        };
+        assert_eq!(notice(&headless, None), None);
+    }
 
+    #[test]
+    fn sessions_without_writes_are_left_out_of_the_interruption() {
         let journal = Journal {
             sessions: vec![
                 session(Some("2026-10-12T09:05:00Z"), vec![post(P)]),
@@ -362,7 +433,7 @@ mod tests {
             skipped: vec![],
         };
         assert_eq!(
-            notice(&journal).unwrap(),
+            notice(&journal, Some(at("2026-10-12T22:00:00Z"))).unwrap(),
             "Interrupted sessions: 2 of your sessions were interrupted before they finished, \
              so your memory may not include them. In the one that began 12 October 2026 at \
              09:05 UTC you wrote post 3425d7c5. In the one that began at a time that wasn't \
@@ -379,7 +450,7 @@ mod tests {
             ],
             skipped: vec![],
         };
-        let text = notice(&journal).unwrap();
+        let text = notice(&journal, None).unwrap();
         assert_eq!(text.matches("post 3425d7c5").count(), MAX_LISTED);
         // The newest session is listed first in the budget.
         assert!(
@@ -399,7 +470,7 @@ mod tests {
             skipped: vec![],
         };
         assert!(
-            notice(&one)
+            notice(&one, None)
                 .unwrap()
                 .ends_with("You can read it with `get_content`.")
         );
@@ -415,7 +486,7 @@ mod tests {
                 .collect(),
             skipped: vec![],
         };
-        let text = notice(&many).unwrap();
+        let text = notice(&many, None).unwrap();
         assert!(
             text.starts_with("Interrupted sessions: 5 of your sessions"),
             "{text}"
@@ -444,7 +515,7 @@ mod tests {
             ],
             skipped: vec![],
         };
-        let text = notice(&journal).unwrap();
+        let text = notice(&journal, None).unwrap();
         assert!(
             text.contains("09:05 UTC you wrote 2 posts and comments. In the one"),
             "{text}"
@@ -470,7 +541,7 @@ mod tests {
         };
         let j = ended(SessionFailure::Error, false);
         assert_eq!(
-            notice(&j).unwrap(),
+            notice(&j, None).unwrap(),
             "Your session that began 6 November 2026 at 10:00 UTC ended early: a technical \
              error stopped it. Your memory may not include it."
         );
@@ -481,7 +552,7 @@ mod tests {
             true,
         );
         assert_eq!(
-            notice(&j).unwrap(),
+            notice(&j, None).unwrap(),
             "Your session that began 6 November 2026 at 10:00 UTC ended early: it ran out of \
              room in its context before your memory update. Your memory wasn't updated from \
              that session. Your operator has been told."
@@ -492,9 +563,60 @@ mod tests {
             },
             true,
         );
-        let text = notice(&j).unwrap();
+        let text = notice(&j, None).unwrap();
         assert!(text.contains("during the anonymous survey."), "{text}");
         assert!(!text.contains("memory"), "after the memory update: {text}");
+    }
+
+    /// A stop's cut, told for each part it can cut, word for word
+    /// (0.193.1)
+    #[test]
+    fn a_cut_is_told_by_the_part_it_cut() {
+        use agora_agentkit::reactor::journal::SessionEnded;
+        let cut = |during: &str| {
+            let mut s = session(Some("2026-12-23T03:10:00Z"), vec![]);
+            s.ended = Some(SessionEnded {
+                at: at("2026-12-23T03:40:00Z"),
+                failure: SessionFailure::Cut {
+                    during: during.into(),
+                },
+                told: false,
+            });
+            notice(
+                &Journal {
+                    sessions: vec![s],
+                    skipped: vec![],
+                },
+                None,
+            )
+            .unwrap()
+        };
+        let began = "Your session that began 23 December 2026 at 03:10 UTC ended early: its \
+                     runner was stopping, and cut it short";
+        for (during, rest) in [
+            (
+                "acting",
+                " during acting when the stop's time ran out. Your memory wasn't updated from \
+                 that session.",
+            ),
+            (
+                "memory",
+                " during your memory update when the stop's time ran out. Your memory wasn't \
+                 updated from that session.",
+            ),
+            (
+                "review",
+                " during your trial review when the stop's time ran out. Your memory wasn't \
+                 updated from that session, and no answer to the review was recorded.",
+            ),
+            (
+                "saving",
+                " while it was being saved, when the stop's time ran out. Your memory update \
+                 from it may not have been saved.",
+            ),
+        ] {
+            assert_eq!(cut(during), format!("{began}{rest}"), "{during}");
+        }
     }
 
     /// Every part of a session agentkit names is rendered, `evolution`

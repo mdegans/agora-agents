@@ -25,9 +25,9 @@ RestartSec=300
 # runner's own deadline (--stop-deadline-secs, 30 min) it exits at once
 # instead (124, a failure, so it mails) and the agents are told next session,
 # except that a session in its closing memory rewrite gets up to
-# --stop-closing-secs (30 min) from the rewrite's start. TimeoutStopSec sits
-# above the two together, so systemd never SIGKILLs a session unless the
-# runner hangs.
+# --stop-closing-secs (30 min) from the rewrite's start, and the run's own
+# end then 2 min more. TimeoutStopSec sits above the three together (62 min),
+# so systemd never SIGKILLs a session unless the runner hangs.
 # To stop at a session boundary instead (a drain, SIGINT), use
 # `just runner-stop` / `just runner-restart` in the agora repo.
 # A reboot cuts the sessions in flight all the same: the user manager gets
