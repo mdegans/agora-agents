@@ -384,6 +384,11 @@ pub struct MemoryReader {
     cache: HistoryCache,
     /// `log` said where the sealed versions are, this session.
     told_where: bool,
+    /// The day the sealed history began, once read this session: fixed
+    /// once the chain exists (`chain_began.json` is written once, at
+    /// enrolment, and a genesis never moves), and a chain begun during
+    /// the session would begin at its save, after every `log` of it.
+    began: Option<Option<chrono::NaiveDate>>,
 }
 
 impl std::fmt::Debug for MemoryReader {
@@ -414,7 +419,19 @@ impl MemoryReader {
             current: current.map(|(m, c)| (m, Zeroizing::new(c.to_string()))),
             cache: HistoryCache::default(),
             told_where: false,
+            began: None,
         }
+    }
+
+    /// The day the sealed history began ([`super::check::began_day`]),
+    /// read once a session.
+    async fn began(&mut self) -> Option<chrono::NaiveDate> {
+        if let Some(began) = self.began {
+            return began;
+        }
+        let began = super::check::began_day(&self.agent_dir(), self.id).await;
+        self.began = Some(began);
+        began
     }
 
     fn agent_dir(&self) -> PathBuf {
@@ -465,14 +482,20 @@ impl MemoryReader {
         let current = view.current(current_id, &current);
         let text = match action {
             MemoryAction::Log { before, limit } => {
-                let uploading = super::uploads(&self.agent_dir(), &self.keys, self.id);
-                let began = super::check::began_day(&self.agent_dir(), self.id).await;
+                // Read each call: an operator's stop or a consent answer
+                // can change it while the session runs, from outside it
+                let upload = super::upload_state(&self.agent_dir(), &self.keys, self.id);
+                let uploading = upload == super::UploadState::Uploads;
+                let began = self.began().await;
                 // What each page needs besides the rows: where the sealed
                 // history began (said on every page that lists a version
                 // from before it), and the anchors judged
                 let facts = render::LogFacts {
                     began: view.began_before(began),
-                    anchors: judged.map(|judged| render::AnchorRecord { judged, uploading }),
+                    anchors: judged.map(|judged| render::AnchorRecord {
+                        judged,
+                        uploading: upload.known(),
+                    }),
                 };
                 let mut text = view.log(before.as_ref(), limit, &current, &facts);
                 // Once a session: where the sealed versions are, and when
@@ -570,39 +593,45 @@ async fn anchored(
             return (HashMap::new(), None);
         }
     };
-    let judged = file.checked.iter().map(judged_anchor).collect();
+    let judged: Vec<render::JudgedAnchor> = file.checked.iter().map(judged_anchor).collect();
+    // Every head a proof shows an anchor holds, whatever the finding (a
+    // `Later` or `Older` one holds its head too: review of agentkit
+    // 0.192.0); the first, as the record is oldest first
     let mut out = HashMap::new();
-    for c in file.checked {
-        if let super::inclusion::Finding::Holds { held, .. }
-        | super::inclusion::Finding::HoldsUnchecked { held, .. } = c.finding
-        {
-            out.entry(held.entry_hash).or_insert(c.anc_id);
+    for j in &judged {
+        if let render::AnchorLeaf::Head(head) = &j.leaf {
+            out.entry(*head).or_insert_with(|| j.id.clone());
         }
     }
     (out, Some(judged))
 }
 
-/// One judged anchor as `log` needs it: checked when the runner knows
-/// which of the agent's versions it holds, or that it holds none. Not when
-/// there was no proof to check ([`Finding::Unchecked`]: written before
-/// Agora stored proofs, past what it keeps, inside a compromise window, or
-/// with no record to judge by), nor when the proof didn't check: any
-/// version might be its leaf.
-///
-/// [`Finding::Unchecked`]: super::inclusion::Finding::Unchecked
+/// One judged anchor as `log` needs it: what it is known to hold, by the
+/// table on agentkit's [`render::AnchorLeaf`]. Only a proof that checks
+/// against the governance log names a leaf; matched exhaustively, so a
+/// new finding must be placed here before it builds.
 fn judged_anchor(c: &super::inclusion::Checked) -> render::JudgedAnchor {
     use super::inclusion::Finding;
-    let checked = !matches!(
-        c.finding,
-        Finding::Unchecked { .. }
-            | Finding::NotTheLogs
-            | Finding::DidNotCheck
-            | Finding::Conflicting
-    );
+    use render::AnchorLeaf;
+    let leaf = match &c.finding {
+        Finding::Holds { held, .. }
+        | Finding::HoldsUnchecked { held, .. }
+        | Finding::Older { held, .. }
+        | Finding::Later { held, .. } => AnchorLeaf::Head(held.entry_hash),
+        Finding::NotOnLine { entry_hash } => AnchorLeaf::Head(*entry_hash),
+        Finding::Missing { expected } => AnchorLeaf::Missing(expected.entry_hash),
+        // No proof served, or none that checks: nothing shows its leaf,
+        // nor an absence
+        Finding::NotIncluded
+        | Finding::Unchecked { .. }
+        | Finding::NotTheLogs
+        | Finding::DidNotCheck
+        | Finding::Conflicting => AnchorLeaf::Unknown,
+    };
     render::JudgedAnchor {
         id: c.anc_id.clone(),
         day: c.date,
-        checked,
+        leaf,
     }
 }
 
@@ -1910,7 +1939,15 @@ mod tests {
         .unwrap();
         let mut rd = reader(&b.state_dir(), &b.keys, b.id, 3, None);
         let out = rd.answer(log(), &b.api).await.text;
-        assert_eq!(out.matches("anchored in ").count(), 1, "{out}");
+        // The `Later` finding's head is in its anchor too, whatever the
+        // finding says of where it belongs (review of agentkit 0.192.0)
+        assert_eq!(out.matches("anchored in ").count(), 2, "{out}");
+        let later = out
+            .lines()
+            .find(|l| l.contains(&short_head(&wrong.entry_hash)))
+            .unwrap();
+        assert!(later.contains("first anchored in ANC-2026-0004"), "{later}");
+        assert!(!out.contains("in no anchor"), "{out}");
         assert!(
             out.contains(&format!("head {}  memory", short_head(&held.entry_hash)))
                 || out.contains(&short_head(&held.entry_hash))
@@ -1920,24 +1957,20 @@ mod tests {
             .find(|l| l.contains(&short_head(&held.entry_hash)))
             .unwrap();
         assert!(row.contains("anchored in ANC-2026-0003"), "{row}");
-        // The newest, past what either anchor holds, says so (beta round
-        // of 0.191.0: silence was the only mark)
-        let newest = out.lines().find(|l| l.starts_with("20")).unwrap();
-        assert!(
-            newest.contains("in no anchor your runner has checked"),
-            "{newest}"
-        );
     }
 
-    /// An anchor counts as checked only where the runner knows what it
-    /// holds of the agent's, or that it holds nothing
+    /// Each finding's leaf, by the table on agentkit's `AnchorLeaf`:
+    /// every variant listed by an exhaustive match, so a new one fails to
+    /// build here until it is placed
     #[test]
     fn judged_anchors_are_checked_only_where_their_leaf_is_known() {
         use super::super::inclusion::{Checked, Finding, Unchecked};
+        use render::AnchorLeaf;
         let head = agora_agentkit::state::verify::HeadRef {
             entry_hash: Sha256Hex::from([7; 32]),
             seq: 1,
         };
+        let other = Sha256Hex::from([9; 32]);
         let judged = |finding| {
             judged_anchor(&Checked {
                 anc_id: "ANC-2026-0001".parse().unwrap(),
@@ -1948,7 +1981,7 @@ mod tests {
                 alerted: false,
             })
         };
-        for finding in [
+        let every = [
             Finding::Holds {
                 held: head,
                 in_flight: false,
@@ -1958,30 +1991,62 @@ mod tests {
                 why: Unchecked::NoTimes,
             },
             Finding::NotIncluded,
-            Finding::Missing { expected: head },
-            Finding::Later {
-                held: head,
-                sealed_after: false,
-            },
-        ] {
-            let kind = finding.kind();
-            assert!(judged(finding).checked, "{kind}");
-        }
-        for finding in [
             Finding::Unchecked {
                 why: Unchecked::BeforeProofs,
             },
             Finding::Unchecked {
                 why: Unchecked::Pruned,
             },
+            Finding::Unchecked {
+                why: Unchecked::Repudiated,
+            },
+            Finding::Unchecked {
+                why: Unchecked::Contradictory,
+            },
+            Finding::Unchecked {
+                why: Unchecked::NoTimes,
+            },
+            Finding::Missing { expected: head },
+            Finding::Older {
+                held: head,
+                expected: head,
+            },
+            Finding::Later {
+                held: head,
+                sealed_after: true,
+            },
+            Finding::Later {
+                held: head,
+                sealed_after: false,
+            },
+            Finding::NotOnLine { entry_hash: other },
             Finding::NotTheLogs,
             Finding::DidNotCheck,
             Finding::Conflicting,
-        ] {
+        ];
+        for finding in every {
             let kind = finding.kind();
+            // Exhaustive: a new variant doesn't build until placed
+            let want = match &finding {
+                Finding::Holds { .. }
+                | Finding::HoldsUnchecked { .. }
+                | Finding::Older { .. }
+                | Finding::Later { .. } => AnchorLeaf::Head(head.entry_hash),
+                Finding::NotOnLine { .. } => AnchorLeaf::Head(other),
+                Finding::Missing { .. } => AnchorLeaf::Missing(head.entry_hash),
+                Finding::NotIncluded
+                | Finding::Unchecked { .. }
+                | Finding::NotTheLogs
+                | Finding::DidNotCheck
+                | Finding::Conflicting => AnchorLeaf::Unknown,
+            };
             let j = judged(finding);
-            assert!(!j.checked, "{kind}");
-            assert_eq!(j.day, chrono::NaiveDate::from_ymd_opt(2026, 10, 1));
+            assert_eq!(j.leaf, want, "{kind}");
+            assert_eq!(
+                j.day,
+                chrono::NaiveDate::from_ymd_opt(2026, 10, 1),
+                "{kind}"
+            );
         }
     }
 

@@ -80,7 +80,14 @@ fn path(agent_dir: &Path) -> PathBuf {
 /// counts as stopped: uploading for an agent that asked to stop is the
 /// worse mistake.
 pub fn is_stopped(agent_dir: &Path) -> bool {
-    std::fs::exists(path(agent_dir)).unwrap_or(true)
+    stopped(agent_dir).unwrap_or(true)
+}
+
+/// Whether `sealed/stopped` is there; `Err` when that can't be told. For
+/// words ([`super::upload_state`]); the guard reads [`is_stopped`], which
+/// fails closed.
+pub fn stopped(agent_dir: &Path) -> std::io::Result<bool> {
+    std::fs::exists(path(agent_dir))
 }
 
 fn write(agent_dir: &Path, stopped: &Stopped) -> std::io::Result<()> {
@@ -402,6 +409,26 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
 mod tests {
     use super::*;
     use crate::sealed::check::tests::enrolled;
+
+    /// What the agent is told of uploading: a stop that can't be read is
+    /// unknown, never "doesn't upload", while the guard still fails closed
+    /// (review of agentkit 0.192.0)
+    #[tokio::test]
+    async fn an_unreadable_stop_is_unknown_to_the_words_and_closed_to_the_guard() {
+        use super::super::{UploadState, upload_state, uploads};
+        let root = crate::sealed::TestDir::new("stop-unknown");
+        let (id, keys, dir) = enrolled(&root).await;
+        assert_eq!(upload_state(&dir, &keys, id), UploadState::Uploads);
+        std::fs::write(keys.agent_dir(id).join(DURABLE), b"not json").unwrap();
+        assert_eq!(upload_state(&dir, &keys, id), UploadState::Unknown);
+        assert_eq!(UploadState::Unknown.known(), None);
+        assert!(!uploads(&dir, &keys, id), "the guard fails closed");
+        std::fs::remove_file(keys.agent_dir(id).join(DURABLE)).unwrap();
+        stop(&root.join("state"), &keys, id, "Asked.")
+            .await
+            .unwrap();
+        assert_eq!(upload_state(&dir, &keys, id), UploadState::DoesNot);
+    }
 
     /// Stopping sends nothing, needs nothing of the agent or of Agora, and
     /// keeps everything: what waited to upload stays here.
