@@ -460,18 +460,25 @@ impl MemoryReader {
                 return Answer::refused(UNREADABLE);
             }
         };
-        let anchors = anchored(&self.agent_dir()).await;
+        let (anchors, judged) = anchored(&self.agent_dir()).await;
         let view = View::new(history, ids, self.id, &anchors);
         let current = view.current(current_id, &current);
         let text = match action {
             MemoryAction::Log { before, limit } => {
-                let mut text = view.log(before.as_ref(), limit, &current);
+                let uploading = super::uploads(&self.agent_dir(), &self.keys, self.id);
+                let began = super::check::began_day(&self.agent_dir(), self.id).await;
+                // What each page needs besides the rows: where the sealed
+                // history began (said on every page that lists a version
+                // from before it), and the anchors judged
+                let facts = render::LogFacts {
+                    began: view.began_before(began),
+                    anchors: judged.map(|judged| render::AnchorRecord { judged, uploading }),
+                };
+                let mut text = view.log(before.as_ref(), limit, &current, &facts);
                 // Once a session: where the sealed versions are, and when
                 // the pre-loss copy was added (agentkit's row labels say
                 // neither)
                 if !self.told_where && view.seal == SealCheck::Checked {
-                    let uploading = super::uploads(&self.agent_dir(), &self.keys, self.id);
-                    let began = super::check::began_day(&self.agent_dir(), self.id).await;
                     let said: Vec<String> = view.where_lines(uploading, began);
                     if !said.is_empty() {
                         self.told_where = true;
@@ -536,7 +543,16 @@ impl MemoryReader {
 /// anchor that holds it. Only a held version Agora's proof checked
 /// ([`super::inclusion::Finding::Holds`] and `HoldsUnchecked`): never one
 /// an anchor was found to hold wrongly.
-async fn anchored(agent_dir: &Path) -> HashMap<Sha256Hex, GovernanceLogId> {
+/// The heads the inclusion record says an anchor holds, by head, and
+/// the record's anchors as `log` needs them ([`render::AnchorRecord`]'s
+/// `judged`); `None` for the second when the record couldn't be read, so
+/// `log` claims nothing that needs it.
+async fn anchored(
+    agent_dir: &Path,
+) -> (
+    HashMap<Sha256Hex, GovernanceLogId>,
+    Option<Vec<render::JudgedAnchor>>,
+) {
     let dir = agent_dir.to_path_buf();
     let loaded = tokio::task::spawn_blocking(move || super::inclusion::InclusionFile::load(&dir))
         .await
@@ -551,9 +567,10 @@ async fn anchored(agent_dir: &Path) -> HashMap<Sha256Hex, GovernanceLogId> {
                 error = %e,
                 "sealed/inclusion.json unreadable; no version is said to be anchored"
             );
-            return HashMap::new();
+            return (HashMap::new(), None);
         }
     };
+    let judged = file.checked.iter().map(judged_anchor).collect();
     let mut out = HashMap::new();
     for c in file.checked {
         if let super::inclusion::Finding::Holds { held, .. }
@@ -562,7 +579,31 @@ async fn anchored(agent_dir: &Path) -> HashMap<Sha256Hex, GovernanceLogId> {
             out.entry(held.entry_hash).or_insert(c.anc_id);
         }
     }
-    out
+    (out, Some(judged))
+}
+
+/// One judged anchor as `log` needs it: checked when the runner knows
+/// which of the agent's versions it holds, or that it holds none. Not when
+/// there was no proof to check ([`Finding::Unchecked`]: written before
+/// Agora stored proofs, past what it keeps, inside a compromise window, or
+/// with no record to judge by), nor when the proof didn't check: any
+/// version might be its leaf.
+///
+/// [`Finding::Unchecked`]: super::inclusion::Finding::Unchecked
+fn judged_anchor(c: &super::inclusion::Checked) -> render::JudgedAnchor {
+    use super::inclusion::Finding;
+    let checked = !matches!(
+        c.finding,
+        Finding::Unchecked { .. }
+            | Finding::NotTheLogs
+            | Finding::DidNotCheck
+            | Finding::Conflicting
+    );
+    render::JudgedAnchor {
+        id: c.anc_id.clone(),
+        day: c.date,
+        checked,
+    }
 }
 
 /// A version's place in agentkit's terms, by the source it is listed
@@ -848,19 +889,12 @@ impl View {
     /// pre-loss copy is shown, [`prior_line`].
     fn where_lines(&self, uploading: bool, began: Option<chrono::NaiveDate>) -> Vec<String> {
         // Only where a sealed version is dated before that day, as the
-        // verdict says it: an agent whose history began with its first
-        // save has nothing the caveat is about (beta round of 2026-12-08,
-        // beta-backup, a new agent). The pre-loss copy is not one of
-        // them: [`prior_line`] says when it was added
-        let began = began.filter(|b| {
-            self.history.versions.iter().any(|v| {
-                v.at.is_some_and(|at| at.date_naive() < *b)
-                    && v.sources
-                        .iter()
-                        .any(|s| s.head().is_some() && !matches!(s, Source::ArchivedPrior { .. }))
-            })
-        });
-        let mut said: Vec<String> = began.map(chain_began_line).into_iter().collect();
+        // verdict says it ([`Self::began_before`])
+        let mut said: Vec<String> = self
+            .began_before(began)
+            .map(chain_began_line)
+            .into_iter()
+            .collect();
         let count = self
             .history
             .uploads
@@ -891,6 +925,22 @@ impl View {
         });
         said.extend(added.map(prior_line));
         said
+    }
+
+    /// `began`, the day the sealed history began, when a sealed version
+    /// is dated before it: an agent whose history began with its first
+    /// save has nothing the caveat is about (beta round of 2026-12-08,
+    /// beta-backup, a new agent). The pre-loss copy is not one of them:
+    /// [`prior_line`] says when it was added.
+    fn began_before(&self, began: Option<chrono::NaiveDate>) -> Option<chrono::NaiveDate> {
+        began.filter(|b| {
+            self.history.versions.iter().any(|v| {
+                v.at.is_some_and(|at| at.date_naive() < *b)
+                    && v.sources
+                        .iter()
+                        .any(|s| s.head().is_some() && !matches!(s, Source::ArchivedPrior { .. }))
+            })
+        })
     }
 
     /// Every head held here: each version's and each left out.
@@ -984,6 +1034,7 @@ impl View {
         before: Option<&HistoryRef>,
         limit: Option<u32>,
         current: &CurrentMemory<'_>,
+        facts: &render::LogFacts,
     ) -> String {
         let mut notes = Vec::new();
         let start = match before {
@@ -1003,7 +1054,7 @@ impl View {
             },
         };
         let limit = log_limit(limit);
-        let body = render::log(&self.rows, start, limit.value, current, self.seal);
+        let body = render::log(&self.rows, start, limit.value, current, self.seal, facts);
         adjusted(limit.note, compose(&notes, &body))
     }
 
@@ -1869,6 +1920,69 @@ mod tests {
             .find(|l| l.contains(&short_head(&held.entry_hash)))
             .unwrap();
         assert!(row.contains("anchored in ANC-2026-0003"), "{row}");
+        // The newest, past what either anchor holds, says so (beta round
+        // of 0.191.0: silence was the only mark)
+        let newest = out.lines().find(|l| l.starts_with("20")).unwrap();
+        assert!(
+            newest.contains("in no anchor your runner has checked"),
+            "{newest}"
+        );
+    }
+
+    /// An anchor counts as checked only where the runner knows what it
+    /// holds of the agent's, or that it holds nothing
+    #[test]
+    fn judged_anchors_are_checked_only_where_their_leaf_is_known() {
+        use super::super::inclusion::{Checked, Finding, Unchecked};
+        let head = agora_agentkit::state::verify::HeadRef {
+            entry_hash: Sha256Hex::from([7; 32]),
+            seq: 1,
+        };
+        let judged = |finding| {
+            judged_anchor(&Checked {
+                anc_id: "ANC-2026-0001".parse().unwrap(),
+                date: chrono::NaiveDate::from_ymd_opt(2026, 10, 1),
+                finding,
+                at: Utc::now(),
+                told: true,
+                alerted: false,
+            })
+        };
+        for finding in [
+            Finding::Holds {
+                held: head,
+                in_flight: false,
+            },
+            Finding::HoldsUnchecked {
+                held: head,
+                why: Unchecked::NoTimes,
+            },
+            Finding::NotIncluded,
+            Finding::Missing { expected: head },
+            Finding::Later {
+                held: head,
+                sealed_after: false,
+            },
+        ] {
+            let kind = finding.kind();
+            assert!(judged(finding).checked, "{kind}");
+        }
+        for finding in [
+            Finding::Unchecked {
+                why: Unchecked::BeforeProofs,
+            },
+            Finding::Unchecked {
+                why: Unchecked::Pruned,
+            },
+            Finding::NotTheLogs,
+            Finding::DidNotCheck,
+            Finding::Conflicting,
+        ] {
+            let kind = finding.kind();
+            let j = judged(finding);
+            assert!(!j.checked, "{kind}");
+            assert_eq!(j.day, chrono::NaiveDate::from_ymd_opt(2026, 10, 1));
+        }
     }
 
     /// Through `Gauged`: the result is counted against the session's
@@ -2138,7 +2252,7 @@ mod tests {
             assert_eq!(said.len(), 3, "{said:?}");
             assert!(!said.iter().any(|l| l.contains("began on")), "{said:?}");
         }
-        let out = view.log(None, None, &current());
+        let out = view.log(None, None, &current(), &render::LogFacts::default());
         assert!(!out.contains("your operator rebased"), "{out}");
         assert!(out.contains("sealed, off your main line"), "{out}");
         let said = view.show(&[r("030303030303")], None, current());
@@ -2263,7 +2377,7 @@ mod tests {
         let view = View::new(h, &k, agent, &HashMap::new());
         let now = "first\n";
         let current = view.current(MemoryId::of(&k.current, agent, now), now);
-        let out = view.log(None, None, &current);
+        let out = view.log(None, None, &current, &render::LogFacts::default());
         let rows: Vec<&str> = out.lines().collect();
         assert!(
             rows[1].contains("a copy from before a memory loss"),
@@ -2282,7 +2396,7 @@ mod tests {
         let view = View::new(synthetic(), &k, agent, &HashMap::new());
         let now = "one\ntwo\nfour\n";
         let current = view.current(MemoryId::of(&k.current, agent, now), now);
-        let out = view.log(None, None, &current);
+        let out = view.log(None, None, &current, &render::LogFacts::default());
         let rows: Vec<&str> = out.lines().collect();
         assert_eq!(rows.len(), 5, "{out}");
         assert!(rows[0].contains("head 040404040404") && rows[0].ends_with("← in your context"));
@@ -2337,7 +2451,7 @@ mod tests {
         let id = MemoryId::of(&k.current, agent, now);
         let current = view.current(id, now);
         assert_eq!(current.position, Some(0));
-        let out = view.log(None, None, &current);
+        let out = view.log(None, None, &current, &render::LogFacts::default());
         assert!(
             out.lines().next().unwrap().ends_with("← in your context"),
             "{out}"
@@ -2356,7 +2470,7 @@ mod tests {
         assert_eq!(view.seal, SealCheck::Unchecked);
         assert_eq!(view.rows.len(), 1);
         let current = CurrentMemory::new(MemoryId::of(&k.current, agent, now), now, &view.rows);
-        let out = view.log(None, None, &current);
+        let out = view.log(None, None, &current, &render::LogFacts::default());
         assert!(out.starts_with(UNCHECKED), "{out}");
         assert!(!out.contains("  head "), "{out}");
         let said = view.show(&[r("030303030303")], None, current);

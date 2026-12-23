@@ -658,6 +658,20 @@ async fn a_long_result_is_paged() {
         )
     );
     assert_eq!(server.paged("toolu_short", "short".into()), "short");
+    // A real call shown whole is told apart from an id made up (beta round
+    // of 0.191.0: both got "No long result is kept")
+    let whole = server.result_page("toolu_short", 0);
+    assert_ne!(whole.is_error, Some(true));
+    assert_eq!(
+        text(&whole),
+        "[bridge] The result of call toolu_short was shown whole; there is nothing more to read."
+    );
+    let made_up = server.result_page("toolu_made_up", 0);
+    assert_eq!(made_up.is_error, Some(true));
+    assert_eq!(
+        text(&made_up),
+        "[bridge] No long result is kept for call toolu_made_up."
+    );
 }
 
 /// Pages vary in length (each ends at a line break), so the line under a

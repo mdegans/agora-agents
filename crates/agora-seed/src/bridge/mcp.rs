@@ -198,8 +198,10 @@ struct Inner {
     answering: std::sync::atomic::AtomicUsize,
     /// The latest request, pretty-printed, for `bridge_raw_prompt`
     raw: SyncMutex<Option<RawViews>>,
-    /// Results longer than a page, by call id, for `bridge_result`
-    pages: SyncMutex<std::collections::HashMap<String, Arc<str>>>,
+    /// Every result by call id, for `bridge_result`: one longer than a
+    /// page whole, one shown whole on its first page `None`, so a real
+    /// call is told apart from an id the driver made up
+    pages: SyncMutex<std::collections::HashMap<String, Option<Arc<str>>>>,
     /// The agent's tools and the bridge's, once the first request shows
     /// the agent's
     tools: watch::Sender<Option<Arc<Vec<Tool>>>>,
@@ -683,6 +685,11 @@ impl Server {
     /// rest kept for `bridge_result`
     fn paged(&self, call: &str, text: String) -> String {
         if text.chars().count() <= RESULT_PAGE {
+            self.inner
+                .pages
+                .lock()
+                .expect("not poisoned")
+                .insert(call.to_string(), None);
             return text;
         }
         let full: Arc<str> = text.into();
@@ -691,7 +698,7 @@ impl Server {
             .pages
             .lock()
             .expect("not poisoned")
-            .insert(call.to_string(), full);
+            .insert(call.to_string(), Some(full));
         page
     }
 
@@ -704,9 +711,12 @@ impl Server {
             .get(call)
             .cloned();
         match full {
-            Some(full) => {
+            Some(Some(full)) => {
                 CallToolResult::success(vec![Content::text(page_of(&full, call, offset))])
             }
+            // A real call, whole on its one page: not the words an invented
+            // id gets (beta round of 0.191.0)
+            Some(None) => CallToolResult::success(vec![Content::text(shown_whole(call))]),
             None => CallToolResult::error(vec![Content::text(format!(
                 "[bridge] No long result is kept for call {call}."
             ))]),
@@ -1393,6 +1403,11 @@ impl Page {
             )
         })
     }
+}
+
+/// What `bridge_result` says of a call whose result fitted on one page.
+fn shown_whole(call: &str) -> String {
+    format!("[bridge] The result of call {call} was shown whole; there is nothing more to read.")
 }
 
 /// One page of a long result, saying where it continues: the exact offset
