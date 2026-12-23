@@ -135,10 +135,42 @@ fn failed(session: &JournalSession, ended: &SessionEnded) -> String {
             Some(during.as_str()),
         ),
         SessionFailure::Error => ("a technical error stopped it".to_string(), None),
+        // Written by the runner as a stop's bound passed (0.193.1). Cut
+        // while saving (its rewrite taken), the save may or may not have
+        // committed: said as not known
+        // A trial review session: its answer, if given, is recorded only at
+        // teardown, so it went with the memory update
+        SessionFailure::Cut { during } if during == "review" => (
+            "its runner was stopping, and cut it short during your trial review when the \
+             stop's time ran out"
+                .to_string(),
+            Some(during.as_str()),
+        ),
+        SessionFailure::Cut { during } if during == "saving" => (
+            "its runner was stopping, and cut it short while it was being saved, when the \
+             stop's time ran out"
+                .to_string(),
+            None,
+        ),
+        SessionFailure::Cut { during } => (
+            format!(
+                "its runner was stopping, and cut it short during {} when the stop's \
+                 time ran out",
+                place(during, None)
+            ),
+            Some(during.as_str()),
+        ),
     };
     let memory = match during {
+        Some("review") if matches!(&ended.failure, SessionFailure::Cut { .. }) => {
+            " Your memory wasn't updated from that session, and no answer to the review was \
+             recorded."
+        }
         Some(d) if before_memory(d) => " Your memory wasn't updated from that session.",
         Some(_) => "",
+        None if matches!(&ended.failure, SessionFailure::Cut { during } if during == "saving") => {
+            " Your memory update from it may not have been saved."
+        }
         None => " Your memory may not include it.",
     };
     let told = if ended.told {
@@ -475,6 +507,54 @@ mod tests {
         let text = notice(&j).unwrap();
         assert!(text.contains("during the anonymous survey."), "{text}");
         assert!(!text.contains("memory"), "after the memory update: {text}");
+    }
+
+    /// A stop's cut, told for each part it can cut, word for word
+    /// (0.193.1)
+    #[test]
+    fn a_cut_is_told_by_the_part_it_cut() {
+        use agora_agentkit::reactor::journal::SessionEnded;
+        let cut = |during: &str| {
+            let mut s = session(Some("2026-12-23T03:10:00Z"), vec![]);
+            s.ended = Some(SessionEnded {
+                at: at("2026-12-23T03:40:00Z"),
+                failure: SessionFailure::Cut {
+                    during: during.into(),
+                },
+                told: false,
+            });
+            notice(&Journal {
+                sessions: vec![s],
+                skipped: vec![],
+            })
+            .unwrap()
+        };
+        let began = "Your session that began 23 December 2026 at 03:10 UTC ended early: its \
+                     runner was stopping, and cut it short";
+        for (during, rest) in [
+            (
+                "acting",
+                " during acting when the stop's time ran out. Your memory wasn't updated from \
+                 that session.",
+            ),
+            (
+                "memory",
+                " during your memory update when the stop's time ran out. Your memory wasn't \
+                 updated from that session.",
+            ),
+            (
+                "review",
+                " during your trial review when the stop's time ran out. Your memory wasn't \
+                 updated from that session, and no answer to the review was recorded.",
+            ),
+            (
+                "saving",
+                " while it was being saved, when the stop's time ran out. Your memory update \
+                 from it may not have been saved.",
+            ),
+        ] {
+            assert_eq!(cut(during), format!("{began}{rest}"), "{during}");
+        }
     }
 
     /// Every part of a session agentkit names is rendered, `evolution`

@@ -240,6 +240,14 @@ struct Args {
     #[arg(long, default_value_t = signals::DEFAULT_DEADLINE.as_secs())]
     stop_deadline_secs: u64,
 
+    /// How long a session's closing memory rewrite may run, from its start,
+    /// once a `SIGTERM` stop's deadline has passed: the deadline waits for
+    /// it within this bound, and cuts it past it. The systemd units'
+    /// `TimeoutStopSec` must sit above the deadline plus this. See
+    /// [`signals`].
+    #[arg(long, default_value_t = signals::DEFAULT_CLOSING.as_secs())]
+    stop_closing_secs: u64,
+
     /// Flags from the pre-cutover scheduler seed, accepted only so we can
     /// explain where each one went. See [`Args::reject_retired`].
     ///
@@ -4553,6 +4561,11 @@ async fn run(held: &mut Held) -> Result<()> {
     // E2EE encryption-key backfill below (the trait object can't do it).
     let keyring = FsKeyring::new(data_dir.join("secrets"));
     let seed_config = config.seed.to_config(&data_dir, !args.no_prompt_log)?;
+    // Raised by `SIGINT` and `SIGTERM` once the run starts (`signals`); the
+    // sessions read it (nothing optional is asked after a closing rewrite
+    // once it ends turns), and report whether they are closing
+    let stop = Stop::new();
+    let in_flight = signals::InFlight::default();
     let consent = Arc::new(
         consent::ConsentRuntime::new(
             config.model_consent.clone(),
@@ -4570,7 +4583,8 @@ async fn run(held: &mut Held) -> Result<()> {
         .with_cadence_offer(cadence_offer)
         .with_memory_restore_offer(restore_offer)
         .with_sealed_state(sealed_offer, sealed_run.seats.clone())
-        .with_sealed_opt_in(opt_in_queue),
+        .with_sealed_opt_in(opt_in_queue)
+        .with_stop(stop.clone(), in_flight.clone()),
     );
     let context = consent::agent::ConsentContext {
         inner: SeedContext {
@@ -4593,8 +4607,6 @@ async fn run(held: &mut Held) -> Result<()> {
     let shares: BTreeMap<Model, f64> = specs.iter().map(|s| (s.id.clone(), s.share)).collect();
     let mut orchestrator = Orchestrator::new();
     let mut labels: BTreeMap<ReactorId, String> = BTreeMap::new();
-    // Raised by `SIGINT` and `SIGTERM` once the run starts (`signals`)
-    let stop = Stop::new();
     let save_failures = SaveFailures::default();
     let mut total = 0usize;
     for (idx, (spec, (inference, cohort))) in config
@@ -4866,8 +4878,24 @@ async fn run(held: &mut Held) -> Result<()> {
         }),
     );
     let drain_task = drainer.spawn();
-    let exit = signals::install(stop.clone(), Duration::from_secs(args.stop_deadline_secs))
-        .context("installing the SIGINT and SIGTERM handlers")?;
+    // What a turn stop may take, for an operator to hold the unit's
+    // `TimeoutStopSec` against (the runner can't read it cheaply: systemd
+    // gives a unit no variable for it)
+    tracing::info!(
+        event_type = "stop_bounds",
+        deadline_secs = args.stop_deadline_secs,
+        closing_secs = args.stop_closing_secs,
+        needs_timeout_stop_secs = args.stop_deadline_secs + args.stop_closing_secs,
+        "a turn stop takes at most the deadline plus the closing bound; the unit's \
+         TimeoutStopSec must sit above it"
+    );
+    let exit = signals::install(
+        stop.clone(),
+        Duration::from_secs(args.stop_deadline_secs),
+        in_flight,
+        Duration::from_secs(args.stop_closing_secs),
+    )
+    .context("installing the SIGINT and SIGTERM handlers")?;
     let report = tokio::select! {
         report = orchestrator.run() => report,
         // A second signal, or the stop's deadline: today's kill, but with
