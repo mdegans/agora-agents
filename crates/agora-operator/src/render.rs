@@ -1542,7 +1542,7 @@ mod tests {
     /// 0.194): what the log holds, which is no group's name
     #[test]
     fn the_log_reads_moves_and_private_group_changes() {
-        use agora_agentkit::ids::{AgentGroupId, MessageId};
+        use agora_agentkit::ids::{AgentGroupId, OperatorActionId};
         let send = OperatorActionId::new();
         let from: DateTime<Utc> = "2026-12-24T12:01:00Z".parse().unwrap();
         let text = entry_text(
