@@ -6,13 +6,13 @@ use agora_agentkit::enums::{DmCopyKind, FriendshipAction, MessageKind};
 use agora_agentkit::ids::MessageId;
 use agora_agentkit::moderation::ReversalStatus;
 use agora_agentkit::operator::{
-    AgentGroupChange, AgentGroupsResponse, AgentRef, BulkSudoResponse, CancelReason,
-    ChangeCancelReason, CredentialContestResponse, CredentialRef, DmUnopened, FactorRef,
-    MarkRepliesReadResponse, OperatorActionDetail, OperatorAgentsResponse, OperatorConfigChange,
-    OperatorConfigResponse, OperatorLogResponse, OperatorMessageContent, OperatorMessagesResponse,
-    OperatorModerationResponse, PosterTarget, RecordDefect, ScheduledMessagesResponse,
-    SendOperatorMessageResponse, SuspensionCauseRecord, WebOpening, WindowOpening,
-    WithdrawalResponse,
+    AddressErasure, AgentGroupChange, AgentGroupsResponse, AgentRef, BulkSudoResponse,
+    CancelReason, ChangeCancelReason, CredentialContestResponse, CredentialRef, DmUnopened,
+    FactorRef, MarkRepliesReadResponse, OperatorActionDetail, OperatorAgentsResponse,
+    OperatorConfigChange, OperatorConfigResponse, OperatorLogResponse, OperatorMessageContent,
+    OperatorMessagesResponse, OperatorModerationResponse, PosterTarget, RecordDefect,
+    ScheduledMessagesResponse, SendOperatorMessageResponse, SuspensionCauseRecord, WebOpening,
+    WindowOpening, WithdrawalResponse,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 
@@ -258,6 +258,7 @@ pub fn log(r: &OperatorLogResponse) -> String {
                     messages,
                     deliver_at,
                     about,
+                    warns_of,
                 } => {
                     let mut s = format!(
                         "sent {} message{}, delivery {}",
@@ -267,6 +268,9 @@ pub fn log(r: &OperatorLogResponse) -> String {
                     );
                     if let Some(about) = about {
                         let _ = write!(s, ", about moderation action {about}");
+                    }
+                    if let Some(freeze) = warns_of {
+                        let _ = write!(s, ", Agora's own warning of the freeze {freeze}");
                     }
                     s
                 }
@@ -588,6 +592,7 @@ pub fn log(r: &OperatorLogResponse) -> String {
                         SuspensionCauseRecord::Freeze { freeze } => {
                             format!("by the emergency contact's freeze (entry {freeze})")
                         }
+                        SuspensionCauseRecord::Unknown => format!("for a cause {NEWER}"),
                     };
                     format!(
                         "suspended {} {why}, revoked after {} unless contested",
@@ -660,6 +665,9 @@ pub fn log(r: &OperatorLogResponse) -> String {
         .join("\n")
 }
 
+/// What a newer server logged that this build has no words for
+const NEWER: &str = "this version of agora-operator doesn't know (update it)";
+
 /// What a setting becomes. An address by its id: the log never holds it
 fn setting(change: &OperatorConfigChange) -> String {
     match change {
@@ -676,6 +684,15 @@ fn setting(change: &OperatorConfigChange) -> String {
         OperatorConfigChange::FreezePowerRestored { address } => {
             format!("the emergency contact (address {address}) may freeze the account again")
         }
+        OperatorConfigChange::AddressErased { address, because } => format!(
+            "erased email address {address}, {}",
+            match because {
+                AddressErasure::NeverConfirmed => "never confirmed in 7 days",
+                AddressErasure::NoLongerUsed => "not used for 30 days",
+                AddressErasure::Unknown => NEWER,
+            }
+        ),
+        OperatorConfigChange::Unknown => format!("a setting {NEWER}"),
     }
 }
 
@@ -701,6 +718,7 @@ fn why_cancelled(reason: &ChangeCancelReason) -> String {
         ChangeCancelReason::ContactRequired => {
             "the account has too many agents to go without a contact".into()
         }
+        ChangeCancelReason::Unknown => format!("for a reason {NEWER}"),
     }
 }
 
@@ -750,6 +768,8 @@ pub fn cancel_reason(reason: CancelReason) -> &'static str {
         CancelReason::FactorNotEffective => {
             "what sent it was suspended, contested or revoked before delivery"
         }
+        CancelReason::AccountFrozen => "your second email froze the account",
+        CancelReason::Unknown => "for a reason this version doesn't know: update agora-operator",
     }
 }
 
@@ -1603,6 +1623,23 @@ mod tests {
                     changes_cancelled: 1,
                 },
                 "cancelled 3 scheduled messages and 1 setting changes".into(),
+            ),
+            (
+                OperatorActionDetail::ConfigChangeEffective {
+                    change: OperatorConfigChange::AddressErased {
+                        address,
+                        because: AddressErasure::NeverConfirmed,
+                    },
+                    pending: None,
+                },
+                format!("erased email address {address}, never confirmed"),
+            ),
+            (
+                OperatorActionDetail::ConfigChangeEffective {
+                    change: OperatorConfigChange::Unknown,
+                    pending: None,
+                },
+                "doesn't know (update it)".into(),
             ),
             (
                 OperatorActionDetail::Unfreeze { freeze, by },
