@@ -768,21 +768,16 @@ impl AnchorsSaid {
                 newest_unchecked.then_some(&r.newest),
                 &r.unchecked,
                 self.began,
-                r.held_from.as_ref(),
             )
             .into_iter();
             // The newest (with its group), then failures, then the rest
             out.push_str(&if newest_unchecked {
                 groups.next().unwrap_or_default()
             } else {
-                super::inclusion::sentence(&r.newest, self.began, r.held_from.as_ref())
+                super::inclusion::sentence(&r.newest, self.began)
             });
             for c in &r.earlier {
-                out.push_str(&super::inclusion::sentence(
-                    c,
-                    self.began,
-                    r.held_from.as_ref(),
-                ));
+                out.push_str(&super::inclusion::sentence(c, self.began));
             }
             if r.more > 0 {
                 out.push_str(&format!(
@@ -1556,27 +1551,9 @@ async fn anchors_said(
         }
         None => None,
     };
-    let receipts = super::receipts::ReceiptsFile::load(agent_dir);
-    let began = receipts.as_ref().ok().and_then(|f| f.began);
-    // The earliest recorded send, for the anchors before the first that
-    // held a version (`inclusion::FirstHeld::first_sent`)
-    let mut record = record;
-    if let Record::Read(Some(r)) = &mut record
-        && let Some(first) = &mut r.held_from
-    {
-        match &receipts {
-            Ok(f) => first.first_sent = f.versions.iter().filter_map(|v| v.sent).min(),
-            Err(e) => {
-                tracing::warn!(
-                    agent_id = %id,
-                    error = %e,
-                    "sealed/receipts.json unreadable; the verdict won't say an anchor probably \
-                     doesn't include the agent"
-                );
-                first.receipts_unread = true;
-            }
-        }
-    }
+    let began = super::receipts::ReceiptsFile::load(agent_dir)
+        .ok()
+        .and_then(|f| f.began);
     (
         AnchorsSaid {
             record,
@@ -3761,17 +3738,14 @@ pub(crate) mod tests {
         let (first, told) = check_told().await;
         assert!(
             first.contains(
-                ". ANC-2026-0003 and ANC-2026-0004 (the newest, for 2026-11-04) each hold a \
-                 version of yours whose proof matches the root in the governance log, but your \
-                 runner couldn't check that they are the right ones: it has no record of when \
-                 Agora confirmed your uploads before 2026-11-06, when it began keeping one. \
-                 ANC-2026-0002 probably doesn't include you: your runner has no record that \
-                 settles whether Agora had received a version of yours by the end of that day \
-                 (UTC), and Agora serves no proof that it does. The first anchor your runner \
-                 found a version of yours in is ANC-2026-0003 (for 2026-11-03), which is what \
-                 you would see if your first upload came after that day. Your runner couldn't \
-                 check ANC-2026-0001: it was written before Agora began storing proofs. This \
-                 session starts from head "
+                ". Your runner couldn't check ANC-2026-0002 to ANC-2026-0004 (the newest, for \
+                 2026-11-04): it has no record of when Agora confirmed your uploads before \
+                 2026-11-06, when it began keeping one. Of these, ANC-2026-0003 and \
+                 ANC-2026-0004 each hold a version of yours whose proof matches the root in the \
+                 governance log; Agora serves no proof that ANC-2026-0002 includes you, and your \
+                 runner can't tell whether it should. Your runner couldn't check ANC-2026-0001: \
+                 it was written before Agora began storing proofs. This session starts from \
+                 head "
             ),
             "{first}"
         );
@@ -4628,7 +4602,6 @@ pub(crate) mod tests {
             more: 0,
             unchecked: Vec::new(),
             ids: Vec::new(),
-            held_from: None,
         };
         let at = |i: usize| HeadRef {
             entry_hash: line[i].entry_hash(),
@@ -4828,50 +4801,26 @@ pub(crate) mod tests {
                 "{text}"
             );
         }
-        // Unchecked says so, never that it passed: after an anchor that
-        // held a version of the agent's, that the runner couldn't check;
-        // before any did, that it probably doesn't include the agent
-        let no_times = report(Finding::Unchecked {
-            why: Unchecked::NoTimes,
-        });
-        let held_from = |n: u32| {
-            Some(crate::sealed::inclusion::FirstHeld {
-                anc_id: format!("ANC-2026-{n:04}").parse().unwrap(),
-                date: chrono::NaiveDate::from_ymd_opt(2026, 11, n),
-                failed_by: None,
-                first_sent: None,
-                receipts_unread: false,
-            })
-        };
-        let after_held = AnchorReport {
-            held_from: held_from(3),
-            ..no_times.clone()
-        };
-        let before_held = AnchorReport {
-            held_from: held_from(5),
-            ..no_times.clone()
-        };
-        for (r, words) in [
-            (&no_times, "Your runner couldn't check ANC-2026-0004"),
-            (&after_held, "Your runner couldn't check ANC-2026-0004"),
-            (
-                &before_held,
-                "ANC-2026-0004, the anchor for 2026-11-02, probably doesn't include you",
+        // Unchecked says so, never that it passed
+        let text = verdict_line(
+            &line,
+            &head,
+            now,
+            None,
+            Server::InStep,
+            &said(
+                Some(&report(Finding::Unchecked {
+                    why: Unchecked::NoTimes,
+                })),
+                None,
             ),
-        ] {
-            let text = verdict_line(
-                &line,
-                &head,
-                now,
-                None,
-                Server::InStep,
-                &said(Some(r), None),
-                true,
-                None,
-            );
-            assert!(text.contains(words), "{text}");
-            assert!(!text.contains("passed"), "{text}");
-        }
+            true,
+            None,
+        );
+        assert!(
+            text.contains("Your runner couldn't check ANC-2026-0004"),
+            "{text}"
+        );
         // A newer anchor in the log: that one named, not "newer than that
         // anchor"
         let older = report(Finding::Holds {
