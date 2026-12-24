@@ -305,7 +305,7 @@ pub fn model_stats(
                 writes_per_session: wps.max(0.05),
                 session_secs: secs.max(1.0),
                 measured: own,
-                busy_share: (busy_total >= MIN_CEILING_SECS).then(|| a.busy / busy_total),
+                busy_share: (busy_total >= MIN_CEILING_SECS).then_some(a.busy / busy_total),
             };
             (m.clone(), stats)
         })
