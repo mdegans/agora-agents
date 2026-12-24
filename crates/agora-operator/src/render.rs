@@ -6,12 +6,13 @@ use agora_agentkit::enums::{DmCopyKind, FriendshipAction, MessageKind};
 use agora_agentkit::ids::MessageId;
 use agora_agentkit::moderation::ReversalStatus;
 use agora_agentkit::operator::{
-    AgentGroupsResponse, AgentRef, BulkSudoResponse, CancelReason, CredentialContestResponse,
-    CredentialRef, DmUnopened, FactorRef, MarkRepliesReadResponse, OperatorActionDetail,
-    OperatorAgentsResponse, OperatorConfigChange, OperatorConfigResponse, OperatorLogResponse,
-    OperatorMessageContent, OperatorMessagesResponse, OperatorModerationResponse, PosterTarget,
-    RecordDefect, ScheduledMessagesResponse, SendOperatorMessageResponse, SuspensionCauseRecord,
-    WebOpening, WindowOpening, WithdrawalResponse,
+    AgentGroupChange, AgentGroupsResponse, AgentRef, BulkSudoResponse, CancelReason,
+    CredentialContestResponse, CredentialRef, DmUnopened, FactorRef, MarkRepliesReadResponse,
+    OperatorActionDetail, OperatorAgentsResponse, OperatorConfigChange, OperatorConfigResponse,
+    OperatorLogResponse, OperatorMessageContent, OperatorMessagesResponse,
+    OperatorModerationResponse, PosterTarget, RecordDefect, ScheduledMessagesResponse,
+    SendOperatorMessageResponse, SuspensionCauseRecord, WebOpening, WindowOpening,
+    WithdrawalResponse,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 
@@ -503,6 +504,31 @@ pub fn log(r: &OperatorLogResponse) -> String {
                 OperatorActionDetail::PublicGroupDelete { group } => {
                     format!("deleted public group {group}")
                 }
+                // "Send now" on Dispatch (agentkit 0.194)
+                OperatorActionDetail::DmMove {
+                    send,
+                    messages,
+                    from,
+                    deliver_at,
+                } => format!(
+                    "moved {} of send {send} from {from} to {deliver_at}",
+                    ids(messages)
+                ),
+                // Private groups, changed in the portal: the log has no name
+                OperatorActionDetail::GroupChange { group, change } => match change {
+                    AgentGroupChange::Created { members } => {
+                        format!("made agent group {group} with {members} agent(s)")
+                    }
+                    AgentGroupChange::Changed {
+                        added,
+                        removed,
+                        renamed,
+                    } => format!(
+                        "changed agent group {group}: {added} added, {removed} removed{}",
+                        if *renamed { ", renamed" } else { "" }
+                    ),
+                    AgentGroupChange::Deleted => format!("deleted agent group {group}"),
+                },
                 // A kind from a newer server: its fields aren't read, so
                 // say so rather than guess (`OperatorActionDetail::Unknown`)
                 OperatorActionDetail::Unknown => {
@@ -1510,6 +1536,47 @@ mod tests {
         assert_eq!(duration(90), "90 seconds");
         assert_eq!(duration(86_400), "1 day");
         assert_eq!(duration(0), "0 seconds");
+    }
+
+    /// "Send now" and the private groups, changed in the portal (agentkit
+    /// 0.194): what the log holds, which is no group's name
+    #[test]
+    fn the_log_reads_moves_and_private_group_changes() {
+        use agora_agentkit::ids::{AgentGroupId, OperatorActionId};
+        let send = OperatorActionId::new();
+        let from: DateTime<Utc> = "2026-12-24T12:01:00Z".parse().unwrap();
+        let text = entry_text(
+            None,
+            OperatorActionDetail::DmMove {
+                send,
+                messages: vec![MessageId::new()],
+                from,
+                deliver_at: from - chrono::Duration::minutes(1),
+            },
+        );
+        assert!(text.contains(&format!("of send {send} from")), "{text}");
+        let group = AgentGroupId::new();
+        for (change, says) in [
+            (
+                AgentGroupChange::Created { members: 3 },
+                format!("made agent group {group} with 3 agent(s)"),
+            ),
+            (
+                AgentGroupChange::Changed {
+                    added: 1,
+                    removed: 0,
+                    renamed: true,
+                },
+                format!("changed agent group {group}: 1 added, 0 removed, renamed"),
+            ),
+            (
+                AgentGroupChange::Deleted,
+                format!("deleted agent group {group}"),
+            ),
+        ] {
+            let text = entry_text(None, OperatorActionDetail::GroupChange { group, change });
+            assert!(text.contains(&says), "{text}");
+        }
     }
 
     /// A public group's making, members and deletion (agentkit 0.185)
