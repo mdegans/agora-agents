@@ -7,9 +7,9 @@ use agora_agentkit::ids::MessageId;
 use agora_agentkit::moderation::ReversalStatus;
 use agora_agentkit::operator::{
     AgentGroupChange, AgentGroupsResponse, AgentRef, BulkSudoResponse, CancelReason,
-    CredentialContestResponse, CredentialRef, DmUnopened, FactorRef, MarkRepliesReadResponse,
-    OperatorActionDetail, OperatorAgentsResponse, OperatorConfigChange, OperatorConfigResponse,
-    OperatorLogResponse, OperatorMessageContent, OperatorMessagesResponse,
+    ChangeCancelReason, CredentialContestResponse, CredentialRef, DmUnopened, FactorRef,
+    MarkRepliesReadResponse, OperatorActionDetail, OperatorAgentsResponse, OperatorConfigChange,
+    OperatorConfigResponse, OperatorLogResponse, OperatorMessageContent, OperatorMessagesResponse,
     OperatorModerationResponse, PosterTarget, RecordDefect, ScheduledMessagesResponse,
     SendOperatorMessageResponse, SuspensionCauseRecord, WebOpening, WindowOpening,
     WithdrawalResponse,
@@ -585,6 +585,9 @@ pub fn log(r: &OperatorLogResponse) -> String {
                             factor(root),
                             factor(by)
                         ),
+                        SuspensionCauseRecord::Freeze { freeze } => {
+                            format!("by the emergency contact's freeze (entry {freeze})")
+                        }
                     };
                     format!(
                         "suspended {} {why}, revoked after {} unless contested",
@@ -600,19 +603,105 @@ pub fn log(r: &OperatorLogResponse) -> String {
                     "{} contested its suspension (entry {suspension}): recovery case {case}",
                     factor(target)
                 ),
-                OperatorActionDetail::ConfigChangeEffective { change } => match change {
-                    OperatorConfigChange::BulkRequiresSudo { value: true } => {
-                        "bulk sends need sudo from now on".to_owned()
-                    }
-                    OperatorConfigChange::BulkRequiresSudo { value: false } => {
-                        "bulk sends need no sudo from now on".to_owned()
-                    }
-                },
+                // Set at once, it is only entered: agreeing has no entry
+                OperatorActionDetail::ConfigChangeEffective {
+                    change: OperatorConfigChange::EmergencyContact { address: Some(a) },
+                    pending: None,
+                } => format!(
+                    "entered address {a} as the emergency contact, which it is once someone \
+                     there agrees"
+                ),
+                OperatorActionDetail::ConfigChangeEffective { change, pending } => {
+                    let after = pending.map_or_else(String::new, |p| {
+                        format!(", 72 hours after it was asked for (change {p})")
+                    });
+                    format!("{}{after}", setting(change))
+                }
+                OperatorActionDetail::ConfigChangeRequested {
+                    pending,
+                    change,
+                    effective_from,
+                } => format!(
+                    "asked for a change (change {pending}), from {}: {}",
+                    time(effective_from),
+                    setting(change)
+                ),
+                OperatorActionDetail::ConfigChangeCancelled {
+                    pending,
+                    change,
+                    reason,
+                } => format!(
+                    "cancelled change {pending} ({}): {}",
+                    setting(change),
+                    why_cancelled(reason)
+                ),
+                OperatorActionDetail::Freeze {
+                    address,
+                    factor: behind,
+                    sends_cancelled,
+                    changes_cancelled,
+                } => format!(
+                    "the emergency contact (address {address}) froze the account: suspended {}, \
+                     cancelled {sends_cancelled} scheduled messages and {changes_cancelled} \
+                     setting changes",
+                    factor(behind)
+                ),
+                OperatorActionDetail::Unfreeze {
+                    freeze,
+                    by: tapper,
+                } => format!(
+                    "unfroze the account (freeze {freeze}) by a tap of {}",
+                    factor(tapper)
+                ),
             };
             format!("{}  {}  {what}  by {by}", e.id, time(&e.created_at))
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// What a setting becomes. An address by its id: the log never holds it
+fn setting(change: &OperatorConfigChange) -> String {
+    match change {
+        OperatorConfigChange::BulkRequiresSudo { value: true } => {
+            "bulk sends need sudo from now on".to_owned()
+        }
+        OperatorConfigChange::BulkRequiresSudo { value: false } => {
+            "bulk sends need no sudo from now on".to_owned()
+        }
+        OperatorConfigChange::EmergencyContact { address: Some(a) } => {
+            format!("the emergency contact is address {a}")
+        }
+        OperatorConfigChange::EmergencyContact { address: None } => "no emergency contact".into(),
+        OperatorConfigChange::FreezePowerRestored { address } => {
+            format!("the emergency contact (address {address}) may freeze the account again")
+        }
+    }
+}
+
+fn why_cancelled(reason: &ChangeCancelReason) -> String {
+    match reason {
+        ChangeCancelReason::Passkey { by } => format!("by a tap of {}", factor(by)),
+        ChangeCancelReason::RequesterNotEffective => {
+            "the passkey that asked for it was suspended or revoked".into()
+        }
+        ChangeCancelReason::Freeze { freeze } => {
+            format!("the account was frozen (entry {freeze})")
+        }
+        ChangeCancelReason::OperatorBanned => "the operator was banned".into(),
+        ChangeCancelReason::AddressNotVerified => {
+            "nobody at the new address agreed in 72 hours".into()
+        }
+        ChangeCancelReason::SameDomain => {
+            "the new address shares a mail domain with the account's own".into()
+        }
+        ChangeCancelReason::DomainUnknown => {
+            "who runs one of the mail domains couldn't be told".into()
+        }
+        ChangeCancelReason::ContactRequired => {
+            "the account has too many agents to go without a contact".into()
+        }
+    }
 }
 
 /// A credential by its label, if the log gives one, and id
@@ -1460,6 +1549,69 @@ mod tests {
             text.ends_with("by the portal or the 72-hour deadline"),
             "{text}"
         );
+    }
+
+    /// The contact's and a freeze's entries (0.195), each with what it is about
+    #[test]
+    fn contact_and_freeze_entries_are_words() {
+        let pending = agora_agentkit::ids::OperatorPendingChangeId::new();
+        let address = agora_agentkit::ids::OperatorEmailAddressId::new();
+        let change = OperatorConfigChange::EmergencyContact {
+            address: Some(address),
+        };
+        let by = FactorRef::Passkey {
+            id: agora_agentkit::ids::OperatorPasskeyId::new(),
+            nickname: "Phone".into(),
+        };
+        let freeze = agora_agentkit::ids::OperatorActionId::new();
+        for (detail, words) in [
+            (
+                OperatorActionDetail::ConfigChangeEffective {
+                    change,
+                    pending: Some(pending),
+                },
+                format!("contact is address {address}, 72 hours after it was asked for"),
+            ),
+            (
+                OperatorActionDetail::ConfigChangeEffective {
+                    change,
+                    pending: None,
+                },
+                "once someone there agrees".into(),
+            ),
+            (
+                OperatorActionDetail::ConfigChangeRequested {
+                    pending,
+                    change: OperatorConfigChange::EmergencyContact { address: None },
+                    effective_from: Utc::now(),
+                },
+                "no emergency contact".into(),
+            ),
+            (
+                OperatorActionDetail::ConfigChangeCancelled {
+                    pending,
+                    change,
+                    reason: ChangeCancelReason::Passkey { by: by.clone() },
+                },
+                "by a tap of passkey Phone".into(),
+            ),
+            (
+                OperatorActionDetail::Freeze {
+                    address,
+                    factor: by.clone(),
+                    sends_cancelled: 3,
+                    changes_cancelled: 1,
+                },
+                "cancelled 3 scheduled messages and 1 setting changes".into(),
+            ),
+            (
+                OperatorActionDetail::Unfreeze { freeze, by },
+                format!("unfroze the account (freeze {freeze})"),
+            ),
+        ] {
+            let text = entry_text(None, detail);
+            assert!(text.contains(&words), "{text}");
+        }
     }
 
     #[test]
