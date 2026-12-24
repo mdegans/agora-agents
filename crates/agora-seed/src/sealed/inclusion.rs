@@ -369,15 +369,18 @@ pub fn judge(
             Expected::Window { .. } if facts.before_proofs => Finding::Unchecked {
                 why: Unchecked::BeforeProofs,
             },
-            Expected::Window { .. } if facts.maybe_pruned => Finding::Unchecked {
-                why: Unchecked::Pruned,
-            },
-            Expected::Window { must: Some(k), .. } => Finding::Missing { expected: at(k) },
+            // None was owed, and that is decided: true however old the
+            // anchor, so before the age is asked about (an old anchor the
+            // agent was never in read as "may have removed it as old")
             Expected::Window {
                 must: None,
                 decided: true,
                 ..
             } => Finding::NotIncluded,
+            Expected::Window { .. } if facts.maybe_pruned => Finding::Unchecked {
+                why: Unchecked::Pruned,
+            },
+            Expected::Window { must: Some(k), .. } => Finding::Missing { expected: at(k) },
             Expected::Window {
                 must: None,
                 decided: false,
@@ -532,9 +535,44 @@ fn uploads_untimed(days: impl IntoIterator<Item = Option<NaiveDate>>, began: Beg
     "your uploads from around then".into()
 }
 
+/// The oldest anchor in the file whose proof held a version of the agent's
+/// ([`Finding::held`]), told or not: from then on Agora had received one.
+pub type HeldFrom<'a> = Option<&'a GovernanceLogId>;
+
+/// `c` serves no proof, the runner has no acknowledgement of any version
+/// before its day ended (`must` is `None`, the window undecided), and no
+/// earlier anchor held a version of the agent's: it most likely came
+/// before the agent's first upload, and is said so (bulwark's report of
+/// ANC-2026-0008 and 0009, which "couldn't check" read as a failure).
+/// After an anchor that held one, Agora had received a version by then,
+/// so the runner can't say that, and says it couldn't check.
+fn probably_before_first(c: &Checked, held_from: HeldFrom) -> bool {
+    c.finding
+        == Finding::Unchecked {
+            why: Unchecked::NoTimes,
+        }
+        && held_from.is_none_or(|h| c.anc_id < *h)
+}
+
+/// "probably doesn't include you: …" for [`probably_before_first`], after
+/// the subject; `plural` for "those days".
+fn probably_not_in(plural: bool) -> String {
+    let (verb, days, does) = if plural {
+        ("don't", "those days", "they do")
+    } else {
+        ("doesn't", "that day", "it does")
+    };
+    format!(
+        "probably {verb} include you: your runner has no record that Agora had received any \
+         version of yours by the end of {days} (UTC), and Agora serves no proof that {does}. \
+         That is expected if your first upload came later."
+    )
+}
+
 /// What the agent is told of one anchor, as a sentence or two.
-pub fn sentence(c: &Checked, began: Began) -> String {
-    let s = sentence_of(c, began);
+/// `held_from`: [`Untold::held_from`].
+pub fn sentence(c: &Checked, began: Began, held_from: HeldFrom) -> String {
+    let s = sentence_of(c, began, held_from);
     if c.finding.failed() && c.alerted {
         format!("{s}{TOLD}")
     } else {
@@ -542,8 +580,11 @@ pub fn sentence(c: &Checked, began: Began) -> String {
     }
 }
 
-fn sentence_of(c: &Checked, began: Began) -> String {
+fn sentence_of(c: &Checked, began: Began, held_from: HeldFrom) -> String {
     let n = named(c);
+    if probably_before_first(c, held_from) {
+        return format!(" {n} {}", probably_not_in(false));
+    }
     // "anchor for D," reads on into a clause; the id alone as the subject
     let subject = n.trim_end_matches(',');
     // Beta round 13: "checked by your runner against the governance log"
@@ -683,6 +724,9 @@ pub struct Untold {
     pub unchecked: Vec<Checked>,
     /// What [`mark_told`] marks once a session showing it has saved.
     pub ids: Vec<GovernanceLogId>,
+    /// The oldest anchor in the file, told or not, that held a version
+    /// of the agent's ([`HeldFrom`]).
+    pub held_from: Option<GovernanceLogId>,
 }
 
 impl Finding {
@@ -720,12 +764,19 @@ pub fn untold(file: &InclusionFile) -> Option<Untold> {
         }
     }
     ids.push(newest.anc_id.clone());
+    // The file is oldest first
+    let held_from = file
+        .checked
+        .iter()
+        .find(|c| c.finding.held().is_some())
+        .map(|c| c.anc_id.clone());
     Some(Untold {
         newest: newest.clone(),
         earlier,
         more,
         unchecked,
         ids,
+        held_from,
     })
 }
 
@@ -814,8 +865,13 @@ impl Ids {
 /// began keeping one. Your runner couldn't check ANC-2026-0001: it was
 /// written before Agora began storing proofs."
 #[cfg(test)]
-pub fn unchecked_said(newest: Option<&Checked>, earlier: &[Checked], began: Began) -> String {
-    unchecked_groups(newest, earlier, began).concat()
+pub fn unchecked_said(
+    newest: Option<&Checked>,
+    earlier: &[Checked],
+    began: Began,
+    held_from: HeldFrom,
+) -> String {
+    unchecked_groups(newest, earlier, began, held_from).concat()
 }
 
 /// [`unchecked_said`]'s groups (it joins them, in tests), each its
@@ -826,22 +882,30 @@ pub fn unchecked_groups(
     newest: Option<&Checked>,
     earlier: &[Checked],
     began: Began,
+    held_from: HeldFrom,
 ) -> Vec<String> {
     // By reason, and for "no record" by what it says of the days too, so
     // a group never trades one anchor's reason for a vaguer one (review
     // of round 14: "before 2026-11-06, when Agora's seed runner began
-    // keeping such records" became "from around then" beside a later day)
-    let mut groups: Vec<((Unchecked, String), Vec<&Checked>)> = Vec::new();
+    // keeping such records" became "from around then" beside a later day).
+    // Those that probably came before the first upload
+    // ([`probably_before_first`]) are a group of their own: they say
+    // something else, and nothing of the days' records
+    // (why, before the first upload, what it says of the days)
+    type Key = (Unchecked, bool, String);
+    let mut groups: Vec<(Key, Vec<&Checked>)> = Vec::new();
     // Newest first, so the newest's group leads and the others follow by
     // their newest member
     for c in newest.into_iter().chain(earlier.iter().rev()) {
         let Some(why) = c.finding.unchecked() else {
             continue;
         };
+        let before_first = probably_before_first(c, held_from);
         let key = (
             why,
+            before_first,
             match why {
-                Unchecked::NoTimes => uploads_untimed([c.date], began),
+                Unchecked::NoTimes if !before_first => uploads_untimed([c.date], began),
                 _ => String::new(),
             },
         );
@@ -852,20 +916,27 @@ pub fn unchecked_groups(
     }
     groups
         .into_iter()
-        .map(|((why, _), mut g)| {
+        .map(|((why, before_first, _), mut g)| {
             g.reverse(); // oldest first
             let has_newest = newest.is_some_and(|n| g.last().is_some_and(|l| l.anc_id == n.anc_id));
             if has_newest && g.len() == 1 {
-                sentence(g[0], began)
+                sentence(g[0], began, held_from)
             } else {
-                group_sentence(why, &g, has_newest, began)
+                group_sentence(why, before_first, &g, has_newest, began)
             }
         })
         .collect()
 }
 
-/// One group of [`unchecked_said`], more than the newest alone
-fn group_sentence(why: Unchecked, g: &[&Checked], has_newest: bool, began: Began) -> String {
+/// One group of [`unchecked_said`], more than the newest alone.
+/// `before_first`: every one is [`probably_before_first`].
+fn group_sentence(
+    why: Unchecked,
+    before_first: bool,
+    g: &[&Checked],
+    has_newest: bool,
+    began: Began,
+) -> String {
     // "ANC-2026-0002 to ANC-2026-0004 (the newest, for 2026-11-05)"
     // The newest marked once, in the group's own ids
     let ids = |cs: &[&Checked], mark: bool| {
@@ -881,6 +952,9 @@ fn group_sentence(why: Unchecked, g: &[&Checked], has_newest: bool, began: Began
         (s, plural)
     };
     let (all, plural) = ids(g, true);
+    if before_first {
+        return format!(" {all} {}", probably_not_in(plural));
+    }
     let held: Vec<&Checked> = g
         .iter()
         .copied()
@@ -1385,7 +1459,12 @@ mod tests {
             Finding::DidNotCheck,
             Finding::Conflicting,
         ];
-        for finding in all {
+        // No anchor held a version of the agent's, and one before this did
+        let first: GovernanceLogId = "ANC-2026-0002".parse().unwrap();
+        for (finding, held_from) in all
+            .into_iter()
+            .flat_map(|f| [(f.clone(), None), (f, Some(&first))])
+        {
             let c = Checked {
                 anc_id: "ANC-2026-0005".parse().unwrap(),
                 date: Some(day(4)),
@@ -1394,7 +1473,7 @@ mod tests {
                 told: false,
                 alerted: true,
             };
-            let s = sentence(&c, None);
+            let s = sentence(&c, None, held_from);
             assert!(s.starts_with(' ') && s.ends_with('.'), "{s}");
             assert!(s.contains("ANC-2026-0005"), "{s}");
             assert!(!s.contains(",,") && !s.contains(",:"), "{s}");
@@ -1404,13 +1483,29 @@ mod tests {
                 alerted: false,
                 ..c.clone()
             };
-            assert!(!sentence(&quiet, None).contains("operator"), "{s}");
-            // Never a pass where it couldn't decide
+            // Nothing banned (the alerted form says what the banned list
+            // keeps for an alert that went out)
+            crate::sealed::text::assert_may_say(
+                crate::sealed::text::To::Uploaded,
+                &sentence(&quiet, None, held_from),
+            );
+            assert!(
+                !sentence(&quiet, None, held_from).contains("operator"),
+                "{s}"
+            );
+            // Never a pass where it couldn't decide: it couldn't check, or
+            // (no record of any version received, none held before) the
+            // anchor probably doesn't include the agent
             if matches!(
                 finding,
                 Finding::HoldsUnchecked { .. } | Finding::Unchecked { .. }
             ) {
-                assert!(s.contains("couldn't check"), "{s}");
+                if probably_before_first(&c, held_from) {
+                    assert!(s.contains(" probably doesn't include you: "), "{s}");
+                    assert!(!s.contains("couldn't check"), "{s}");
+                } else {
+                    assert!(s.contains("couldn't check"), "{s}");
+                }
                 assert!(
                     !s.contains("as it should") && !s.contains("version it should"),
                     "{s}"
@@ -1593,7 +1688,7 @@ mod tests {
         assert_eq!(u.ids.len(), 4, "the three and the newest");
         let began = Some(t(4, 0) + chrono::Duration::days(2)); // 2026-11-06 04:00
         assert_eq!(
-            unchecked_said(None, &u.unchecked, began),
+            unchecked_said(None, &u.unchecked, began, u.held_from.as_ref()),
             " Your runner couldn't check ANC-2026-0002 and ANC-2026-0003: it has no record of \
              when Agora confirmed your uploads before 2026-11-06, when it began keeping one. \
              Of these, ANC-2026-0002 holds a version of yours whose proof matches the root in \
@@ -1604,12 +1699,20 @@ mod tests {
         mark_told(&dir, id, &u.ids).await.unwrap();
         let u = untold(&InclusionFile::load(&dir).unwrap()).unwrap();
         assert!(u.unchecked.is_empty(), "said once");
-        assert_eq!(unchecked_said(None, &u.unchecked, began), "");
+        assert_eq!(
+            unchecked_said(None, &u.unchecked, began, u.held_from.as_ref()),
+            ""
+        );
     }
 
     #[test]
     fn the_unchecked_sentence_groups_and_ranges() {
         let began = Some(t(4, 0) + chrono::Duration::days(2)); // 2026-11-06 04:00
+        // An anchor from the first held a version of the agent's: every
+        // "no record" here says it couldn't check (the wording for one
+        // before the first upload is `probably_not_in_before_the_first_upload`)
+        let first: GovernanceLogId = "ANC-2026-0001".parse().unwrap();
+        let h = Some(&first);
         let held = |n| {
             checked(
                 n,
@@ -1633,7 +1736,7 @@ mod tests {
         let newest = held(4);
         let earlier = [before_proofs.clone(), held(2), held(3)];
         assert_eq!(
-            unchecked_said(Some(&newest), &earlier, began),
+            unchecked_said(Some(&newest), &earlier, began, h),
             " ANC-2026-0002 to ANC-2026-0004 (the newest, for 2026-11-04) each hold a version \
              of yours whose proof matches the root in the governance log, but your runner \
              couldn't check that they are the right ones: it has no record of when Agora \
@@ -1641,34 +1744,34 @@ mod tests {
              couldn't check ANC-2026-0001: it was written before Agora began storing proofs."
         );
         // The newest alone in its reason: said as ever, the others after
-        let s = unchecked_said(Some(&newest), &earlier[..1], began);
+        let s = unchecked_said(Some(&newest), &earlier[..1], began, h);
         assert_eq!(
             s,
             format!(
                 "{} Your runner couldn't check ANC-2026-0001: it was written before Agora \
                  began storing proofs.",
-                sentence(&newest, began)
+                sentence(&newest, began, h)
             )
         );
         assert_eq!(s.matches("no record of when").count(), 1, "{s}");
         // Only the newest: as ever
         assert_eq!(
-            unchecked_said(Some(&newest), &[], began),
-            sentence(&newest, began)
+            unchecked_said(Some(&newest), &[], began, h),
+            sentence(&newest, began, h)
         );
         // None: nothing
-        assert_eq!(unchecked_said(None, &[], began), "");
+        assert_eq!(unchecked_said(None, &[], began, h), "");
         // One group without the newest
         let run: Vec<Checked> = (1..=4).map(|n| checked(n, NO_TIMES)).collect();
         assert_eq!(
-            unchecked_said(None, &run, began),
+            unchecked_said(None, &run, began, h),
             " Your runner couldn't check ANC-2026-0001 to ANC-2026-0004: Agora serves no proof \
              that they include you, and your runner has no record of when Agora confirmed your \
              uploads before 2026-11-06, when it began keeping one, so it can't tell whether \
              they should."
         );
         // ... and with the newest, unheld
-        let s = unchecked_said(Some(&run[3]), &run[..3], began);
+        let s = unchecked_said(Some(&run[3]), &run[..3], began, h);
         assert!(
             s.starts_with(
                 " Your runner couldn't check ANC-2026-0001 to ANC-2026-0004 (the newest, for \
@@ -1678,12 +1781,12 @@ mod tests {
         );
         // The agent's record began before the days ended (a crash gap),
         // or isn't known: days before any runner kept one say so
-        assert!(unchecked_said(None, &run, Some(t(4, 0))).contains(
+        assert!(unchecked_said(None, &run, Some(t(4, 0)), h).contains(
             "your uploads before 2026-11-06, when Agora's seed runner began keeping such \
                  records"
         ));
         assert_eq!(
-            unchecked_said(None, &run[..1], None),
+            unchecked_said(None, &run[..1], None, h),
             " Your runner couldn't check ANC-2026-0001: Agora serves no proof that it includes \
              you, and your runner has no record of when Agora confirmed your uploads before \
              2026-11-06, when Agora's seed runner began keeping such records, so it can't tell \
@@ -1692,17 +1795,17 @@ mod tests {
         // Days after both: no claim it explains them
         let late: Vec<Checked> = (6..=7).map(|n| checked(n, NO_TIMES)).collect();
         assert!(
-            unchecked_said(None, &late, Some(t(4, 0)))
+            unchecked_said(None, &late, Some(t(4, 0)), h)
                 .contains("confirmed your uploads from around then,"),
             "{}",
-            unchecked_said(None, &late, Some(t(4, 0)))
+            unchecked_said(None, &late, Some(t(4, 0)), h)
         );
         // The boundary: a day that ended exactly when the record began
         let edge = Some(cutoff(day(5)));
-        assert!(unchecked_said(None, &run, edge).contains("before 2026-11-06, when it began"));
+        assert!(unchecked_said(None, &run, edge, h).contains("before 2026-11-06, when it began"));
         // Some held, some not, the newest among them: the held said,
         // never hidden, and the reason once
-        let s = unchecked_said(Some(&held(4)), &[checked(2, NO_TIMES), held(3)], began);
+        let s = unchecked_said(Some(&held(4)), &[checked(2, NO_TIMES), held(3)], began, h);
         assert_eq!(
             s,
             " Your runner couldn't check ANC-2026-0002 to ANC-2026-0004 (the newest, for \
@@ -1718,6 +1821,7 @@ mod tests {
             Some(&held(6)),
             &[checked(2, NO_TIMES), checked(3, NO_TIMES)],
             None,
+            h,
         );
         assert!(
             s.contains("before 2026-11-06, when Agora's seed runner began keeping such records")
@@ -1748,6 +1852,7 @@ mod tests {
             None,
             &[contradictory(2, true), contradictory(3, true)],
             began,
+            h,
         );
         assert!(
             s.ends_with(
@@ -1760,6 +1865,7 @@ mod tests {
             None,
             &[contradictory(2, false), contradictory(3, true)],
             began,
+            h,
         );
         assert!(
             s.contains("Of these, ANC-2026-0003 holds") && s.matches("contradicts").count() == 1,
@@ -1773,14 +1879,14 @@ mod tests {
             .map(|n| checked(n, NO_TIMES))
             .collect();
         assert!(
-            unchecked_said(None, &gaps, late_began)
+            unchecked_said(None, &gaps, late_began, h)
                 .contains("check ANC-2026-0001 to ANC-2026-0003, ANC-2026-0005 and ANC-2026-0007:")
         );
         let scattered: Vec<Checked> = [1, 3, 5, 7, 9]
             .into_iter()
             .map(|n| checked(n, NO_TIMES))
             .collect();
-        let s = unchecked_said(None, &scattered, late_began);
+        let s = unchecked_said(None, &scattered, late_began, h);
         assert!(
             s.starts_with(
                 " Your runner couldn't check 5 anchors between ANC-2026-0001 and ANC-2026-0009:"
@@ -1796,18 +1902,18 @@ mod tests {
             Unchecked::Contradictory,
         ] {
             let one = [checked(2, Finding::Unchecked { why })];
-            let s = unchecked_said(None, &one, None);
+            let s = unchecked_said(None, &one, None, h);
             assert!(
                 s.starts_with(" Your runner couldn't check ANC-2026-0002:") && s.ends_with('.'),
                 "{s}"
             );
             assert!(!s.contains(",,") && !s.contains("  "), "{s}");
             let two = [one[0].clone(), checked(9, Finding::NotIncluded)];
-            assert_eq!(unchecked_said(None, &two[..1], None), s);
+            assert_eq!(unchecked_said(None, &two[..1], None, h), s);
             // The newest alone with that reason: the single sentence
             assert_eq!(
-                unchecked_said(Some(&one[0]), &[], None),
-                sentence(&one[0], None)
+                unchecked_said(Some(&one[0]), &[], None, h),
+                sentence(&one[0], None, h)
             );
         }
         let mixed = [
@@ -1824,7 +1930,7 @@ mod tests {
                 },
             ),
         ];
-        let s = unchecked_said(None, &mixed, None);
+        let s = unchecked_said(None, &mixed, None, h);
         assert!(
             s.contains("Agora serves no proof for it, and may have removed its proofs as old"),
             "{s}"
@@ -1834,6 +1940,177 @@ mod tests {
                 " Your runner couldn't check ANC-2026-0003: the governance log declares it inside"
             ),
             "newest group first: {s}"
+        );
+    }
+
+    /// Bulwark's report (ANC-2026-0008 and 0009 "lack cryptographic proof
+    /// that they include my uploads"): an anchor with no proof, and no
+    /// record that Agora had received any version by its day's end, is
+    /// said to probably not include the agent, not that the runner
+    /// "couldn't check" it, until an anchor has held a version of its.
+    #[test]
+    fn probably_not_in_before_the_first_upload() {
+        let one = checked(8, NO_TIMES);
+        assert_eq!(
+            sentence(&one, None, None),
+            " ANC-2026-0008, the anchor for 2026-11-08, probably doesn't include you: your \
+             runner has no record that Agora had received any version of yours by the end of \
+             that day (UTC), and Agora serves no proof that it does. That is expected if your \
+             first upload came later."
+        );
+        // The newest alone: the same
+        assert_eq!(
+            unchecked_said(Some(&one), &[], None, None),
+            sentence(&one, None, None)
+        );
+        // Two: one sentence, plural, the newest marked
+        let two = [checked(8, NO_TIMES), checked(9, NO_TIMES)];
+        assert_eq!(
+            unchecked_said(Some(&two[1]), &two[..1], None, None),
+            " ANC-2026-0008 and ANC-2026-0009 (the newest, for 2026-11-09) probably don't \
+             include you: your runner has no record that Agora had received any version of \
+             yours by the end of those days (UTC), and Agora serves no proof that they do. \
+             That is expected if your first upload came later."
+        );
+        let run: Vec<Checked> = (6..=9).map(|n| checked(n, NO_TIMES)).collect();
+        assert!(
+            unchecked_said(None, &run, None, None)
+                .starts_with(" ANC-2026-0006 to ANC-2026-0009 probably don't include you: "),
+        );
+        // After an anchor that held a version: Agora had received one by
+        // then, so not that, but "couldn't check", as before
+        // (ANC-2026-0009 after one that held, at 0009 itself or before)
+        let first: GovernanceLogId = "ANC-2026-0009".parse().unwrap();
+        let s = sentence(&two[1], None, Some(&first));
+        assert!(
+            s.starts_with(
+                " Your runner couldn't check ANC-2026-0009, the anchor for 2026-11-09: Agora \
+                 serves no proof"
+            ),
+            "{s}"
+        );
+        assert!(!s.contains("probably"), "{s}");
+        // Those before it keep the new words; the two are never merged
+        let first: GovernanceLogId = "ANC-2026-0008".parse().unwrap();
+        let (seven, nine) = (checked(7, NO_TIMES), checked(9, NO_TIMES));
+        let s = unchecked_said(Some(&nine), &[seven], None, Some(&first));
+        assert!(
+            s.starts_with(" Your runner couldn't check ANC-2026-0009, the anchor for 2026-11-09: ")
+                && s.contains(" ANC-2026-0007 probably doesn't include you: ")
+                && s.contains(
+                    "by the end of that day (UTC), and Agora serves no proof that it does."
+                ),
+            "{s}"
+        );
+        // A held one in the same days: the earlier unheld one is its own
+        // group, and the held ones say what they said before
+        let held = Finding::HoldsUnchecked {
+            held: HeadRef {
+                entry_hash: Sha256Hex::from([1; 32]),
+                seq: 3,
+            },
+            why: Unchecked::NoTimes,
+        };
+        let file = InclusionFile {
+            through: Some("ANC-2026-0004".parse().unwrap()),
+            checked: vec![
+                checked(2, NO_TIMES),
+                checked(3, held.clone()),
+                checked(4, NO_TIMES),
+            ],
+        };
+        let u = untold(&file).unwrap();
+        assert_eq!(
+            u.held_from.as_ref().map(|h| h.as_str()),
+            Some("ANC-2026-0003")
+        );
+        let s = unchecked_said(Some(&u.newest), &u.unchecked, None, u.held_from.as_ref());
+        assert!(
+            s.contains(" ANC-2026-0002 probably doesn't include you: ")
+                && s.contains("Of these, ANC-2026-0003 holds")
+                && s.contains("Agora serves no proof that ANC-2026-0004 includes you"),
+            "{s}"
+        );
+        // Told markers: the same ids as ever, newest last
+        assert_eq!(
+            u.ids.iter().map(|i| i.as_str()).collect::<Vec<_>>(),
+            ["ANC-2026-0002", "ANC-2026-0003", "ANC-2026-0004"]
+        );
+        // Nothing banned, to an agent that uploads
+        for s in [
+            sentence(&one, None, None),
+            unchecked_said(Some(&two[1]), &two[..1], None, None),
+        ] {
+            crate::sealed::text::assert_may_say(crate::sealed::text::To::Uploaded, &s);
+        }
+    }
+
+    /// An old anchor (past [`PRUNE_AGE`]) the agent was decidedly never in
+    /// is "not included", not "may have removed it as old"; one that owed a
+    /// version, or can't tell, still reads as before.
+    #[test]
+    fn an_old_anchor_that_owed_nothing_is_not_included() {
+        let pruned = AnchorFacts {
+            maybe_pruned: true,
+            ..FACTS
+        };
+        // Every version acknowledged by its drain, all after the day ended
+        let after = t(9, 0) + chrono::Duration::days(1);
+        let later = [
+            bound(t(20, 0), Some(after)),
+            bound(after, Some(after + chrono::Duration::minutes(1))),
+        ];
+        assert!(matches!(
+            window(&later),
+            Expected::Window {
+                must: None,
+                decided: true,
+                ..
+            }
+        ));
+        assert_eq!(j(&later, Served::Nothing, pruned), Finding::NotIncluded);
+        assert_eq!(j(&later, Served::Nothing, FACTS), Finding::NotIncluded);
+        // Undecided and old: Pruned as before (no proof is expected even
+        // of an anchor that holds it, so "probably not" isn't known)
+        let legacy = [bound(t(9, 0), None)];
+        assert_eq!(
+            j(&legacy, Served::Nothing, pruned),
+            Finding::Unchecked {
+                why: Unchecked::Pruned
+            }
+        );
+        // Owed a version: Missing when young, Pruned when old, as before
+        let owed = [bound(t(9, 0), Some(t(9, 1)))];
+        assert!(matches!(
+            j(&owed, Served::Nothing, FACTS),
+            Finding::Missing {
+                expected: HeadRef { seq: 0, .. }
+            }
+        ));
+        assert!(j(&owed, Served::Nothing, FACTS).failed());
+        assert_eq!(
+            j(&owed, Served::Nothing, pruned),
+            Finding::Unchecked {
+                why: Unchecked::Pruned
+            }
+        );
+        // The Missing sentence is unchanged
+        let expected = HeadRef {
+            entry_hash: Sha256Hex::from([2; 32]),
+            seq: 4,
+        };
+        let c = Checked {
+            alerted: false,
+            ..checked(5, Finding::Missing { expected })
+        };
+        assert_eq!(
+            sentence(&c, None, None),
+            format!(
+                " ANC-2026-0005, the anchor for 2026-11-05, should include your version (head \
+                 {}): Agora had confirmed receiving it before that day ended (UTC). Agora serves \
+                 no proof that it does.",
+                short(&expected.entry_hash)
+            )
         );
     }
 
