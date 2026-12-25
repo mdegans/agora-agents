@@ -598,10 +598,30 @@ pub fn log(r: &OperatorLogResponse) -> String {
                         }
                         SuspensionCauseRecord::Unknown => format!("for a cause {NEWER}"),
                     };
+                    let ends = match deadline {
+                        Some(at) => format!("revoked after {} unless contested", time(at)),
+                        // A freeze's: no clock runs on it (agentkit 0.201)
+                        None => "with no deadline".into(),
+                    };
+                    format!("suspended {} {why}, {ends}", factor(target))
+                }
+                OperatorActionDetail::CredentialReinstate {
+                    target,
+                    suspension,
+                    by,
+                    case,
+                    counts_as_new,
+                } => {
+                    let age = if *counts_as_new {
+                        "; it counts as added now"
+                    } else {
+                        ""
+                    };
                     format!(
-                        "suspended {} {why}, revoked after {} unless contested",
+                        "restored {} (suspended in entry {suspension}) by its own tap and one of \
+                         {}, settling recovery case {case}{age}",
                         factor(target),
-                        time(deadline)
+                        factor(by)
                     )
                 }
                 OperatorActionDetail::CredentialContest {
@@ -1681,7 +1701,7 @@ mod tests {
             OperatorActionDetail::CredentialSuspend {
                 target: target.clone(),
                 cause: SuspensionCauseRecord::Direct { by: tapper.clone() },
-                deadline,
+                deadline: Some(deadline),
             },
         );
         assert!(direct.contains("suspended key laptop"), "{direct}");
@@ -1698,17 +1718,49 @@ mod tests {
                         nickname: "Root".into(),
                     },
                     root_entry,
-                    by: tapper,
+                    by: tapper.clone(),
                 },
-                deadline,
+                deadline: Some(deadline),
             },
         );
         assert!(
             cascade.contains("because passkey Root") && cascade.contains(&root_entry.to_string()),
             "{cascade}"
         );
+        let frozen = entry_text(
+            None,
+            OperatorActionDetail::CredentialSuspend {
+                target: target.clone(),
+                cause: SuspensionCauseRecord::Freeze { freeze: root_entry },
+                deadline: None,
+            },
+        );
+        assert!(
+            frozen.contains(", with no deadline") && !frozen.contains("revoked"),
+            "{frozen}"
+        );
         let case = OperatorRecoveryCaseId::new();
         let suspension = OperatorActionId::new();
+        for counts_as_new in [false, true] {
+            let back = entry_text(
+                None,
+                OperatorActionDetail::CredentialReinstate {
+                    target: target.clone(),
+                    suspension,
+                    by: tapper.clone(),
+                    case,
+                    counts_as_new,
+                },
+            );
+            assert!(back.contains("restored key laptop"), "{back}");
+            assert!(back.contains("one of passkey Tapper"), "{back}");
+            assert!(back.contains(&case.to_string()), "{back}");
+            assert_eq!(
+                back.contains("counts as added now"),
+                counts_as_new,
+                "{back}"
+            );
+        }
         let contest = entry_text(
             None,
             OperatorActionDetail::CredentialContest {
