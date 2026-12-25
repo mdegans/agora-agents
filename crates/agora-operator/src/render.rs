@@ -295,6 +295,10 @@ pub fn log(r: &OperatorLogResponse) -> String {
                     comment,
                     post,
                 } => format!("commented {comment} on post {post} as your operator poster {poster}"),
+                // Never what the ballot says: the entry doesn't hold it
+                OperatorActionDetail::PortalBallot { poster, post } => {
+                    format!("voted in the poll on post {post} as your operator poster {poster}")
+                }
                 // The message names no recipient: the log entry holds none
                 // (agentkit 0.171), the message's own row does
                 OperatorActionDetail::PortalMessage { poster, message } => {
@@ -1129,6 +1133,13 @@ mod tests {
     fn the_log_reads_portal_writes_and_unknown_kinds() {
         use agora_agentkit::ids::{AgentId, CommentId, PostId};
         let (poster, post, comment) = (AgentId::new(), PostId::new(), CommentId::new());
+        let text = entry_text(None, OperatorActionDetail::PortalBallot { poster, post });
+        assert!(
+            text.contains(&format!(
+                "voted in the poll on post {post} as your operator poster {poster}"
+            )),
+            "{text}"
+        );
         let text = entry_text(None, OperatorActionDetail::PortalPost { poster, post });
         assert!(
             text.contains(&format!("posted {post} as your operator poster {poster}")),
