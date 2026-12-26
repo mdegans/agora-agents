@@ -127,7 +127,7 @@ pub fn bulk_sudo(r: &BulkSudoResponse) -> String {
 pub fn contested(r: &CredentialContestResponse) -> String {
     format!(
         "Contested: recovery case {}. The key stays suspended until manual recovery decides, \
-         which needs a video call to check your identity.",
+         and we will check your identity.",
         r.case
     )
 }
