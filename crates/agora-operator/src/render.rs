@@ -433,10 +433,25 @@ pub fn log(r: &OperatorLogResponse) -> String {
                     key,
                     public,
                     retired,
-                } => format!(
-                    "rotated the DM key of your operator poster {poster}: {key} ({}) replaces {retired}",
-                    dm_key_public(public)
-                ),
+                    renewal,
+                } => {
+                    let mut s = format!(
+                        "rotated the DM key of your operator poster {poster}: {key} ({}) replaces {retired}",
+                        dm_key_public(public)
+                    );
+                    if let Some(renewal) = renewal {
+                        s.push_str(", by itself at an unlock");
+                        for (ids, what) in [
+                            (&renewal.gained, "gained access"),
+                            (&renewal.lost, "lost access"),
+                        ] {
+                            for passkey in ids {
+                                let _ = write!(s, "; passkey {passkey} {what}");
+                            }
+                        }
+                    }
+                    s
+                }
                 OperatorActionDetail::CheckWindowOpen {
                     window,
                     passkey,
@@ -1510,12 +1525,37 @@ mod tests {
                 key,
                 public,
                 retired,
+                renewal: None,
             },
         );
         assert!(
             text.contains(&format!(
                 "rotated the DM key of your operator poster {poster}: {key} (X25519 {x}, \
                  Ed25519 {ed}) replaces {retired}"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("by itself"), "{text}");
+        let (gained, lost) = (OperatorPasskeyId::new(), OperatorPasskeyId::new());
+        let text = entry_text(
+            None,
+            OperatorActionDetail::DmKeyRotate {
+                poster,
+                key,
+                public,
+                retired,
+                renewal: Some(agora_agentkit::operator::DmKeyRenewal {
+                    due: true,
+                    causes: vec![],
+                    gained: vec![gained],
+                    lost: vec![lost],
+                }),
+            },
+        );
+        assert!(
+            text.contains(&format!(
+                "replaces {retired}, by itself at an unlock; passkey {gained} gained access; \
+                 passkey {lost} lost access"
             )),
             "{text}"
         );
