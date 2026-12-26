@@ -449,7 +449,42 @@ pub fn log(r: &OperatorLogResponse) -> String {
                                 let _ = write!(s, "; passkey {passkey} {what}");
                             }
                         }
+                        if let Some(maker) = renewal.maker_gone {
+                            let _ = write!(
+                                s,
+                                "; passkey {maker}, which made the last one, holds no copy key"
+                            );
+                        }
                     }
+                    s
+                }
+                // A removal that replaced the key too (agentkit 0.205)
+                OperatorActionDetail::DmDisableReplace {
+                    poster,
+                    key,
+                    public,
+                    retired,
+                    copy,
+                    passkey,
+                    recipients,
+                    rotation_due,
+                } => {
+                    let to: Vec<String> = recipients
+                        .iter()
+                        .map(|r| match r.passkey {
+                            Some(p) => format!("{} (passkey {p})", r.copy),
+                            None => format!("{} (recovery words)", r.copy),
+                        })
+                        .collect();
+                    let mut s = format!(
+                        "removed copy key {copy} of passkey {passkey} from the DM keys, and with \
+                         the same tap replaced the DM key of your operator poster {poster}: {key} \
+                         ({}) replaces {retired}, for copy key{} {}",
+                        dm_key_public(public),
+                        plural(to.len()),
+                        to.join(", ")
+                    );
+                    rotation_note(&mut s, rotation_due);
                     s
                 }
                 OperatorActionDetail::CheckWindowOpen {
@@ -1549,13 +1584,41 @@ mod tests {
                     causes: vec![],
                     gained: vec![gained],
                     lost: vec![lost],
+                    maker_gone: Some(lost),
                 }),
             },
         );
         assert!(
             text.contains(&format!(
                 "replaces {retired}, by itself at an unlock; passkey {gained} gained access; \
-                 passkey {lost} lost access"
+                 passkey {lost} lost access; passkey {lost}, which made the last one, holds no \
+                 copy key"
+            )),
+            "{text}"
+        );
+        let other = OperatorDmCopyKeyId::new();
+        let text = entry_text(
+            None,
+            OperatorActionDetail::DmDisableReplace {
+                poster,
+                key,
+                public,
+                retired,
+                copy,
+                passkey: lost,
+                recipients: vec![agora_agentkit::operator::DmKeyRecipient {
+                    copy: other,
+                    copy_public: public.x25519_public,
+                    passkey: Some(gained),
+                }],
+                rotation_due: vec![],
+            },
+        );
+        assert!(
+            text.contains(&format!(
+                "removed copy key {copy} of passkey {lost} from the DM keys, and with the same tap \
+                 replaced the DM key of your operator poster {poster}: {key} (X25519 {x}, Ed25519 \
+                 {ed}) replaces {retired}, for copy key {other} (passkey {gained})"
             )),
             "{text}"
         );

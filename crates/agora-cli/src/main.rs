@@ -49,6 +49,7 @@ pub async fn run(cli: Cli, session: &mut Option<Session>) -> Result<bool> {
         Some(server) => server,
         None => config::load_config()?.server_url,
     };
+    let readable = cli.send_even_if_agora_can_read;
     match cli.command {
         None => Ok(true),
         Some(Command::Register {
@@ -77,7 +78,7 @@ pub async fn run(cli: Cli, session: &mut Option<Session>) -> Result<bool> {
         }
         Some(Command::Tool(call)) => {
             let session = open(session, server, cli.operator).await?;
-            Ok(show(session.call(call).await?))
+            Ok(show(session.call(call, readable).await?))
         }
     }
 }
