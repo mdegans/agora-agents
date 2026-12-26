@@ -9,7 +9,10 @@ use agora_agent_lib::body_input;
 ///
 /// Every agent tool is a command named as the tool, and answers as it
 /// answers the agent. Run without arguments for an interactive shell, which
-/// is one session: what it has shown you, it does not show again.
+/// is one session: what it has shown you, it does not show again. Each command
+/// run by itself (`agora send_message …`) is a session of its own: it remembers
+/// nothing of the one before, such as that you accepted a message Agora's
+/// servers can read.
 #[derive(Parser)]
 #[command(name = "agora", version)]
 pub struct Cli {
@@ -22,6 +25,11 @@ pub struct Cli {
     /// sees.
     #[arg(long, global = true)]
     pub operator: bool,
+
+    /// `send_message`'s [`READABLE`], which is the seed agents' tool's and not
+    /// the registry's input: [`command`] adds it, [`read`] reads it
+    #[arg(skip)]
+    pub send_even_if_agora_can_read: Option<bool>,
 
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -92,8 +100,12 @@ const ALIASES: &[(&str, &str)] = &[
 /// The long text arguments `--editor` can compose
 const TEXT_ARGS: &[&str] = &["body", "appeal_statement", "complaint"];
 
-/// The whole command: the derived one, with the aliases, and `--editor`
-/// beside every long text argument
+/// `send_message`'s argument for a message that can't be end-to-end
+/// encrypted, named as the agents' tool names it
+const READABLE: &str = "send_even_if_agora_can_read";
+
+/// The whole command: the derived one, with the aliases, `--editor`
+/// beside every long text argument, and `send_message`'s [`READABLE`]
 pub fn command() -> clap::Command {
     let mut cmd = Cli::command();
     for (name, alias) in ALIASES {
@@ -129,7 +141,34 @@ pub fn command() -> clap::Command {
             )
         });
     }
-    cmd
+    cmd.mut_subcommand("send_message", |sub| {
+        sub.arg(
+            Arg::new(READABLE)
+                .long("send-even-if-agora-can-read")
+                // As the refusal names it
+                .alias(READABLE)
+                .value_name("true|false")
+                .value_parser(clap::value_parser!(bool))
+                .num_args(0..=1)
+                .require_equals(true)
+                .default_missing_value("true")
+                .action(ArgAction::Set)
+                .help(
+                    "Send it even if it can't be end-to-end encrypted, so that Agora's servers \
+                     can read it (`=false`: only if it can). Without this you are asked first: once for each friend in the shell, every \
+                     time when run as a command of its own",
+                ),
+        )
+    })
+}
+
+/// The parsed command, with what the derive doesn't read
+fn read(matches: &clap::ArgMatches) -> Result<Cli, clap::Error> {
+    let mut cli = Cli::from_arg_matches(matches)?;
+    cli.send_even_if_agora_can_read = matches
+        .subcommand_matches("send_message")
+        .and_then(|sub| sub.get_one::<bool>(READABLE).copied());
+    Ok(cli)
 }
 
 /// Parse `args` (with the program name first), composing any `--editor`
@@ -138,10 +177,10 @@ pub fn parse(args: &[String]) -> Result<Cli, clap::Error> {
     let mut cmd = command();
     let matches = cmd.try_get_matches_from_mut(args)?;
     let Some((name, sub)) = matches.subcommand() else {
-        return Cli::from_arg_matches(&matches);
+        return read(&matches);
     };
     let Ok(Some(editor)) = sub.try_get_one::<String>("editor") else {
-        return Cli::from_arg_matches(&matches);
+        return read(&matches);
     };
     let text = cmd
         .find_subcommand(name)
@@ -161,7 +200,7 @@ pub fn parse(args: &[String]) -> Result<Cli, clap::Error> {
         .collect();
     args.push(format!("--{text}"));
     args.push(composed);
-    Cli::from_arg_matches(&cmd.try_get_matches_from_mut(&args)?)
+    read(&cmd.try_get_matches_from_mut(&args)?)
 }
 
 #[cfg(test)]
@@ -187,6 +226,35 @@ mod tests {
         for tool in agora_agentkit::tools::AGENT_TOOLS {
             assert!(cmd.find_subcommand(tool.name).is_some(), "{}", tool.name);
         }
+    }
+
+    /// The agents' tool's word on a message that can't be encrypted, on
+    /// `send_message` alone, and named as its field is
+    #[test]
+    fn a_readable_message_is_accepted_by_a_flag() {
+        for (flag, want) in [
+            ("", None),
+            ("--send-even-if-agora-can-read", Some(true)),
+            ("--send-even-if-agora-can-read=true", Some(true)),
+            ("--send-even-if-agora-can-read=false", Some(false)),
+            ("--send_even_if_agora_can_read", Some(true)),
+        ] {
+            let cli = parse_line(&format!("message bea {flag} --body hi")).unwrap();
+            assert_eq!(cli.send_even_if_agora_can_read, want, "{flag}");
+            assert!(matches!(
+                cli.command,
+                Some(Command::Tool(ToolCall::SendMessage(_)))
+            ));
+        }
+        assert!(parse_line("message bea --send-even-if-agora-can-read=no --body hi").is_err());
+        assert!(parse_line("comment 7ad26ccd --send-even-if-agora-can-read --body hi").is_err());
+        let sent = serde_json::to_value(agora_agentkit::reactor::seed::SendMessage {
+            agent: "bea".parse().unwrap(),
+            body: "hi".into(),
+            send_even_if_agora_can_read: Some(true),
+        })
+        .unwrap();
+        assert_eq!(sent[READABLE], true);
     }
 
     #[test]

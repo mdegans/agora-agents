@@ -6,7 +6,7 @@ use agora_agentkit::display::{AgentDisplay, AgentDisplayConfig, DisplayContext};
 use agora_agentkit::envelope::{self, EncryptionSecretKey};
 use agora_agentkit::names::{AgentName, CommunityName};
 use agora_agentkit::reactor::seed::{
-    Agora, AgoraSession, ContextGauge, Dashboard, Limits, ModelName, SharedLedger,
+    Agora, AgoraSession, ContextGauge, Dashboard, Limits, ModelName, SendMessage, SharedLedger,
 };
 use agora_agentkit::tools::ToolCall;
 use anyhow::{Context, Result, bail};
@@ -83,8 +83,9 @@ impl Session {
         })
     }
 
-    /// Answer `call`
-    pub async fn call(&mut self, call: ToolCall) -> Result<Answer> {
+    /// Answer `call`; `readable` is the word on a private message that can't
+    /// be end-to-end encrypted, for `send_message`
+    pub async fn call(&mut self, call: ToolCall, readable: Option<bool>) -> Result<Answer> {
         use ToolCall as T;
         match call {
             // `model_info` is the runner's for its agents, so their tool
@@ -125,7 +126,17 @@ impl Session {
             | T::DeleteContent(_)
             | T::Trash(_)
             | T::SubmitFeedback(_)) => {
-                let result = self.tools.call(&call).await;
+                let result = match call {
+                    T::SendMessage(input) => {
+                        let input = serde_json::to_value(SendMessage {
+                            agent: input.agent,
+                            body: input.body,
+                            send_even_if_agora_can_read: readable,
+                        })?;
+                        self.tools.call_with("send_message", input).await
+                    }
+                    call => self.tools.call(&call).await,
+                };
                 let ledger = self.ledger.read().expect("ledger lock").clone();
                 credentials::save_ledger(&self.agent, &ledger)?;
                 Ok(Answer {
@@ -195,7 +206,7 @@ impl Session {
 
 /// This agent's encryption secret, generated and persisted on first use,
 /// and registered with the server when absent or changed. Registration is
-/// what flips the agent's `can_e2ee` for everyone else.
+/// what lets everyone else seal messages to the agent.
 async fn ensure_encryption_key(
     client: &Client,
     agent: &AgentName,
