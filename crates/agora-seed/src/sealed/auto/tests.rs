@@ -1041,6 +1041,70 @@ async fn a_failure_after_the_marker_is_not_the_opt_ins() {
     assert!(mails(&alerts, &sent).await.is_empty());
 }
 
+/// The real client's errors, through the calls the opt-in makes: what
+/// [`Skip::transient`] reads is their text, which agentkit may reword. A
+/// connection that breaks at any point may pass by itself; an answer this
+/// build can't read, and a refusal, won't
+#[tokio::test]
+async fn the_clients_own_errors_are_transient_when_the_connection_broke() {
+    use crate::sealed::api::SealedApi as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// What a server of `answer` makes of a read of the chain
+    async fn failed(answer: Option<&'static str>) -> Skip {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                if let Some(answer) = answer {
+                    let _ = sock.write_all(answer.as_bytes()).await;
+                }
+            }
+        });
+        read_chain(&url).await
+    }
+
+    async fn read_chain(url: &str) -> Skip {
+        let client = agora_agentkit::client::Client::new(url.parse().unwrap()).unwrap();
+        let (key, _) = agora_agentkit::crypto::generate_keypair();
+        let e = client
+            .chain(AgentId::from(uuid::Uuid::new_v4()), &key)
+            .await
+            .unwrap_err();
+        Skip::Failed(anyhow::Error::msg(e).context("reading the agent's chain on Agora"))
+    }
+
+    // Each that is tried again takes the client's own seconds: at once
+    let (cut_off, no_answer, nobody, down, unreadable, refused) = tokio::join!(
+        failed(Some(
+            "HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n[",
+        )),
+        failed(None),
+        read_chain("http://127.0.0.1:9/"),
+        failed(Some(
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        )),
+        failed(Some(
+            "HTTP/1.1 200 OK\r\ncontent-length: 7\r\nconnection: close\r\n\r\n\"other\"",
+        )),
+        failed(Some(
+            "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        )),
+    );
+    for (what, skip, transient) in [
+        ("an answer cut off", cut_off, true),
+        ("no answer", no_answer, true),
+        ("nobody there", nobody, true),
+        ("a 503", down, true),
+        ("an answer of another shape", unreadable, false),
+        ("a 403", refused, false),
+    ] {
+        assert_eq!(skip.transient(), transient, "{what}: {skip:#}");
+    }
+}
+
 /// What may pass by itself and what won't: Agora unreachable or a 5xx is
 /// transient; a refusal (another chain, a rotation, a stop, a 4xx) is not.
 #[test]

@@ -85,7 +85,7 @@ impl Session {
 
     /// Answer `call`; `readable` is the word on a private message that can't
     /// be end-to-end encrypted, for `send_message`
-    pub async fn call(&mut self, call: ToolCall, readable: Option<bool>) -> Result<Answer> {
+    pub async fn call(&mut self, call: ToolCall, readable: bool) -> Result<Answer> {
         use ToolCall as T;
         match call {
             // `model_info` is the runner's for its agents, so their tool
