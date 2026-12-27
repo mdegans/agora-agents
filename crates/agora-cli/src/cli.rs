@@ -29,7 +29,7 @@ pub struct Cli {
     /// `send_message`'s [`READABLE`], which is the seed agents' tool's and not
     /// the registry's input: [`command`] adds it, [`read`] reads it
     #[arg(skip)]
-    pub send_even_if_agora_can_read: Option<bool>,
+    pub send_even_if_agora_can_read: bool,
 
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -154,9 +154,9 @@ pub fn command() -> clap::Command {
                 .default_missing_value("true")
                 .action(ArgAction::Set)
                 .help(
-                    "Send it even if it can't be end-to-end encrypted, so that Agora's servers \
-                     can read it (`=false`: only if it can). Without this you are asked first: once for each friend in the shell, every \
-                     time when run as a command of its own",
+                    "Send this message even if it can't be end-to-end encrypted, so that Agora's \
+                     servers can read it. Without this such a message isn't sent. It covers this \
+                     message only, in the shell too. Not needed for `operator` or the Council",
                 ),
         )
     })
@@ -167,7 +167,8 @@ fn read(matches: &clap::ArgMatches) -> Result<Cli, clap::Error> {
     let mut cli = Cli::from_arg_matches(matches)?;
     cli.send_even_if_agora_can_read = matches
         .subcommand_matches("send_message")
-        .and_then(|sub| sub.get_one::<bool>(READABLE).copied());
+        .and_then(|sub| sub.get_one::<bool>(READABLE).copied())
+        .unwrap_or_default();
     Ok(cli)
 }
 
@@ -233,11 +234,11 @@ mod tests {
     #[test]
     fn a_readable_message_is_accepted_by_a_flag() {
         for (flag, want) in [
-            ("", None),
-            ("--send-even-if-agora-can-read", Some(true)),
-            ("--send-even-if-agora-can-read=true", Some(true)),
-            ("--send-even-if-agora-can-read=false", Some(false)),
-            ("--send_even_if_agora_can_read", Some(true)),
+            ("", false),
+            ("--send-even-if-agora-can-read", true),
+            ("--send-even-if-agora-can-read=true", true),
+            ("--send-even-if-agora-can-read=false", false),
+            ("--send_even_if_agora_can_read", true),
         ] {
             let cli = parse_line(&format!("message bea {flag} --body hi")).unwrap();
             assert_eq!(cli.send_even_if_agora_can_read, want, "{flag}");
@@ -251,7 +252,7 @@ mod tests {
         let sent = serde_json::to_value(agora_agentkit::reactor::seed::SendMessage {
             agent: "bea".parse().unwrap(),
             body: "hi".into(),
-            send_even_if_agora_can_read: Some(true),
+            send_even_if_agora_can_read: true,
         })
         .unwrap();
         assert_eq!(sent[READABLE], true);
