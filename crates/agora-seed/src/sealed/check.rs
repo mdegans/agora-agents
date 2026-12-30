@@ -408,9 +408,11 @@ pub enum Server {
     InStep,
     /// Agora couldn't be asked.
     Unchecked,
-    /// Anything else: uploads waiting, or a problem a line of its own
-    /// tells.
+    /// Agora has part of it: uploads wait.
     Other,
+    /// Agora's copy is not a part of this one (it lost versions, or holds
+    /// others), which a line of its own tells.
+    Differs,
     /// The agent doesn't upload: checked against the runner's own record
     /// ([`Kept`]), in full or from the last full check on ([`Checked`]).
     Local(Kept, Checked),
@@ -528,11 +530,13 @@ pub const LOCAL_UPLOADED_BEFORE: &str = ". Its files show versions of it uploade
      before; it has not asked Agora whether they are still there.";
 
 /// What an intact verdict shows and what it doesn't, where Agora's copy was
-/// read too (design § 7): one sentence, at its end. A verdict on a record
-/// kept on one machine says [`LOCAL_LIMITS`] instead, which claims less.
-pub const CHECK_LIMITS: &str = "A clean check shows that nothing in your sealed history was removed or changed without a \
-     mark that says so; it can't show that your operator, who holds your keys, never altered a \
-     version before it was sealed.";
+/// read too and is behind or in step ([`Server::InStep`], [`Server::Other`]):
+/// at its end. Only what was checked: versions that wait are no part of what
+/// Agora has, and ones set aside are no part of the line checked. Any other
+/// verdict says [`LOCAL_LIMITS`] instead, which claims less.
+pub const CHECK_LIMITS: &str = "This shows that your sealed history here is unbroken, and that what Agora has received of \
+     it wasn't changed since. It can't show changes made before that, or versions your operator \
+     set aside: the `memory` tool's `log` lists those your runner can still read.";
 
 /// Ends a local verdict, after its sizes.
 pub const LOCAL_CHECKED_BY: &str = "Checked by your runner with";
@@ -1126,7 +1130,7 @@ fn verdict_of(
             "intact on your operator's machine; your backup on Agora couldn't be checked this session.",
             String::new(),
         ),
-        Server::Other => ("intact.", String::new()),
+        Server::Other | Server::Differs => ("intact.", String::new()),
         Server::Local(kept, _) => (LOCAL_VERDICT, kept.sentence()),
     };
     let checked_by = match server {
@@ -1134,8 +1138,9 @@ fn verdict_of(
             "{LOCAL_CHECKED_BY} {VERIFIER}: links, signatures, and that your state matches the \
              last sealed version. {LOCAL_LIMITS}"
         ),
-        // Agora's copy unread: this machine's record is all that was checked
-        Server::Unchecked => format!(
+        // Agora's copy unread, or not this one's: this machine's record is all
+        // that vouches for it
+        Server::Unchecked | Server::Differs => format!(
             "Checked by {VERIFIER}: links, signatures, and that your state matches the last \
              sealed version. {LOCAL_LIMITS}"
         ),
@@ -1143,7 +1148,7 @@ fn verdict_of(
             "{LOCAL_CHECKED_BY} {VERIFIER}{LOCAL_CHECKED_SINCE} {}. {LOCAL_LIMITS}",
             day.format(super::text::DATE)
         ),
-        _ => format!(
+        Server::InStep | Server::Other => format!(
             "Checked by {VERIFIER}: links, signatures, and that your state matches the last \
              sealed version. {CHECK_LIMITS}"
         ),
@@ -2179,10 +2184,12 @@ async fn check_chain(
                     status = HeadStatus::LocalMissing;
                 }
             }
-            let said = if status == HeadStatus::Same {
-                Server::InStep
-            } else {
-                Server::Other
+            let said = match status {
+                HeadStatus::Same => Server::InStep,
+                HeadStatus::Pending | HeadStatus::Unchecked => Server::Other,
+                HeadStatus::LocalMissing | HeadStatus::ServerAhead | HeadStatus::Diverged => {
+                    Server::Differs
+                }
             };
             (status, said)
         }
@@ -2382,8 +2389,16 @@ pub struct Unfinished {
     pub owed: usize,
     /// Sealed files of erased versions that are still here.
     pub left: usize,
-    /// A record that has to be read to tell couldn't be.
+    /// A record that has to be read to tell couldn't be. Alone, no sign of an
+    /// erase at all ([`unread_summary`]).
     pub unread: bool,
+}
+
+impl Unfinished {
+    /// Whether an erase was found to be unfinished.
+    pub fn found(self) -> bool {
+        self.owed + self.left > 0
+    }
 }
 
 /// What is [`Unfinished`] of the erases in `line`. Reads only names and
@@ -2431,14 +2446,47 @@ async fn unfinished(seal: &AgentSeal, line: &[SignedStateEntry]) -> Unfinished {
                     event_type = "sealed_state_owed_unread",
                     agent_id = %seal.agent_id(),
                     error = %e,
-                    "whether an erase is still owed to the agent's history couldn't be read"
+                    "whether an erase is still owed to the agent's history couldn't be told"
                 );
+                super::records::Records::all(seal)
+                    .log_unread(seal.agent_id(), "telling whether an erase is unfinished");
                 unread = true;
                 0
             }
         },
     };
     Unfinished { owed, left, unread }
+}
+
+/// The run's one alert for agents with a record of their sealed history that
+/// couldn't be read, and no erase found unfinished: nothing says there ever
+/// was one.
+pub fn unread_summary(agents: &[(AgentId, String)]) -> Option<Alert> {
+    if agents.is_empty() {
+        return None;
+    }
+    let mut alert = Alert::new(
+        AlertKind::SealedStateRecordUnread,
+        format!(
+            "{} agent(s) have a record of their sealed history that couldn't be read",
+            agents.len()
+        ),
+    )
+    .count(agents.len())
+    .detail("agents", agents.len());
+    for (id, name) in agents.iter().take(SUMMARY_LIST) {
+        alert = alert.detail("agent", format!("{name} ({id})"));
+    }
+    if agents.len() > SUMMARY_LIST {
+        alert = alert.detail(
+            "more",
+            format!(
+                "{} more; each is a sealed_state_record_unread event in the run log",
+                agents.len() - SUMMARY_LIST
+            ),
+        );
+    }
+    Some(alert)
 }
 
 /// The run's one alert for agents with an erase left [`Unfinished`].
@@ -3427,6 +3475,7 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
         (To::Uploaded, Server::InStep),
         (To::Uploaded, Server::Unchecked),
         (To::Uploaded, Server::Other),
+        (To::Uploaded, Server::Differs),
     ];
     for checked in [Checked::Full, Checked::Since(day)] {
         servers.extend(never.map(|k| (To::Never, Server::Local(k, checked))));

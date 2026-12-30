@@ -2998,6 +2998,8 @@ struct StartFound {
     unopenable: Vec<(AgentId, String, sealed::check::Unopenable)>,
     /// Erases cut short, for one alert.
     unfinished: Vec<(AgentId, String, sealed::check::Unfinished)>,
+    /// Records that couldn't be read, with no erase found unfinished.
+    unread: Vec<(AgentId, String)>,
     /// The agents held, with their hold and its alert, sent at
     /// [`StartFound::settle`].
     held: Vec<(AgentId, String, sealed::check::Hold, alerts::Alert)>,
@@ -3075,6 +3077,9 @@ impl StartFound {
                     tell(run, id, hold, done.sent());
                 }
             }
+        }
+        if let Some(alert) = sealed::check::unread_summary(&self.unread) {
+            ctx.alerts.notify(alert);
         }
         if let Some(alert) = sealed::check::unfinished_summary(&self.unfinished) {
             ctx.alerts.notify(alert);
@@ -3211,7 +3216,11 @@ async fn check_agent(
         (outcome, checked) = check(&again, sizes).await;
     }
     found.vouches.extend(checked.vouch.map(|v| (id, v)));
-    if let Some(u) = checked.unfinished {
+    // The check logged the record: `sealed_state_record_unread`
+    if checked.unfinished.is_some_and(|u| !u.found()) {
+        found.unread.push((id, name.clone()));
+    }
+    if let Some(u) = checked.unfinished.filter(|u| u.found()) {
         tracing::error!(
             event_type = "sealed_state_erase_unfinished",
             agent = %name,

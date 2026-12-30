@@ -220,7 +220,7 @@ pub async fn accept(
         ),
         (None, None) => anyhow::bail!("--note is required: the agent reads it"),
         (_, Some(note)) => {
-            not_erased(&seal, id, &current).await?;
+            not_erased(&seal, id, &current)?;
             // What the agent will be shown beside the note: the last sealed
             // version against the state accepted. Local only, never logged
             let diff = match super::version::last_sealed(&seal, keys, api, id).await {
@@ -313,13 +313,14 @@ pub async fn accept(
 /// newest version again, as if nothing had gone. Known by the hash recorded
 /// when each version was sealed here, so only for versions sealed here; one
 /// whose state a version not erased holds too is no such state.
-async fn not_erased(
-    seal: &AgentSeal,
-    id: AgentId,
-    current: &serde_json::Value,
-) -> anyhow::Result<()> {
-    let mut items = seal.sent().await?;
-    items.extend(seal.outbox().await?);
+///
+/// Record by record: this is the command that frees a refused agent, and one
+/// that can't be read is no tombstone found. It is logged.
+fn not_erased(seal: &AgentSeal, id: AgentId, current: &serde_json::Value) -> anyhow::Result<()> {
+    use super::records::{LINE, Records};
+    let records = Records::numbered(seal, LINE);
+    records.log_unread(id, "telling whether the state accepted was erased");
+    let items = records.items;
     let erased: std::collections::HashSet<_> = items
         .iter()
         .filter(|i| i.entry.entry.kind == StateEntryKind::Deleted)
@@ -447,6 +448,19 @@ pub async fn rebase_locked(
     id: AgentId,
     note: &str,
 ) -> anyhow::Result<Rebased> {
+    let seal = AgentSeal::new(&state_dir.join(id.to_string()), id);
+    rebase_in(state_dir, keys, api, id, note)
+        .await
+        .map_err(|e| super::records::with_remedy(&seal, e))
+}
+
+async fn rebase_in(
+    state_dir: &Path,
+    keys: &KeyStore,
+    api: &dyn SealedApi,
+    id: AgentId,
+    note: &str,
+) -> anyhow::Result<Rebased> {
     let note = note.trim();
     anyhow::ensure!(!note.is_empty(), "--note is required: the agent reads it");
     let reach = super::version::reach(&state_dir.join(id.to_string()), keys, id);
@@ -520,7 +534,7 @@ pub async fn rebase_locked(
     let mut cleaned = 0;
     if !super::acts::fetched(&seal)?.is_empty() {
         let lock = super::session::take(state_dir, id, true).await?;
-        cleaned = super::acts::drop_fetched(&seal, &lock)?;
+        cleaned = super::acts::drop_fetched(&seal, &lock, &chain)?;
         tracing::warn!(
             event_type = "sealed_state_erased_refetch_deleted",
             agent_id = %id,
@@ -650,8 +664,8 @@ pub async fn rebase_locked(
     };
     // Whatever came of it: what was fetched of an erased version goes again
     let drop_fetched = || {
-        super::acts::drop_fetched(&seal, &lock)
-            .context("deleting what was fetched of an erased version; run this again")
+        super::acts::drop_fetched(&seal, &lock, &chain)
+            .context("deleting what was fetched of an erased version")
     };
     let head = match head {
         Ok(head) => head,

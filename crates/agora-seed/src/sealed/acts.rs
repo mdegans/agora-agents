@@ -26,11 +26,12 @@ use agora_agentkit::crypto::VerifyingKey;
 use agora_agentkit::enums::StateEntryKind;
 use agora_agentkit::govlog::Sha256Hex;
 use agora_agentkit::reactor::seed::memory::OperatorReason;
-use agora_agentkit::state::SignedStateEntry;
 use agora_agentkit::state::acts::{ActError, PasskeySite, SealedStateAct};
-use agora_agentkit::state::storage::{AgentSeal, OutboxItem, SealLock};
+use agora_agentkit::state::storage::{AgentSeal, OutboxItem, SealError, SealLock};
 use agora_agentkit::state::verify::HeadRef;
 use agora_agentkit::state::versions::Versions;
+use agora_agentkit::state::{SignedStateEntry, StateEntry};
+use anyhow::Context as _;
 
 /// Whether an entry of `kind` is a mark about another version and holds no
 /// state of its own.
@@ -210,27 +211,88 @@ fn blob_path(seal: &AgentSeal, sha: &Sha256Hex) -> std::path::PathBuf {
 }
 
 /// What [`FETCHED`] lists; nothing where there is none.
-pub fn fetched(seal: &AgentSeal) -> std::io::Result<Vec<Sha256Hex>> {
-    match std::fs::read(seal.dir().join(FETCHED)) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e),
-    }
+pub fn fetched(seal: &AgentSeal) -> anyhow::Result<Vec<Sha256Hex>> {
+    let path = seal.dir().join(FETCHED);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    serde_json::from_slice(&bytes).map_err(|e| {
+        let aside = seal
+            .dir()
+            .parent()
+            .unwrap_or(seal.dir())
+            .join(super::records::ASIDE);
+        anyhow::anyhow!(
+            "{path} is damaged ({:?}). It lists the sealed files of an erased version that a \
+             rebase had fetched and was to delete again. Set it aside, never delete it, and run \
+             this again: `mkdir -p '{aside}' && mv '{path}' '{aside}/{FETCHED}'`. A sealed file \
+             it listed may stay behind; the start check reports one it finds",
+            e.classify(),
+            path = path.display(),
+            aside = aside.display(),
+        )
+    })
 }
 
-/// Delete again what [`fetch_for_rebase`] fetched of erased versions: only
-/// what it listed, each of which wasn't here before. How many went.
-pub fn drop_fetched(seal: &AgentSeal, _lock: &SealLock) -> std::io::Result<usize> {
+/// Delete again what [`fetch_for_rebase`] fetched of erased versions. How
+/// many went. The list alone deletes nothing: only the content of a version
+/// that a tombstone recorded here (or on `line`, Agora's) erased, and that no
+/// other entry names. A listed file that isn't that is logged and stays.
+pub fn drop_fetched(
+    seal: &AgentSeal,
+    _lock: &SealLock,
+    line: &[SignedStateEntry],
+) -> anyhow::Result<usize> {
     let list = fetched(seal)?;
     if list.is_empty() {
         return Ok(0);
     }
+    // Every entry that could name one: with one unread, nothing goes
+    let records = super::records::Records::all(seal);
+    if !records.unread.is_empty() {
+        records.log_unread(seal.agent_id(), "deleting what a rebase had fetched");
+        return Err(super::records::with_remedy(
+            seal,
+            SealError::UnreadableRecord(records.unread[0].path.clone()).into(),
+        ));
+    }
+    let entries: HashMap<Sha256Hex, &StateEntry> = records
+        .items
+        .iter()
+        .map(|i| &i.entry)
+        .chain(line)
+        .map(|e| (e.entry_hash(), &e.entry))
+        .collect();
+    let erased: std::collections::HashSet<Sha256Hex> = entries
+        .values()
+        .filter(|e| e.kind == StateEntryKind::Deleted)
+        .filter_map(|e| e.target)
+        .collect();
+    let is_erased = |hash: &Sha256Hex, e: &StateEntry| match e.kind {
+        StateEntryKind::Reencoded => e.target.is_some_and(|t| erased.contains(&t)),
+        _ => erased.contains(hash),
+    };
     let mut gone = 0;
     for sha in &list {
+        let mut naming = entries
+            .iter()
+            .filter(|(_, e)| e.blob.as_ref().is_some_and(|b| b.sha256 == *sha))
+            .peekable();
+        if naming.peek().is_none() || !naming.all(|(hash, e)| is_erased(hash, e)) {
+            tracing::error!(
+                event_type = "sealed_state_fetched_not_erased",
+                agent_id = %seal.agent_id(),
+                blob = %sha,
+                "a sealed file listed as fetched of an erased version isn't one: not deleted"
+            );
+            continue;
+        }
         match std::fs::remove_file(blob_path(seal, sha)) {
             Ok(()) => gone += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     }
     let blobs = seal.dir().join("blobs");

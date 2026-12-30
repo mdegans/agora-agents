@@ -2021,6 +2021,18 @@ impl Enroller {
         note: Option<&str>,
         site: &agora_agentkit::state::acts::PasskeySite,
     ) -> anyhow::Result<Report> {
+        let seal = AgentSeal::new(&self.state_dir.join(id.to_string()), id);
+        self.resume_in(id, note, site)
+            .await
+            .map_err(|e| super::records::with_remedy(&seal, e))
+    }
+
+    async fn resume_in(
+        &self,
+        id: AgentId,
+        note: Option<&str>,
+        site: &agora_agentkit::state::acts::PasskeySite,
+    ) -> anyhow::Result<Report> {
         let note = note.map(str::trim).filter(|n| !n.is_empty());
         let agent_dir = self.state_dir.join(id.to_string());
         let seal = AgentSeal::new(&agent_dir, id);

@@ -220,6 +220,21 @@ impl Acted {
         *self.api.chain.lock().unwrap() = Ok(l);
     }
 
+    /// [`Self::upload_all`] of an agent whose line runs through `server`,
+    /// what Agora holds.
+    async fn upload_all_onto(&self, server: &[SignedStateEntry]) {
+        let seal = self.seal();
+        let mut chain = server.to_vec();
+        for item in seal.outbox().await.unwrap() {
+            let sha = item.entry.entry.blob.as_ref().unwrap().sha256;
+            let bytes = seal.read_blob(&sha).await.unwrap();
+            self.api.blobs.lock().unwrap().insert(sha, bytes);
+            seal.mark_sent(item.ord).await.unwrap();
+            chain.push(item.entry);
+        }
+        *self.api.chain.lock().unwrap() = Ok(chain);
+    }
+
     fn reader(&self, now: usize) -> MemoryReader {
         let current = MemoryId::of(&id_key(), self.id, &memory(now));
         MemoryReader::new(
@@ -799,6 +814,47 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
+/// Another line on Agora from the head on, from another machine, of a version
+/// that stands on its own. Everything of `a`'s is on Agora before.
+async fn fork_on_agora(a: &Acted) {
+    let there = super::TestDir::in_memory("acts-there");
+    copy_tree(&a.root, &there);
+    let tiny = serde_json::json!({ "memory": { "content": "Elsewhere." }, "soul": {} });
+    save(&there, a.id, tiny).await;
+    let other = AgentSeal::new(&there.join("state").join(a.id.to_string()), a.id);
+    let entry = other.outbox().await.unwrap().remove(0).entry;
+    let sha = entry.entry.blob.as_ref().unwrap().sha256;
+    let bytes = other.read_blob(&sha).await.unwrap();
+    a.api.blobs.lock().unwrap().insert(sha, bytes);
+    let mut chain = a.line().await;
+    chain.push(entry);
+    *a.api.chain.lock().unwrap() = Ok(chain);
+}
+
+/// Agora's `chain` goes on from another machine: an entry signed by the
+/// agent's key after its last, its content of no matter.
+async fn fork_after(a: &Acted, mut chain: Vec<SignedStateEntry>) {
+    let last = chain.last().unwrap();
+    let mut entry = last.entry.clone();
+    entry.seq += 1;
+    entry.prev_hash = Some(last.entry_hash());
+    entry.created_at += 1;
+    entry.blob.as_mut().unwrap().sha256 = Sha256Hex::from([0xaa; 32]);
+    entry.blob.as_mut().unwrap().encoding = agora_agentkit::state::BlobEncoding::Keyframe;
+    chain.push(entry.sign(&a.keys.signing(a.id).unwrap()));
+    *a.api.chain.lock().unwrap() = Ok(chain);
+}
+
+/// Run what a message tells the operator to: all between backticks.
+fn follow(message: &str) {
+    let command = message.split('`').nth(1).unwrap();
+    let done = std::process::Command::new("sh")
+        .args(["-ec", command])
+        .status()
+        .unwrap();
+    assert!(done.success(), "{command}");
+}
+
 /// What an operator's rebase or resume left: the state sealed on Agora's
 /// line, version 2 erased on it again, everything that isn't erased open.
 async fn erased_again(a: &Acted, onto: usize) {
@@ -854,20 +910,7 @@ async fn a_resume_writes_the_tombstone_again() {
 async fn a_rebase_writes_the_tombstone_again_and_a_cut_one_is_finished() {
     let a = Acted::new(true).await;
     a.upload_all().await;
-    // Another line on Agora, from another machine
-    let there = super::TestDir::in_memory("acts-there");
-    copy_tree(&a.root, &there);
-    let tiny = serde_json::json!({ "memory": { "content": "Elsewhere." }, "soul": {} });
-    save(&there, a.id, tiny).await;
-    let other = AgentSeal::new(&there.join("state").join(a.id.to_string()), a.id);
-    let entry = other.outbox().await.unwrap().remove(0).entry;
-    let sha = entry.entry.blob.as_ref().unwrap().sha256;
-    let bytes = other.read_blob(&sha).await.unwrap();
-    a.api.blobs.lock().unwrap().insert(sha, bytes);
-    let mut chain = a.line().await;
-    chain.push(entry);
-    *a.api.chain.lock().unwrap() = Ok(chain);
-
+    fork_on_agora(&a).await;
     let base = a.store_again(3, None).await;
     a.store_again(4, Some(&base)).await;
     a.store_again(5, Some(&base)).await;
@@ -1037,6 +1080,272 @@ async fn a_rebase_that_cannot_keep_the_erase_changes_nothing() {
     assert!(super::acts::fetched(&a.seal()).unwrap().is_empty());
 }
 
+/// The clean check claims only what was checked: with versions waiting, and
+/// after a rebase set some aside, which the count then leaves out.
+#[tokio::test]
+async fn a_clean_check_claims_no_more_than_it_checked() {
+    let a = Acted::new(true).await;
+    a.upload_all().await;
+    save(&a.root, a.id, state(6)).await;
+    let (said, _) = a.verdict(6, None).await;
+    assert!(said.contains(" intact. It has 6 versions "), "{said}");
+    assert!(said.ends_with(CHECK_LIMITS), "{said}");
+    // Agora loses the last two it had
+    a.upload_all().await;
+    let l = a.line().await;
+    *a.api.chain.lock().unwrap() = Ok(l[..5].to_vec());
+    super::accept::rebase(&a.state_dir(), &a.keys, &a.api, a.id, "a note")
+        .await
+        .unwrap();
+    super::notice::Notice::shown(&a.dir).unwrap();
+    a.upload_all_onto(&l[..5]).await;
+    let (said, _) = a.verdict(6, None).await;
+    assert!(said.contains(" It has 5 versions "), "{said}");
+    assert!(
+        said.ends_with(
+            " This shows that your sealed history here is unbroken, and that what Agora has \
+             received of it wasn't changed since. It can't show changes made before that, or \
+             versions your operator set aside: the `memory` tool's `log` lists those your runner \
+             can still read."
+        ),
+        "{said}"
+    );
+    // As it says: the one set aside is in the log
+    let out = a.reader(6).answer(log(), &a.api).await.text;
+    assert!(
+        row(&out, &l[5].entry_hash()).contains("off your main line")
+            || row(&out, &l[5].entry_hash()).contains("set aside"),
+        "{out}"
+    );
+}
+
+/// `sealed-accept --note` frees an agent whatever one record is: a damaged
+/// one is no tombstone. One found still counts, beside it.
+#[tokio::test]
+async fn an_accept_goes_past_a_record_it_cannot_read() {
+    for erased in [false, true] {
+        let a = match erased {
+            false => Acted::new(true).await,
+            true => Acted::erased(true).await,
+        };
+        a.upload_all().await;
+        let sent = a.seal().sent().await.unwrap();
+        // Version 4's, of no use to the question
+        let ord = sent[4].ord;
+        std::fs::write(
+            a.dir.join(format!("sealed/sent/{ord:020}.json")),
+            b"{ damaged",
+        )
+        .unwrap();
+        FsStorage::new(a.state_dir())
+            .save_sealed_raw(a.id, state(2))
+            .await
+            .unwrap();
+        a.seal().refuse("mismatch").await.unwrap();
+        let done =
+            super::accept::accept(&a.state_dir(), &a.keys, &a.api, a.id, Some("a note")).await;
+        assert_eq!(a.seal().is_refused().await.unwrap(), erased);
+        match erased {
+            false => drop(done.unwrap()),
+            true => assert!(done.unwrap_err().to_string().contains("which was erased")),
+        }
+    }
+}
+
+/// A record set aside that can't be read, and no erase anywhere: the alert
+/// says that, and nothing of an erase. The rebase stops at it, names it, and
+/// what it tells the operator to do works and loses nothing.
+#[tokio::test]
+async fn a_record_that_cannot_be_read_is_said_as_that_and_can_be_set_aside() {
+    for place in ["sealed/lost/20260101T000000Z/DONE", "displaced"] {
+        let a = Acted::new(true).await;
+        a.upload_all().await;
+        fork_on_agora(&a).await;
+        save(&a.root, a.id, state(6)).await;
+        let rebase =
+            async || super::accept::rebase(&a.state_dir(), &a.keys, &a.api, a.id, "a note").await;
+        // A fork resolved before leaves one of each
+        let bad = match place {
+            "displaced" => {
+                rebase().await.unwrap();
+                super::notice::Notice::shown(&a.dir).unwrap();
+                let chain = a.api.chain.lock().unwrap().clone().unwrap();
+                a.upload_all_onto(&chain).await;
+                std::fs::read_dir(a.dir.join("sealed/outbox"))
+                    .unwrap()
+                    .map(|f| f.unwrap().path())
+                    .find(|p| p.extension().is_some_and(|x| x == "displaced"))
+                    .unwrap()
+            }
+            _ => {
+                // Something else set aside, so that the start looks
+                let path = a.dir.join(place);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(a.dir.join("sealed/outbox/x.lost"), b"").unwrap();
+                path
+            }
+        };
+        std::fs::write(&bad, b"{ damaged").unwrap();
+        let (_, found) = a.check(6, None).await;
+        let u = found.unfinished.unwrap();
+        assert!(u.unread && !u.found(), "{u:?}");
+        let alert = check::unread_summary(&[(a.id, "tarn".into())]).unwrap();
+        assert!(
+            !format!("{alert:?}").to_lowercase().contains("erase"),
+            "{alert:?}"
+        );
+
+        if place == "displaced" {
+            let chain = a.api.chain.lock().unwrap().clone().unwrap();
+            fork_after(&a, chain).await;
+            save(&a.root, a.id, state(7)).await;
+        }
+        let e = format!("{:#}", rebase().await.unwrap_err());
+        assert!(
+            e.contains(&bad.display().to_string()) && e.contains("never delete it"),
+            "{e}"
+        );
+        let blobs = |d: &str| std::fs::read_dir(a.dir.join(d)).unwrap().count();
+        let before = blobs("sealed/blobs");
+        follow(&e);
+        assert!(!bad.exists());
+        assert_eq!(blobs("unreadable-records/blobs"), before);
+        let kept: Vec<_> = std::fs::read_dir(a.dir.join("unreadable-records"))
+            .unwrap()
+            .chain(std::fs::read_dir(bad.parent().unwrap()).unwrap())
+            .filter(|f| std::fs::read(f.as_ref().unwrap().path()).is_ok_and(|b| b == b"{ damaged"))
+            .collect();
+        assert_eq!(kept.len(), 1, "kept");
+        rebase().await.unwrap();
+        let now = if place == "displaced" { 7 } else { 6 };
+        let (out, found) = a.check(now, None).await;
+        assert!(matches!(out, Outcome::Run { hold: None, .. }), "{out:?}");
+        assert_eq!(found.unfinished, None);
+    }
+}
+
+/// The list of what a rebase had fetched deletes nothing by itself: a live
+/// version's only copy stays, and the erased one's goes. A damaged list is
+/// named, with what to do, and then nothing blocks the rebase.
+#[tokio::test]
+async fn only_an_erased_versions_file_is_deleted_by_the_list() {
+    let (a, chain) = elsewhere_against_the_erased(true).await;
+    let l = a.line().await;
+    let blob = |i: usize| l[i].entry.blob.as_ref().unwrap().sha256;
+    let here = |sha: Sha256Hex| a.dir.join("sealed/blobs").join(sha.to_hex());
+    std::fs::write(here(blob(2)), b"fetched").unwrap();
+    let list = a.dir.join("sealed").join(acts::FETCHED);
+    // The erased one; a live one never uploaded; one nothing names
+    let stray = Sha256Hex::from([0xee; 32]);
+    std::fs::write(here(stray), b"stray").unwrap();
+    std::fs::write(
+        &list,
+        serde_json::to_vec(&[blob(2), blob(6), stray]).unwrap(),
+    )
+    .unwrap();
+    {
+        let lock = a.seal().lock().await.unwrap();
+        assert_eq!(acts::drop_fetched(&a.seal(), &lock, &chain).unwrap(), 1);
+    }
+    assert!(!here(blob(2)).exists() && here(blob(6)).exists() && here(stray).exists());
+    assert!(!list.exists());
+
+    std::fs::write(&list, b"[ damaged").unwrap();
+    let rebase =
+        async || super::accept::rebase(&a.state_dir(), &a.keys, &a.api, a.id, "a note").await;
+    let e = format!("{:#}", rebase().await.unwrap_err());
+    assert!(e.contains(&list.display().to_string()), "{e}");
+    assert_eq!(a.line().await, l);
+    follow(&e);
+    rebase().await.unwrap();
+    assert!(!erased_blob_here(&a, &chain));
+    let kept = a.dir.join("unreadable-records").join(acts::FETCHED);
+    assert_eq!(std::fs::read(kept).unwrap(), b"[ damaged");
+}
+
+/// A refused agent whose rebase fails is refused as it was.
+#[tokio::test]
+async fn a_failed_rebase_puts_the_refusal_back() {
+    let (a, _) = elsewhere_against_the_erased(false).await;
+    a.seal().refuse("chain_broken").await.unwrap();
+    super::accept::rebase(&a.state_dir(), &a.keys, &a.api, a.id, "a note")
+        .await
+        .unwrap_err();
+    let marker = std::fs::read_to_string(a.dir.join("sealed/refused")).unwrap();
+    assert_eq!(marker.trim(), "chain_broken");
+}
+
+/// The resolution of a loss is done when a new version stands on Agora's
+/// line, never by the old head standing there: not where its record is still
+/// in place, and not where only the list of what is set aside names it.
+#[tokio::test]
+async fn a_loss_is_never_resolved_by_the_old_head() {
+    for listed in [false, true] {
+        let a = Acted::new(true).await;
+        // The old head is whole, right after what Agora still has
+        // (nothing in it is like the one before, so no difference is smaller)
+        let mut n = 7u64;
+        let noise: String = (0..400)
+            .map(|_| {
+                n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                format!("{n:016x}")
+            })
+            .collect();
+        save(
+            &a.root,
+            a.id,
+            serde_json::json!({ "memory": { "content": noise } }),
+        )
+        .await;
+        a.upload_all().await;
+        let l = a.line().await;
+        let onto = &l[5];
+        let old = a.seal().head().await.unwrap().unwrap();
+        assert_eq!(
+            old.keyframe.as_ref().unwrap().entry_hash(),
+            old.head.entry_hash
+        );
+        let mut items = Vec::new();
+        if listed {
+            // Under a number its file doesn't have, so it isn't moved; and
+            // the head's copy, from another run, isn't its
+            let mut item = a.seal().sent().await.unwrap().pop().unwrap();
+            assert_eq!(item.entry.entry_hash(), old.head.entry_hash);
+            item.ord += 50;
+            items.push(item);
+        }
+        let intent = super::lost::Intent {
+            at: chrono::Utc::now(),
+            onto: Some(agora_agentkit::state::verify::HeadRef {
+                entry_hash: onto.entry_hash(),
+                seq: 5,
+            }),
+            items,
+            full_copy: None,
+            note: "a note".into(),
+            local_fork: None,
+        };
+        let dir = a.dir.join("sealed/lost/20260101T000000Z");
+        std::fs::create_dir_all(dir.join("sealed")).unwrap();
+        std::fs::write(dir.join("INTENT"), serde_json::to_vec(&intent).unwrap()).unwrap();
+        if listed {
+            let mut other = old.clone();
+            other.head.seq += 1;
+            let copy = serde_json::to_vec(&other).unwrap();
+            std::fs::write(dir.join("sealed/head.json"), copy).unwrap();
+        }
+        let seal = a.seal();
+        let lock = seal.lock().await.unwrap();
+        let k = a.keys.seal_keys(a.id).unwrap();
+        let now = state(8);
+        let head = super::lost::finish(&seal, &lock, &k, &dir, &intent, &now, &l[..6], &site())
+            .await
+            .unwrap();
+        assert_ne!(head.entry_hash, old.head.entry_hash, "listed: {listed}");
+        assert_eq!(head.seq, 6);
+    }
+}
+
 /// Agora's database put back from before the erase: the versions' marks are
 /// lost there and the erased version stands again. Resolving the loss writes
 /// the tombstone again, and the agent is told of marks, not versions.
@@ -1054,16 +1363,16 @@ async fn a_loss_on_agora_never_undoes_an_erase() {
     *a.api.chain.lock().unwrap() = Ok(l[..6].to_vec());
     *a.api.blobs.lock().unwrap() = old_blobs;
     let (out, _) = a.check(5, None).await;
-    assert!(
-        matches!(
-            out,
-            Outcome::Run {
-                hold: Some(check::Hold::HeadMissing),
-                ..
-            }
-        ),
-        "{out:?}"
-    );
+    let Outcome::Run {
+        seat,
+        hold: Some(check::Hold::HeadMissing),
+        ..
+    } = out
+    else {
+        panic!("{out:?}")
+    };
+    // Agora lost what it had received: nothing is said of its copy
+    assert!(seat[0].ends_with(check::LOCAL_LIMITS), "{seat:?}");
     let done = super::accept::rebase(&a.state_dir(), &a.keys, &a.api, a.id, "a note")
         .await
         .unwrap();
@@ -1266,21 +1575,32 @@ async fn an_erased_version_is_not_in_the_backlog() {
 }
 
 /// A bringing back cut before its commit is not offered as a save of the
-/// agent's.
+/// agent's, though everything else is as one leaves it.
 #[tokio::test]
 async fn a_bringing_back_cut_short_is_no_save_cut_short() {
     let a = Acted::new(false).await;
+    // A whole agent state: a cut save must load as one
+    let whole = serde_json::to_value(crate::agent_selection_tests::pooled("tarn").1).unwrap();
+    save(&a.root, a.id, whole).await;
+    save(&a.root, a.id, state(6)).await;
     let head = std::fs::read(a.dir.join("sealed/head.json")).unwrap();
-    a.bring_back(3).await;
+    let state_before = std::fs::read(a.dir.join("state.json")).unwrap();
+    a.bring_back(6).await;
     let outbox = a.dir.join("sealed/outbox");
-    let item: OutboxItem = a.seal().outbox().await.unwrap().pop().unwrap();
+    let mut item: OutboxItem = a.seal().outbox().await.unwrap().pop().unwrap();
     let name = |ext: &str| outbox.join(format!("{:020}.{ext}", item.ord));
     std::fs::rename(name("json"), name("tmp")).unwrap();
     std::fs::write(a.dir.join("sealed/head.json"), head).unwrap();
     std::fs::rename(a.dir.join("state.json"), a.dir.join("state.json.tmp")).unwrap();
+    std::fs::write(a.dir.join("state.json"), state_before).unwrap();
     let (cuts, others) = super::restore::cut_saves(&a.seal()).await.unwrap();
     assert!(cuts.is_empty());
     assert_eq!(others.len(), 1);
+    // The same files with no version named as brought back are a cut save
+    item.entry.entry.target = None;
+    std::fs::write(name("tmp"), serde_json::to_vec(&item).unwrap()).unwrap();
+    let (cuts, others) = super::restore::cut_saves(&a.seal()).await.unwrap();
+    assert_eq!((cuts.len(), others.len()), (1, 0));
 }
 
 /// Acts of agentkit's `vectors/state_acts/v1.json`, as sealed: by a P-256

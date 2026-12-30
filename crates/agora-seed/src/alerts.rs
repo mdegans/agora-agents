@@ -216,6 +216,9 @@ pub enum AlertKind {
     /// again on the line that goes on, or sealed files of an erased version
     /// still here. One alert a run.
     SealedStateEraseUnfinished,
+    /// Agents with a record in `sealed/` that couldn't be read, so that what
+    /// is on it (a version set aside, an erase) isn't known. One alert a run.
+    SealedStateRecordUnread,
     /// Agora reported sealed blobs of uploading agents missing or damaged
     /// at rest that this runner can't send again (not here, or not hashing
     /// to their names here): those versions can't be opened from Agora.
@@ -272,7 +275,7 @@ pub enum AlertKind {
 
 impl AlertKind {
     /// Every configurable kind: the default for `[alerts] events`.
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 45] = [
         Self::GovernanceLogRefused,
         Self::ConstitutionRefused,
         Self::ModelReviewNoAnswer,
@@ -306,6 +309,7 @@ impl AlertKind {
         Self::SealedStateUnchainedAgents,
         Self::SealedStateBlobsMissing,
         Self::SealedStateEraseUnfinished,
+        Self::SealedStateRecordUnread,
         Self::SealedStateAgoraBlobsUnhealable,
         Self::SealedStateRosterStale,
         Self::MemoryIdKeyRefused,
@@ -368,6 +372,7 @@ impl AlertKind {
             Self::SealedStateUnchainedAgents => "sealed_state_unchained_agents",
             Self::SealedStateBlobsMissing => "sealed_state_unopenable",
             Self::SealedStateEraseUnfinished => "sealed_state_erase_unfinished",
+            Self::SealedStateRecordUnread => "sealed_state_record_unread",
             Self::SealedStateAgoraBlobsUnhealable => "sealed_state_agora_blobs_unhealable",
             Self::SealedStateRosterStale => "sealed_roster_stale",
             Self::MemoryIdKeyRefused => "memory_id_key_refused",
@@ -624,6 +629,17 @@ impl AlertKind {
                  they don't run until repaired and chained; the record names \
                  each one's class and remedy, and the next `sealed-enroll` \
                  that chains one takes it off."
+            }
+            Self::SealedStateRecordUnread => {
+                "At their full check, agents were found with a record of their \
+                 sealed history that couldn't be read (one set aside by a fork, \
+                 a rebase or a loss). They run, and their current states are \
+                 fine; what is on that record isn't known. The \
+                 sealed_state_record_unread event in the run log names the \
+                 file. Put it back from a backup of the agent's directory if \
+                 there is one; never delete it. `sealed-accept --rebase` and \
+                 `sealed-enroll --resume` stop at it, and say how to set it \
+                 aside."
             }
             Self::SealedStateEraseUnfinished => {
                 "At their full check, agents were found with an erase that was \

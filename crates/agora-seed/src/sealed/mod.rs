@@ -73,6 +73,7 @@ pub mod notice;
 #[cfg(test)]
 pub(crate) mod props;
 pub mod receipts;
+pub mod records;
 pub mod restore;
 #[cfg(test)]
 mod review_tests;
