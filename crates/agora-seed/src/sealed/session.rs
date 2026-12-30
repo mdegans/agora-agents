@@ -178,6 +178,24 @@ pub struct SessionLock {
     agent: AgentId,
 }
 
+/// Unlocked, not only closed: a program this process starts holds a copy of
+/// the open file from its fork to its exec, and a `flock` lasts until the
+/// last copy is closed, so the next to ask in between would be told another
+/// process holds the agent.
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        if let Some(file) = &self._file
+            && let Err(e) = file.unlock()
+        {
+            tracing::warn!(
+                agent_id = %self.agent,
+                error = %e,
+                "an agent's session lock couldn't be released; closing it does"
+            );
+        }
+    }
+}
+
 impl SessionLock {
     /// The agent this is the session lock of.
     pub fn agent(&self) -> AgentId {
@@ -462,6 +480,22 @@ pub async fn genesis(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program being started holds a copy of every open file from its fork
+    /// to its exec: a lock let go of meanwhile is free all the same. (The
+    /// restore tests failed now and then, `cp` being started beside them.)
+    #[test]
+    fn a_released_session_lock_is_free_whoever_holds_a_copy_of_the_file() {
+        let root = crate::sealed::TestDir::new("session-lock-copy");
+        let id = AgentId::new();
+        std::fs::create_dir_all(root.join(id.to_string())).unwrap();
+        let lock = try_session(&root, id).unwrap().unwrap();
+        let copy = lock._file.as_ref().unwrap().try_clone().unwrap();
+        assert!(try_session(&root, id).unwrap().is_none(), "held");
+        drop(lock);
+        assert!(try_session(&root, id).unwrap().is_some(), "free");
+        drop(copy);
+    }
 
     #[tokio::test]
     async fn a_journal_blocks_the_commands_unless_older_than_a_refusal() {
