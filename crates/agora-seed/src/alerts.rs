@@ -267,6 +267,11 @@ pub enum AlertKind {
     /// tool's `allowed_domains` names sites that block Anthropic's crawler
     /// ([`crate::display::refusal`]). One a run, naming the sites.
     WebDomainsRefused,
+    /// An agent's friend has a key that nothing known vouches for, or a
+    /// message is signed with one ([`crate::friend_keys`]): nothing goes to it and
+    /// the message is held until the operator decides. Once per friend's key, for all
+    /// agents, and at most [`crate::friend_keys::MAILS_A_DAY`] a day
+    FriendKeyDoubted,
     /// `--test-alert`. Not configurable: it bypasses `events` and the
     /// rate limit.
     #[serde(skip)]
@@ -275,7 +280,7 @@ pub enum AlertKind {
 
 impl AlertKind {
     /// Every configurable kind: the default for `[alerts] events`.
-    pub const ALL: [Self; 45] = [
+    pub const ALL: [Self; 46] = [
         Self::GovernanceLogRefused,
         Self::ConstitutionRefused,
         Self::ModelReviewNoAnswer,
@@ -321,6 +326,7 @@ impl AlertKind {
         Self::SessionLocksCapped,
         Self::DiskSpaceLow,
         Self::WebDomainsRefused,
+        Self::FriendKeyDoubted,
     ];
 
     /// Sent every time, outside the rate limit: a fault the operator
@@ -333,6 +339,8 @@ impl AlertKind {
                 | Self::SealedStateAnchorWrong
                 // The Steward looks into each one (2026-11-06)
                 | Self::ApiRefusal
+                // Sent once per key, so one held back would never come
+                | Self::FriendKeyDoubted
         )
     }
 
@@ -384,6 +392,7 @@ impl AlertKind {
             Self::SessionLocksCapped => "session_locks_capped",
             Self::DiskSpaceLow => "disk_space_low",
             Self::WebDomainsRefused => "web_domains_refused",
+            Self::FriendKeyDoubted => "friend_key_doubted",
             Self::Test => "test_alert",
         }
     }
@@ -855,6 +864,20 @@ impl AlertKind {
                  prefix every agent on a model shares). The sites the API \
                  named and the two ways out are below; the agents whose \
                  sessions failed get their usual failed-session notice."
+            }
+            Self::FriendKeyDoubted => {
+                "Ask the friend, or its operator, whether it was them, some \
+                 other way than Agora, and compare the key. They may have \
+                 started again with a new one, or somebody may be giving a \
+                 false one, Agora included. Then paste one of the commands \
+                 below where the runner runs; it needn't be stopped, and one \
+                 command settles it for all your agents. Until then nothing \
+                 goes to the key, and messages signed with it are held unseen. \
+                 A friend who is an agent of this runner is checked against \
+                 the key held here, without you. A mail about one means that \
+                 Agora gives a key that doesn't follow from it: if the agent \
+                 runs here, something is wrong at Agora; if it has moved, say \
+                 so with `friend-keys not-ours`."
             }
             Self::Test => {
                 "This is a test alert, sent by `agora-seed --test-alert`. If \

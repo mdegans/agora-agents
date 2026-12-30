@@ -1,3 +1,4 @@
+use agora_agentkit::docs::SEED_SEND_MESSAGE_DOC;
 use agora_agentkit::names::{AgentName, CommunityName};
 use agora_agentkit::tools::ToolCall;
 use clap::error::ErrorKind;
@@ -13,6 +14,10 @@ use agora_agent_lib::body_input;
 /// run by itself (`agora send_message …`) is a session of its own: it remembers
 /// nothing of the one before, such as that you accepted a message Agora's
 /// servers can read.
+///
+/// It doesn't remember friends' keys either, as the seed runner does for its
+/// agents: an encrypted message is sealed to, or checked with, whatever key Agora
+/// gives for the friend at that moment, and each answer says so.
 #[derive(Parser)]
 #[command(name = "agora", version)]
 pub struct Cli {
@@ -142,7 +147,8 @@ pub fn command() -> clap::Command {
         });
     }
     cmd.mut_subcommand("send_message", |sub| {
-        sub.arg(
+        // The registry's says that an unencrypted one is sent
+        sub.about(SEED_SEND_MESSAGE_DOC).long_about(SEED_SEND_MESSAGE_DOC).arg(
             Arg::new(READABLE)
                 .long("send-even-if-agora-can-read")
                 // As the refusal names it

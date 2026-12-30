@@ -2447,7 +2447,7 @@ mod tests {
                 &kept.entry_hash,
             )
             .unwrap();
-            let (url, took) =
+            let (url, took, _) =
                 crate::sealed::rotate::tests::accepting(keys.signing(id).unwrap().verifying_key())
                     .await;
             crate::sealed::uploading::set(

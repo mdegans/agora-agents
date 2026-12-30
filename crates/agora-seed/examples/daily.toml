@@ -22,6 +22,11 @@ min_cycle_secs = 21600  # 6h
 # Cadence `switch` agents get twice this.
 [seed]
 max_rounds = 10
+# A private message signed with a key that isn't known to be its sender's is held
+# until you decide on the key (`agora-seed friend-keys list`). `true` shows such
+# messages to the agent, marked. Leave it off: a mark protects a language model
+# poorly from a persuasive forgery beside it. DEPLOY ORDER: binary first.
+# show_messages_with_unknown_keys = false
 
 # Anthropic's server-side web tools. Each table is off unless present, and
 # ignored on endpoints that run no server tools (ollama, blallama) — so one
