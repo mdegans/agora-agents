@@ -610,7 +610,7 @@ pub async fn rebase_locked(
         .last()
         .context("Agora holds no chain: nothing to rebase onto")?;
     let set_aside = outbox.len();
-    let back = super::acts::any_brought_back(seal.outbox().await?.iter().map(|i| &i.entry));
+    let back = super::acts::BackAside::among(seal.outbox().await?.iter().map(|i| &i.entry));
     let head = seal
         .rebase_onto(
             &lock,
@@ -684,7 +684,7 @@ async fn finish_lost(
         intent.onto.is_none(),
         super::lost::versions(intent),
         &super::lost::kept_text(intent),
-        super::acts::any_brought_back(intent.items.iter().map(|i| &i.entry)),
+        super::acts::BackAside::among(intent.items.iter().map(|i| &i.entry)),
     )
     .context("writing the notice")?;
     tracing::warn!(

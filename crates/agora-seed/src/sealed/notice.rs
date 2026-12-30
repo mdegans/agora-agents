@@ -8,6 +8,7 @@
 //! ([`Notice::line`]), and once that session saves it is renamed to
 //! `notice.shown.<utc>.json`, the `interrupted.rs` pattern. Never deleted.
 
+use super::acts::BackAside;
 use std::path::{Path, PathBuf};
 
 use agora_agentkit::state::storage::SEALED_DIR;
@@ -347,9 +348,9 @@ pub struct Notice {
     pub joined: bool,
     /// With `joined` or `agora_lost`: a version brought back was among what
     /// was set aside, and its record can't be written again
-    /// ([`super::acts::BACK_SET_ASIDE`]).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub back_aside: bool,
+    /// ([`super::acts::BackAside`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back_aside: Option<BackAside>,
     /// Not a refusal: the operator resumed stopped backups over a state
     /// that changed while they were stopped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -436,9 +437,9 @@ pub enum OperatorAct {
         uploading: bool,
         kept: usize,
         /// A version brought back was among them
-        /// ([`super::acts::BACK_SET_ASIDE`]).
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        brought_back: bool,
+        /// ([`super::acts::BackAside`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brought_back: Option<BackAside>,
     },
     /// The pre-loss copy it chose to see added to its history; `sent`:
     /// uploaded with it.
@@ -525,8 +526,8 @@ impl OperatorAct {
                          operator resumed it."
                     )),
                 }
-                if *brought_back {
-                    line.push_str(super::acts::BACK_SET_ASIDE);
+                if let Some(back) = brought_back {
+                    line.push_str(back.sentence());
                 }
                 line
             }
@@ -756,7 +757,7 @@ impl Notice {
         fresh: bool,
         versions: usize,
         kept: &str,
-        back_aside: bool,
+        back_aside: Option<BackAside>,
     ) -> std::io::Result<()> {
         let carried = Self::set_aside(agent_dir)?;
         let mut n = Self::by_operator(note);
@@ -795,7 +796,11 @@ impl Notice {
 
     /// Two histories joined by the operator, with its note. An earlier
     /// notice not yet shown is kept aside.
-    pub fn joined(agent_dir: &Path, note: &str, back_aside: bool) -> std::io::Result<()> {
+    pub fn joined(
+        agent_dir: &Path,
+        note: &str,
+        back_aside: Option<BackAside>,
+    ) -> std::io::Result<()> {
         let carried = Self::set_aside(agent_dir)?;
         let mut n = Self::by_operator(note);
         n.unsaved = carried;
@@ -908,7 +913,7 @@ impl Notice {
             reason,
             accepted: None,
             joined: false,
-            back_aside: false,
+            back_aside: None,
             resumed: false,
             restored: None,
             agora_lost: None,
@@ -929,8 +934,8 @@ impl Notice {
         }
         // A refusal not yet resolved says nothing: the agent doesn't run
         let mut main = self.main_line()?;
-        if self.back_aside {
-            main.push_str(super::acts::BACK_SET_ASIDE);
+        if let Some(back) = self.back_aside {
+            main.push_str(back.sentence());
         }
         Some(match unsaved {
             Some(u) => format!("{main}\n\n{u}"),
@@ -1164,6 +1169,79 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Where only marks were on the line set aside, no notice says that
+    /// versions were lost or kept.
+    #[test]
+    fn a_line_of_marks_alone_is_not_called_versions() {
+        let at = "2026-12-30T09:00:00Z".parse().unwrap();
+        let notice = |f: &dyn Fn(&mut Notice)| {
+            let mut n = Notice {
+                accepted: Some(Accepted {
+                    at,
+                    note: "n.".into(),
+                }),
+                ..Notice::fresh(Refusal::Mismatch)
+            };
+            f(&mut n);
+            n.line().unwrap()
+        };
+        let lost = |fresh| {
+            notice(&|n| {
+                n.agora_lost = Some(AgoraLost {
+                    fresh,
+                    versions: 0,
+                    kept: crate::sealed::lost::kept_words(0, None),
+                })
+            })
+        };
+        assert_eq!(
+            lost(false),
+            "Your backup on Agora had lost marks about your versions, though none of the versions, \
+             uploaded to it from your operator's machine. On 2026-12-30, your operator sealed your \
+             state on that machine on top of what your backup holds. Kept by your runner: the \
+             marks in it about your versions. Your operator's note: n."
+        );
+        assert!(!lost(true).contains("0 version"), "{}", lost(true));
+        let fork = notice(&|n| {
+            n.fork_kept = Some(ForkKept {
+                versions: 0,
+                state_changed: false,
+                kept: crate::sealed::lost::kept_words(0, None),
+                chain: ChainKept::Local,
+            })
+        });
+        assert!(
+            fork.contains(
+                " The marks about your versions that went the other way are kept by your runner: \
+                 the marks in it about your versions."
+            ),
+            "{fork}"
+        );
+        // And what is said of a version brought back, as far as it was checked
+        for (back, says, not) in [
+            (
+                BackAside::Unchecked,
+                "(the record says by your operator, but",
+                "back by your",
+            ),
+            (
+                BackAside::Checked,
+                " had been brought back by your operator. ",
+                "couldn't be",
+            ),
+        ] {
+            let said = notice(&|n| {
+                n.joined = true;
+                n.back_aside = Some(back);
+            });
+            assert!(said.contains(says) && !said.contains(not), "{said}");
+            assert!(
+                said.ends_with(" your state goes on as an ordinary version."),
+                "{said}"
+            );
+        }
+    }
 
     /// Beta round 2 of 2026-11-12 (critic): the opt-in's notice says what
     /// was uploaded, as the `memory` tool counts it, once the command's
@@ -1542,7 +1620,7 @@ pub(crate) mod tests {
                 act(OperatorAct::Resumed {
                     uploading: false,
                     kept: 0,
-                    brought_back: false,
+                    brought_back: None,
                 }),
             ),
             (Kind::Never, act(OperatorAct::PriorAdded { sent: false })),
@@ -1562,7 +1640,7 @@ pub(crate) mod tests {
                 act(OperatorAct::Resumed {
                     uploading: true,
                     kept,
-                    brought_back: false,
+                    brought_back: None,
                 }),
             ));
         }
@@ -1612,7 +1690,7 @@ pub(crate) mod tests {
                 act(OperatorAct::Resumed {
                     uploading: true,
                     kept,
-                    brought_back: false,
+                    brought_back: None,
                 }),
             ));
         }
@@ -1634,7 +1712,7 @@ pub(crate) mod tests {
         }
         // Agora lost versions: sealed on top of what it holds, or anew
         for fresh in [false, true] {
-            for versions in [1, 3] {
+            for versions in [0, 1, 3] {
                 lines.push((
                     Kind::Uploaded,
                     by_operator(&|n: &mut Notice| {
@@ -1846,7 +1924,7 @@ pub(crate) mod tests {
 
         // Beside an operator's act the session seated but couldn't save
         let beside = root.join("beside");
-        Notice::joined(&beside, "Joined by hand.", false).unwrap();
+        Notice::joined(&beside, "Joined by hand.", None).unwrap();
         let joined = Notice::load(&beside).unwrap().unwrap().line().unwrap();
         Notice::unsaved(&beside, Unsaved { at, kept: true }).unwrap();
         let line = Notice::load(&beside).unwrap().unwrap().line().unwrap();

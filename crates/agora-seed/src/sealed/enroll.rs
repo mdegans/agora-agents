@@ -2100,7 +2100,7 @@ impl Enroller {
              to resume over it (the agent is shown the note)"
         );
         let mut kept_local = 0;
-        let mut back_aside = false;
+        let mut back_aside = None;
         if intent.is_some() || (uploading && !waiting.is_empty()) {
             let intent = match intent {
                 Some(i) => i,
@@ -2141,7 +2141,7 @@ impl Enroller {
             aside.extend(super::lost::displaced_items(&seal)?);
             aside.retain(|i| intent.aside.contains(&i.entry.entry_hash()));
             kept_local = super::acts::versions_among(aside.iter().map(|i| &i.entry));
-            back_aside = super::acts::any_brought_back(aside.iter().map(|i| &i.entry));
+            back_aside = super::acts::BackAside::among(aside.iter().map(|i| &i.entry));
             let line = self.uploaded_line(id, &seal, &intent.onto).await?;
             // Done when the head stands on a new snapshot after the last
             // entry Agora holds, not one of the versions set aside, with

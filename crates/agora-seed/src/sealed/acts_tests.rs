@@ -967,6 +967,75 @@ async fn a_rebase_that_cannot_keep_the_erase_changes_nothing() {
     assert_eq!(a.line().await, l);
 }
 
+/// Agora's database put back from before the erase: the versions' marks are
+/// lost there and the erased version stands again. Resolving the loss writes
+/// the tombstone again, and the agent is told of marks, not versions.
+#[tokio::test]
+async fn a_loss_on_agora_never_undoes_an_erase() {
+    let a = Acted::new(true).await;
+    a.upload_all().await;
+    let old_blobs = a.api.blobs.lock().unwrap().clone();
+    let base = a.store_again(3, None).await;
+    a.store_again(4, Some(&base)).await;
+    a.store_again(5, Some(&base)).await;
+    a.erase(2).await;
+    a.upload_all().await;
+    let l = a.line().await;
+    *a.api.chain.lock().unwrap() = Ok(l[..6].to_vec());
+    *a.api.blobs.lock().unwrap() = old_blobs;
+    let (out, _) = a.check(5, None).await;
+    assert!(
+        matches!(
+            out,
+            Outcome::Run {
+                hold: Some(check::Hold::HeadMissing),
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    let done = super::accept::rebase(&a.state_dir(), &a.keys, &a.api, a.id, "a note")
+        .await
+        .unwrap();
+    assert_eq!((done.onto.unwrap().seq, done.set_aside), (5, 4));
+    let said = super::notice::Notice::load(&a.dir).unwrap().unwrap();
+    let said = said.line().unwrap();
+    assert!(
+        said.contains(" had lost marks about your versions, though none of the versions, uploaded"),
+        "{said}"
+    );
+    super::notice::Notice::shown(&a.dir).unwrap();
+    erased_again(&a, 5).await;
+    a.upload_all().await;
+    a.verdict(5, None).await;
+}
+
+/// The anchor pass knows a mark when an anchor holds one.
+#[tokio::test]
+async fn the_anchor_pass_knows_a_mark() {
+    use super::anchors::{self, tests::tomorrow};
+    let a = Acted::erased(true).await;
+    a.upload_all().await;
+    let l = a.line().await;
+    let (proof, anc, hash, data) =
+        anchors::tests::anchor_on(60, tomorrow(), a.id, l[9].entry_hash(), 9);
+    *a.api.proofs.lock().unwrap() = vec![proof];
+    a.api.anchor_data.lock().unwrap().insert(anc.clone(), data);
+    let verified = anchors::VerifiedAnchors::new([(anc, hash, chrono::Utc::now())]);
+    let signing = a.keys.signing(a.id).unwrap();
+    anchors::check_anchors(&a.dir, a.id, &a.keys, &signing, &a.api, &verified, true)
+        .await
+        .unwrap();
+    let file = super::inclusion::InclusionFile::load(&a.dir).unwrap();
+    assert_eq!(file.checked.len(), 1);
+    assert_eq!(file.checked[0].marks, [l[9].entry_hash()]);
+    let (said, _) = a.verdict(5, None).await;
+    assert!(
+        said.contains(" holds a mark in your sealed history, about a version of yours, "),
+        "{said}"
+    );
+}
+
 /// Sealed files of an erased version still here are the operator's to hear
 /// of, not the agent's.
 #[tokio::test]

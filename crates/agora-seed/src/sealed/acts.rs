@@ -140,19 +140,45 @@ pub fn versions_among<'a>(entries: impl IntoIterator<Item = &'a SignedStateEntry
         .count()
 }
 
-/// Whether one of `entries` is a version brought back.
-pub fn any_brought_back<'a>(entries: impl IntoIterator<Item = &'a SignedStateEntry>) -> bool {
-    entries
-        .into_iter()
-        .any(|e| e.entry.kind == StateEntryKind::Snapshot && e.entry.target.is_some())
+/// A version brought back was among what a resume or a rebase set aside: the
+/// act was signed for its place, so it can't be written again on the line
+/// that goes on. And whether that act was checked to be the operator's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackAside {
+    Unchecked,
+    Checked,
 }
 
-/// What a resume's or a rebase's notice adds when a version brought back was
-/// among what it set aside: the operator signed that act for its place, so
-/// it can't be written again on the line that goes on.
-pub const BACK_SET_ASIDE: &str = " Your operator had brought an earlier version of yours back; the \
-     record of that was set aside with the line it was on, and your state goes on as an ordinary \
-     version.";
+impl BackAside {
+    /// Of `entries`, if one is a version brought back. Never
+    /// [`Self::Checked`] today, as no reason is ([`reason`]): when the runner
+    /// is told its operator's keys, the act is opened and checked here too.
+    pub fn among<'a>(entries: impl IntoIterator<Item = &'a SignedStateEntry>) -> Option<Self> {
+        entries
+            .into_iter()
+            .any(|e| e.entry.kind == StateEntryKind::Snapshot && e.entry.target.is_some())
+            .then_some(Self::Unchecked)
+    }
+
+    /// What the command's notice adds.
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::Unchecked => BACK_SET_ASIDE,
+            Self::Checked => BACK_SET_ASIDE_CHECKED,
+        }
+    }
+}
+
+/// [`BackAside::Unchecked`]'s sentence.
+pub const BACK_SET_ASIDE: &str = " An earlier version of yours had been brought back (the record \
+     says by your operator, but that couldn't be checked). That record was set aside with the \
+     line it was on, and your state goes on as an ordinary version.";
+
+/// [`BackAside::Checked`]'s.
+pub const BACK_SET_ASIDE_CHECKED: &str = " An earlier version of yours had been brought back by \
+     your operator. That record was set aside with the line it was on, and your state goes on as \
+     an ordinary version.";
 
 // Why whose act it was couldn't be checked, or its reason read, in the
 // agent's words: after "that couldn't be checked:" and "the reason couldn't
@@ -293,6 +319,9 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
         .chain(unread)
         .chain(same)
         .map(|text| Text::new("OperatorReason", To::Any, text))
-        .chain([Text::new("BACK_SET_ASIDE", To::Any, BACK_SET_ASIDE)])
+        .chain(
+            [BackAside::Unchecked, BackAside::Checked]
+                .map(|b| Text::new("BACK_SET_ASIDE", To::Any, b.sentence())),
+        )
         .collect()
 }

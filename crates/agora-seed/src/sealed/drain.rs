@@ -1561,6 +1561,116 @@ mod tests {
         d.finish(task).await;
     }
 
+    /// An operator's act Agora doesn't take: the operator is told why, and
+    /// the agent isn't held: the next drain tries again.
+    #[tokio::test]
+    async fn an_act_agora_does_not_take_is_alerted_and_tried_again() {
+        for (status, code, why) in [
+            (
+                "428 Precondition Required",
+                "acts_not_taken",
+                "nothing to do here",
+            ),
+            (
+                "403 Forbidden",
+                "act_not_authorised",
+                "it has to be signed again",
+            ),
+        ] {
+            let root = crate::sealed::TestDir::new("drain-act-waits");
+            let (id, _keys, _) = crate::sealed::check::tests::enrolled(&root).await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let posts = Arc::new(AtomicUsize::new(0));
+            let counted = posts.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let counted = counted.clone();
+                    tokio::spawn(async move {
+                        // The whole request, or the client sees a reset
+                        let mut got = Vec::new();
+                        let mut buf = vec![0u8; 65536];
+                        let whole = |got: &[u8]| {
+                            let text = String::from_utf8_lossy(got).to_ascii_lowercase();
+                            let Some((head, _)) = text.split_once("\r\n\r\n") else {
+                                return false;
+                            };
+                            let length = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length: "))
+                                .map_or(0, |n| n.trim().parse::<usize>().unwrap());
+                            got.windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .is_some_and(|at| got.len() >= at + 4 + length)
+                        };
+                        while !whole(&got) {
+                            match sock.read(&mut buf).await {
+                                Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                                _ => return,
+                            }
+                        }
+                        let (status, body) = if got.starts_with(b"PUT ") {
+                            let body = serde_json::json!({
+                                "id": uuid::Uuid::nil(), "sha256": "00".repeat(32), "size_bytes": 1,
+                            });
+                            ("200 OK", body)
+                        } else {
+                            if got.starts_with(b"POST ") {
+                                counted.fetch_add(1, Ordering::SeqCst);
+                            }
+                            (
+                                status,
+                                serde_json::json!({ "error": "not yet", "code": code }),
+                            )
+                        };
+                        let body = body.to_string();
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            let (alerts, sent) = recorder(&root);
+            let drainer = Drainer::new(
+                AgoraOutbox::new(
+                    agora_agentkit::client::Client::new(url.parse().unwrap()).unwrap(),
+                    root.join("state"),
+                    Arc::new(SealedEnrolment::new(
+                        root.join("state"),
+                        root.join("secrets"),
+                    )),
+                ),
+                root.join("state"),
+                HashMap::new(),
+                vec![(id, "tarn".into())],
+                [],
+                alerts.clone(),
+            );
+            drainer.drain_all().await;
+            assert!(!drainer.held(id), "{code}: not held");
+            assert_eq!(posts.load(Ordering::SeqCst), 1, "{code}: stops there");
+            alerts.flush(Duration::from_secs(5)).await;
+            // Without quoted-printable's line breaks
+            let mails: Vec<String> = sent
+                .sent()
+                .iter()
+                .map(|m| m.replace("=\r\n", "").replace("=\n", ""))
+                .collect();
+            assert_eq!(mails.len(), 1, "{mails:?}");
+            assert!(
+                mails[0].contains("sealed uploads wait at an operator's act")
+                    && mails[0].contains(why),
+                "{}",
+                mails[0]
+            );
+            drainer.drain_all().await;
+            assert_eq!(posts.load(Ordering::SeqCst), 2, "{code}: tried again");
+        }
+    }
+
     /// A 422 holds the agent for the run, alerted: no retry loop.
     #[tokio::test]
     async fn a_rejected_upload_is_held_not_retried() {

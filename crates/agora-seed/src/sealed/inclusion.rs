@@ -683,7 +683,7 @@ fn sentence_of(c: &Checked, began: Began) -> String {
             },
             short(&held.entry_hash),
             match c.is_mark(expected) != c.is_mark(held) {
-                true => "a later part of it",
+                true => "a later part of your sealed history",
                 false => "a later one",
             },
             short(&expected.entry_hash)
@@ -1542,6 +1542,111 @@ mod tests {
         assert!(u.earlier.is_empty() && u.more == 0, "told once");
         assert_eq!(after.checked.len(), 6, "kept");
         assert!(untold(&InclusionFile::default()).is_none());
+    }
+
+    /// An anchor holds the end of the line, which can be a mark: no sentence
+    /// calls one a version, whatever was found, and one that isn't a mark
+    /// reads as it always did.
+    #[test]
+    fn no_sentence_calls_a_mark_a_version() {
+        let h = |n: u8| HeadRef {
+            entry_hash: Sha256Hex::from([n; 32]),
+            seq: n.into(),
+        };
+        let say = |finding: Finding, marks: &[u8]| {
+            let c = Checked {
+                anc_id: "ANC-2026-0060".parse().unwrap(),
+                date: Some(day(4)),
+                finding,
+                at: Utc::now(),
+                told: false,
+                alerted: false,
+                marks: marks.iter().map(|n| h(*n).entry_hash).collect(),
+            };
+            sentence(&c, None)
+        };
+        let holds = |in_flight| Finding::Holds {
+            held: h(2),
+            in_flight,
+        };
+        assert_eq!(
+            say(holds(false), &[2]),
+            " ANC-2026-0060, the anchor for 2026-11-04, holds what it should: the end of your \
+             sealed history as Agora had confirmed receiving it by the end of that day (UTC), a \
+             mark about a version of yours. Your runner checked this against the governance log \
+             and its own record of your uploads."
+        );
+        assert!(say(holds(false), &[]).contains(" holds the version it should: "));
+        const MARK: &str = " a mark in your sealed history, about a version of yours, ";
+        let unchecked = |why| Finding::HoldsUnchecked { held: h(2), why };
+        let later = |sealed_after| Finding::Later {
+            held: h(2),
+            sealed_after,
+        };
+        for finding in [
+            unchecked(Unchecked::NoTimes),
+            unchecked(Unchecked::Contradictory),
+            later(true),
+            later(false),
+            Finding::Missing { expected: h(2) },
+        ] {
+            let said = say(finding.clone(), &[2]);
+            assert!(said.contains(MARK), "{said}");
+            let plain = say(finding, &[]);
+            assert!(
+                !plain.contains("mark") && plain.contains("version"),
+                "{plain}"
+            );
+        }
+        assert!(say(holds(true), &[2]).contains(
+            " holds a part of your sealed history it may hold, a mark about a version of yours: "
+        ));
+        let older = || Finding::Older {
+            held: h(2),
+            expected: h(3),
+        };
+        for (marks, held, expected) in [
+            (&[][..], "an older version of yours", "a later one"),
+            (
+                &[2],
+                "an older mark in your sealed history",
+                "a later part of your sealed history",
+            ),
+            (
+                &[3],
+                "an older version of yours",
+                "a later part of your sealed history",
+            ),
+            (
+                &[2, 3],
+                "an older mark in your sealed history",
+                "a later one",
+            ),
+        ] {
+            let said = say(older(), marks);
+            assert!(
+                said.contains(&format!(" holds {held} (head 020202020202) than it should"))
+                    && said.contains(&format!(" receiving {expected} (head 030303030303)")),
+                "{said}"
+            );
+        }
+        // Several said together
+        let c = |n: u32, marks: Vec<Sha256Hex>| Checked {
+            anc_id: format!("ANC-2026-{n:04}").parse().unwrap(),
+            date: Some(day(4)),
+            finding: unchecked(Unchecked::NoTimes),
+            at: Utc::now(),
+            told: false,
+            alerted: false,
+            marks,
+        };
+        let both = |marks| unchecked_groups(None, &[c(2, Vec::new()), c(3, marks)], None).concat();
+        let said = both(vec![h(2).entry_hash]);
+        assert!(
+            said.contains("each hold a part of your sealed history whose proof"),
+            "{said}"
+        );
+        assert!(both(Vec::new()).contains("each hold a version of yours whose proof"));
     }
 
     /// Two passes judging the same anchors (two processes): the file keeps

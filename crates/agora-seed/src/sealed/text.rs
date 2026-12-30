@@ -690,6 +690,7 @@ mod tests {
                 include_str!("acts.rs"),
                 &[
                     "BACK_SET_ASIDE",
+                    "BACK_SET_ASIDE_CHECKED",
                     "KEY_NOT_KNOWN",
                     "NOT_SIGNED",
                     "PASSKEY_NOT_GOOD",
