@@ -2382,14 +2382,31 @@ pub struct Unfinished {
     pub owed: usize,
     /// Sealed files of erased versions that are still here.
     pub left: usize,
+    /// A record that has to be read to tell couldn't be.
+    pub unread: bool,
 }
 
 /// What is [`Unfinished`] of the erases in `line`. Reads only names and
 /// entries, and nothing more than the set-aside ones where no version was
 /// ever erased.
 async fn unfinished(seal: &AgentSeal, line: &[SignedStateEntry]) -> Unfinished {
+    // With what a rebase cut short had fetched ([`super::acts::FETCHED`])
+    let mut unread = false;
+    let fetched = super::acts::fetched(seal).unwrap_or_else(|e| {
+        tracing::error!(
+            event_type = "sealed_state_fetched_unread",
+            agent_id = %seal.agent_id(),
+            error = %e,
+            "what a rebase had fetched of an erased version couldn't be read"
+        );
+        unread = true;
+        Vec::new()
+    });
     let left = Versions::of(line)
         .erased_blobs()
+        .into_iter()
+        .chain(fetched)
+        .collect::<std::collections::HashSet<_>>()
         .into_iter()
         .filter(|sha| std::fs::exists(seal.dir().join("blobs").join(sha.to_hex())).unwrap_or(false))
         .count();
@@ -2416,11 +2433,12 @@ async fn unfinished(seal: &AgentSeal, line: &[SignedStateEntry]) -> Unfinished {
                     error = %e,
                     "whether an erase is still owed to the agent's history couldn't be read"
                 );
+                unread = true;
                 0
             }
         },
     };
-    Unfinished { owed, left }
+    Unfinished { owed, left, unread }
 }
 
 /// The run's one alert for agents with an erase left [`Unfinished`].
@@ -2439,8 +2457,15 @@ pub fn unfinished_summary(agents: &[(AgentId, String, Unfinished)]) -> Option<Al
             "agent",
             format!(
                 "{name} ({id}): {} tombstone(s) to write again, {} sealed file(s) of erased \
-                 versions still here",
-                u.owed, u.left
+                 versions still here{}",
+                u.owed,
+                u.left,
+                if u.unread {
+                    "; a record of its history couldn't be read, so there may be more (the \
+                     run log names it)"
+                } else {
+                    ""
+                }
             ),
         );
     }

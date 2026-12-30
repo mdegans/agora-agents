@@ -632,8 +632,8 @@ impl AlertKind {
                  wrote it on the line that goes on, and Agora may still have the \
                  content; `agora-seed sealed-accept --agent <id> --rebase --note \
                  \"…\"` finishes it (for a chain kept only here, `--keep`). \
-                 Sealed files still here: the erase stopped before it deleted \
-                 them; run the erase again."
+                 Sealed files still here: the erase, or that rebase, stopped \
+                 before it deleted them; run it again."
             }
             Self::SealedStateBlobsMissing => {
                 "At their full check (every 7 to 14 days), chained agents were \

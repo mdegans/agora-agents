@@ -938,24 +938,92 @@ async fn a_rebase_writes_the_tombstone_again_and_a_cut_one_is_finished() {
     assert_eq!(found.unfinished, None);
 }
 
-/// Where the tombstone can't be written again (a version on Agora's line
-/// hangs on the erased one, and isn't here to store again), nothing is
-/// changed.
-#[tokio::test]
-async fn a_rebase_that_cannot_keep_the_erase_changes_nothing() {
+/// Another machine's version on Agora's line, a difference against the
+/// erased one: `a` with its erase waiting, and that version's content on
+/// Agora or not.
+async fn elsewhere_against_the_erased(content: bool) -> (Acted, Vec<SignedStateEntry>) {
     let a = Acted::new(true).await;
     a.upload_all().await;
     let there = super::TestDir::in_memory("acts-there");
     copy_tree(&a.root, &there);
     save(&there, a.id, state(9)).await;
     let other = AgentSeal::new(&there.join("state").join(a.id.to_string()), a.id);
-    let mut chain = a.line().await;
-    chain.push(other.outbox().await.unwrap().remove(0).entry);
-    *a.api.chain.lock().unwrap() = Ok(chain);
+    let entry = other.outbox().await.unwrap().remove(0).entry;
+    let blob = entry.entry.blob.as_ref().unwrap();
+    let l = a.line().await;
+    assert_eq!(blob.encoding.base(), Some(l[2].entry_hash()));
+    if content {
+        let bytes = other.read_blob(&blob.sha256).await.unwrap();
+        a.api.blobs.lock().unwrap().insert(blob.sha256, bytes);
+    }
+    let mut chain = l;
+    chain.push(entry);
+    *a.api.chain.lock().unwrap() = Ok(chain.clone());
     let base = a.store_again(3, None).await;
     a.store_again(4, Some(&base)).await;
     a.store_again(5, Some(&base)).await;
     a.erase(2).await;
+    (a, chain)
+}
+
+fn erased_blob_here(a: &Acted, chain: &[SignedStateEntry]) -> bool {
+    let sha = chain[2].entry.blob.as_ref().unwrap().sha256;
+    a.dir.join("sealed/blobs").join(sha.to_hex()).exists()
+}
+
+/// Such a version is fetched, with the erased one it is read against, stored
+/// again, and the tombstone written; what was fetched of the erased one is
+/// deleted again, also by the next run where this one is cut short.
+#[tokio::test]
+async fn a_rebase_fetches_what_it_needs_and_keeps_none_of_the_erased() {
+    for cut in [
+        None,
+        Some("rebase:fetching"),
+        Some("rebase:fetched"),
+        Some("rebase:sealed"),
+    ] {
+        let (a, chain) = elsewhere_against_the_erased(true).await;
+        assert!(!erased_blob_here(&a, &chain));
+        let rebase =
+            async || super::accept::rebase(&a.state_dir(), &a.keys, &a.api, a.id, "a note").await;
+        if let Some(point) = cut {
+            super::crash::at(point);
+            rebase().await.unwrap_err();
+            if point == "rebase:sealed" {
+                assert!(erased_blob_here(&a, &chain));
+                let (_, found) = a.check(5, None).await;
+                assert_eq!(found.unfinished.unwrap().left, 1, "reported");
+            }
+        }
+        let done = rebase().await;
+        assert!(!erased_blob_here(&a, &chain), "{cut:?}");
+        assert!(super::acts::fetched(&a.seal()).unwrap().is_empty());
+        if cut == Some("rebase:sealed") {
+            // Only that was left to do
+            let e = done.unwrap_err().to_string();
+            assert!(e.contains("1 sealed file(s) of an erased version"), "{e}");
+        } else {
+            done.unwrap();
+        }
+        let head = a.seal().head().await.unwrap().unwrap();
+        let l = super::version::verified_line(&a.seal(), &a.keys, &a.api, a.id, &head)
+            .await
+            .unwrap();
+        assert!(Versions::of(&l).is_erased(&l[2].entry_hash()), "{cut:?}");
+        let out = a.reader(5).answer(log(), &a.api).await.text;
+        assert!(!out.contains("couldn't be opened"), "{cut:?}: {out}");
+        let theirs = short_head(&chain[6].entry_hash());
+        let out = a.reader(5).answer(show(&theirs), &a.api).await.text;
+        assert!(out.contains("word9word"), "{cut:?}: {out}");
+        let (_, found) = a.check(5, None).await;
+        assert_eq!(found.unfinished, None, "{cut:?}");
+    }
+}
+
+/// Where Agora can't serve it, nothing is changed and nothing is left.
+#[tokio::test]
+async fn a_rebase_that_cannot_keep_the_erase_changes_nothing() {
+    let (a, chain) = elsewhere_against_the_erased(false).await;
     let l = a.line().await;
     let e = super::accept::rebase(&a.state_dir(), &a.keys, &a.api, a.id, "a note")
         .await
@@ -965,6 +1033,8 @@ async fn a_rebase_that_cannot_keep_the_erase_changes_nothing() {
         "{e:#}"
     );
     assert_eq!(a.line().await, l);
+    assert!(!erased_blob_here(&a, &chain));
+    assert!(super::acts::fetched(&a.seal()).unwrap().is_empty());
 }
 
 /// Agora's database put back from before the erase: the versions' marks are
@@ -1051,7 +1121,11 @@ async fn an_erase_cut_before_it_deleted_is_reported() {
     );
     assert_eq!(
         found.unfinished,
-        Some(check::Unfinished { owed: 0, left: 1 })
+        Some(check::Unfinished {
+            owed: 0,
+            left: 1,
+            unread: false
+        })
     );
 }
 

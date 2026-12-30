@@ -515,6 +515,19 @@ pub async fn rebase_locked(
         )
         .await;
     }
+    // A rebase cut after it fetched something of an erased version: deleted
+    // first, whatever is to resolve now
+    let mut cleaned = 0;
+    if !super::acts::fetched(&seal)?.is_empty() {
+        let lock = super::session::take(state_dir, id, true).await?;
+        cleaned = super::acts::drop_fetched(&seal, &lock)?;
+        tracing::warn!(
+            event_type = "sealed_state_erased_refetch_deleted",
+            agent_id = %id,
+            blobs = cleaned,
+            "what a rebase cut short had fetched of an erased version was deleted"
+        );
+    }
     let local_head = seal.head().await?.map(|h| h.head);
     let outbox: Vec<_> = seal
         .outbox()
@@ -534,11 +547,27 @@ pub async fn rebase_locked(
     let agora_lost = status == HeadStatus::LocalMissing || !lost.is_empty();
     // A rebase cut before it wrote every tombstone again
     // ([`super::check::Unfinished`]): done over, on the same line
-    let owed = !seal.owed_tombstones(&chain).await?.is_empty();
+    // The line to the head here, not Agora's: that has no tombstone until it
+    // is uploaded
+    let fork = matches!(status, HeadStatus::ServerAhead | HeadStatus::Diverged);
+    let owed = match seal.head().await? {
+        Some(head) if !agora_lost && !fork => {
+            let line = super::version::verified_line(&seal, keys, api, id, &head).await?;
+            !seal.owed_tombstones(&line).await?.is_empty()
+        }
+        _ => false,
+    };
     anyhow::ensure!(
-        agora_lost || owed || matches!(status, HeadStatus::ServerAhead | HeadStatus::Diverged),
+        agora_lost || owed || fork,
         "no fork to resolve and nothing lost on Agora: the local head stands {status:?} to \
-         Agora's"
+         Agora's{}",
+        match cleaned {
+            0 => String::new(),
+            n => format!(
+                ". An earlier rebase that was cut short is finished: {n} sealed file(s) of an \
+                 erased version that it had fetched were deleted"
+            ),
+        }
     );
     if agora_lost {
         // Never on a cold run: the start check must hold (or have refused)
@@ -611,15 +640,19 @@ pub async fn rebase_locked(
         .context("Agora holds no chain: nothing to rebase onto")?;
     let set_aside = outbox.len();
     let back = super::acts::BackAside::among(seal.outbox().await?.iter().map(|i| &i.entry));
-    let head = seal
-        .rebase_onto(
-            &lock,
-            &k,
-            &chain,
-            &current,
-            &super::acts::site_or_none(api.passkey_site()),
-        )
-        .await;
+    let site = super::acts::site_or_none(api.passkey_site());
+    let head = match super::acts::fetch_for_rebase(&seal, &lock, api, &signing, &chain).await {
+        Ok(()) => seal
+            .rebase_onto(&lock, &k, &chain, &current, &site)
+            .await
+            .map_err(anyhow::Error::new),
+        Err(e) => Err(e),
+    };
+    // Whatever came of it: what was fetched of an erased version goes again
+    let drop_fetched = || {
+        super::acts::drop_fetched(&seal, &lock)
+            .context("deleting what was fetched of an erased version; run this again")
+    };
     let head = match head {
         Ok(head) => head,
         Err(e) => {
@@ -629,12 +662,15 @@ pub async fn rebase_locked(
                     .await
                     .context("putting the refusal back")?;
             }
-            return Err(anyhow::Error::new(e).context(REBASE_FAILED));
+            drop_fetched()?;
+            return Err(e.context(REBASE_FAILED));
         }
     };
     super::enroll::record_sizes(&agent_dir, head, Utc::now(), &current);
     Notice::joined(&agent_dir, note, back).context("writing the notice")?;
     super::roster::replace_for(state_dir, id, Some(head)).await?;
+    super::crash::point("rebase:sealed")?;
+    drop_fetched()?;
     drop(lock);
     let onto = HeadRef {
         entry_hash: server_head.entry_hash(),

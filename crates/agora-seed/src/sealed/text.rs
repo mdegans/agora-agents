@@ -705,7 +705,7 @@ mod tests {
                     "THIS_ERASED",
                     "THIS_UNOPENED",
                 ],
-                &[],
+                &["FETCHED"],
             ),
             (
                 "sealed/lost.rs",

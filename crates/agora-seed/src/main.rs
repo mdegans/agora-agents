@@ -3218,6 +3218,7 @@ async fn check_agent(
             agent_id = %id,
             owed = u.owed,
             left = u.left,
+            unread = u.unread,
             "an erase of the agent's saved history was cut short"
         );
         found.unfinished.push((id, name.clone(), u));

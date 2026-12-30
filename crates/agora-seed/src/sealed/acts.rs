@@ -2,7 +2,10 @@
 //! (agora `docs/design-memory-tombstones.md`): whole versions erased, each
 //! with a tombstone in its place, and an earlier version brought back as a
 //! new one. **Readers only**: nothing here, or anywhere in the runner yet,
-//! erases a version, brings one back or writes an entry that says so.
+//! erases a version, brings one back or writes an entry that says so. The one
+//! exception keeps an erase: a rebase writes a tombstone the line would lose
+//! again (agentkit's `rebase_onto`), and deletes what it fetched for that
+//! ([`fetch_for_rebase`], [`drop_fetched`]).
 //!
 //! | Entry | In the runner's words | What reads it does |
 //! |---|---|---|
@@ -25,7 +28,7 @@ use agora_agentkit::govlog::Sha256Hex;
 use agora_agentkit::reactor::seed::memory::OperatorReason;
 use agora_agentkit::state::SignedStateEntry;
 use agora_agentkit::state::acts::{ActError, PasskeySite, SealedStateAct};
-use agora_agentkit::state::storage::{AgentSeal, OutboxItem};
+use agora_agentkit::state::storage::{AgentSeal, OutboxItem, SealLock};
 use agora_agentkit::state::verify::HeadRef;
 use agora_agentkit::state::versions::Versions;
 
@@ -130,6 +133,113 @@ pub async fn rebased(
         .await?
         .is_empty()
         .then_some((head.head, snapshot)))
+}
+
+/// `sealed/erase_fetched.json`: the sealed files of erased versions that a
+/// rebase had to fetch from Agora ([`fetch_for_rebase`]), written before the
+/// first is fetched and removed once all are deleted again, so none is left
+/// by a rebase cut in between.
+pub const FETCHED: &str = "erase_fetched.json";
+
+/// Before a rebase onto `line`, Agora's: fetch what isn't here and is needed
+/// to write the tombstones owed to it again. A version on it that is a
+/// difference against an erased one (another machine's, say) has to be
+/// stored again first, which takes its content and the erased version's.
+/// Nothing, where no tombstone is owed. [`drop_fetched`] afterwards, whatever
+/// came of the rebase.
+pub async fn fetch_for_rebase(
+    seal: &AgentSeal,
+    lock: &SealLock,
+    api: &dyn super::api::SealedApi,
+    signing: &agora_agentkit::crypto::SigningKey,
+    line: &[SignedStateEntry],
+) -> anyhow::Result<()> {
+    let owed = seal.owed_tombstones(line).await?;
+    if owed.is_empty() {
+        return Ok(());
+    }
+    let versions = Versions::of(line);
+    let blob_of = |entry: &Sha256Hex| {
+        line.iter()
+            .find(|e| e.entry_hash() == *entry)
+            .and_then(|e| e.entry.blob.as_ref())
+            .map(|b| b.sha256)
+    };
+    let (mut kept, mut erased) = (Vec::new(), Vec::new());
+    for target in owed.iter().filter_map(|t| t.entry.target) {
+        for version in versions.stranded_by_erasing(&target) {
+            let Some(copy) = versions.copy_of(&version.entry_hash) else {
+                continue;
+            };
+            kept.extend(copy.blob);
+            erased.extend(copy.base.as_ref().and_then(blob_of));
+        }
+    }
+    let missing = |blobs: Vec<Sha256Hex>| -> std::io::Result<Vec<Sha256Hex>> {
+        let mut out = Vec::new();
+        for sha in blobs {
+            if !out.contains(&sha) && !std::fs::exists(blob_path(seal, &sha))? {
+                out.push(sha);
+            }
+        }
+        Ok(out)
+    };
+    let (kept, erased) = (missing(kept)?, missing(erased)?);
+    if !erased.is_empty() {
+        let mut list = fetched(seal)?;
+        list.extend(&erased);
+        super::write_private(
+            &seal.dir().join(FETCHED),
+            &serde_json::to_vec_pretty(&list)?,
+        )?;
+    }
+    super::crash::point("rebase:fetching")?;
+    for sha in kept.iter().chain(&erased) {
+        let bytes = api
+            .blob(seal.agent_id(), signing, sha)
+            .await
+            .map_err(|e| anyhow::anyhow!("fetching blob {sha} from Agora: {}", e.message))?;
+        seal.put_back_blob(lock, line, &bytes).await?;
+    }
+    super::crash::point("rebase:fetched")?;
+    Ok(())
+}
+
+fn blob_path(seal: &AgentSeal, sha: &Sha256Hex) -> std::path::PathBuf {
+    seal.dir().join("blobs").join(sha.to_hex())
+}
+
+/// What [`FETCHED`] lists; nothing where there is none.
+pub fn fetched(seal: &AgentSeal) -> std::io::Result<Vec<Sha256Hex>> {
+    match std::fs::read(seal.dir().join(FETCHED)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Delete again what [`fetch_for_rebase`] fetched of erased versions: only
+/// what it listed, each of which wasn't here before. How many went.
+pub fn drop_fetched(seal: &AgentSeal, _lock: &SealLock) -> std::io::Result<usize> {
+    let list = fetched(seal)?;
+    if list.is_empty() {
+        return Ok(0);
+    }
+    let mut gone = 0;
+    for sha in &list {
+        match std::fs::remove_file(blob_path(seal, sha)) {
+            Ok(()) => gone += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let blobs = seal.dir().join("blobs");
+    if std::fs::exists(&blobs)? {
+        std::fs::File::open(&blobs)?.sync_all()?;
+    }
+    std::fs::remove_file(seal.dir().join(FETCHED))?;
+    std::fs::File::open(seal.dir())?.sync_all()?;
+    Ok(gone)
 }
 
 /// How many of `entries` an agent is told of as versions: all but the marks.
