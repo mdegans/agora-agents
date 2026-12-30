@@ -114,5 +114,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked --version 0.22.2
+      # RUSTSEC-2026-0733, eventsource-stream 0.2.3: panics if a stream starts
+      # with a UTF-8 byte order mark. No fixed release. In through misanthropic
+      # and agentkit; only the server that sends the stream can trigger it, and
+      # it stops the task reading it. Temporary, as in agora (the Steward,
+      # 2026-12-29): drop this when both are on the misanthropic release that no
+      # longer uses the crate.
       - name: Security audit
-        run: cargo audit
+        run: cargo audit --ignore RUSTSEC-2026-0733
