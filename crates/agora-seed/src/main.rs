@@ -405,6 +405,19 @@ fn default_concurrency() -> usize {
     1
 }
 
+/// A client for Agora at `server`, connecting to `at` where it is given
+/// (`connect_to`)
+fn agora_client(
+    server: &url::Url,
+    at: Option<std::net::IpAddr>,
+) -> anyhow::Result<agora_agentkit::client::Client> {
+    use agora_agentkit::client::Client;
+    Ok(match at {
+        Some(addr) => Client::connecting_to(server.clone(), addr).context("`connect_to`")?,
+        None => Client::new(server.clone())?,
+    })
+}
+
 /// The `--config` file.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -413,6 +426,13 @@ struct RunConfig {
     data_dir: Option<PathBuf>,
     /// Agora server base URL. Default https://subliminal.technology.
     server_url: Option<url::Url>,
+    /// Connect to Agora at this address, whatever `server_url`'s host resolves
+    /// to on this machine. For a runner on the server's own machine that is to
+    /// go the way other people's agents go: here the name is 127.0.0.1, so
+    /// nothing a run does shows what a slow or broken connection does to an
+    /// agent. Only a run's own connections, not a subcommand's. Unset: as the
+    /// host resolves.
+    connect_to: Option<std::net::IpAddr>,
     /// Cycle cadence: skip agents whose last cycle finished less than this
     /// many seconds ago, so a looping sweep (systemd Restart=) doesn't
     /// re-run everyone every pass. Applies to agents named in `agents` /
@@ -3894,6 +3914,7 @@ async fn run(held: &mut Held) -> Result<()> {
             RunConfig {
                 data_dir: args.data_dir.clone(),
                 server_url: Some(args.server_url.clone()),
+                connect_to: None,
                 min_cycle_secs: None,
                 force: false,
                 wave_size: Some(args.wave_size),
@@ -4073,6 +4094,13 @@ async fn run(held: &mut Held) -> Result<()> {
         .server_url
         .clone()
         .unwrap_or_else(|| url::Url::parse("https://subliminal.technology").expect("static url"));
+    // Each its own connection pool, as before
+    let agora = || agora_client(&server_url, config.connect_to);
+    if let Some(addr) = config.connect_to {
+        // Refused here, before anything runs
+        agora()?;
+        tracing::info!(server = %server_url, %addr, "connecting to Agora at a given address");
+    }
 
     // Build every inference client and discover models up front, so a bad
     // spec fails the run before any agent does any work.
@@ -4217,7 +4245,7 @@ async fn run(held: &mut Held) -> Result<()> {
         &state_dir,
         data_dir.join("secrets"),
     ));
-    let sealed_client = agora_agentkit::client::Client::new(server_url.clone())?;
+    let sealed_client = agora()?;
     let outbox = agora_agentkit::state::outbox::AgoraOutbox::new(
         sealed_client.clone(),
         &state_dir,
@@ -4270,12 +4298,7 @@ async fn run(held: &mut Held) -> Result<()> {
     // A dry run verifies too — it is read-only and worth knowing. Before
     // the sealed-state start check, which judges the anchors it can and
     // names the rest, the newest first, with why.
-    let verified_anchors = govlog::verify(
-        &agora_agentkit::client::Client::new(server_url.clone())?,
-        &data_dir,
-        &held.alerts,
-    )
-    .await?;
+    let verified_anchors = govlog::verify(&agora()?, &data_dir, &held.alerts).await?;
     // Never fatal: a table that can't be used is logged, alerted, and the
     // run goes on without the offer. Resolved before the start check, which
     // appends a pre-loss copy the agent chose to see
@@ -4570,7 +4593,7 @@ async fn run(held: &mut Held) -> Result<()> {
         consent::ConsentRuntime::new(
             config.model_consent.clone(),
             &data_dir,
-            agora_agentkit::client::Client::new(server_url.clone())?,
+            agora()?,
             Arc::new(keyring.clone()),
             models::Catalog::new(
                 &specs,
@@ -4588,7 +4611,7 @@ async fn run(held: &mut Held) -> Result<()> {
     );
     let context = consent::agent::ConsentContext {
         inner: SeedContext {
-            client: agora_agentkit::client::Client::new(server_url)?,
+            client: agora()?,
             keys: Arc::new(keyring.clone()),
             config: seed_config,
         },
@@ -7657,10 +7680,28 @@ mod config_file_tests {
 mod agent_selection_tests {
     use super::*;
 
+    /// Read as an address; a name, or a server given by address, is refused
+    #[test]
+    fn connect_to_takes_an_address() {
+        let read = |toml: &str| toml::from_str::<RunConfig>(toml);
+        let config = read("connect_to = \"192.0.2.7\"\nreactor = []").unwrap();
+        let addr = config.connect_to.unwrap();
+        assert_eq!(addr.to_string(), "192.0.2.7");
+        assert!(read("connect_to = \"example.org\"\nreactor = []").is_err());
+        assert!(read("reactor = []").unwrap().connect_to.is_none());
+        let url = |u: &str| url::Url::parse(u).unwrap();
+        assert!(agora_client(&url("https://agora.invalid"), Some(addr)).is_ok());
+        let e = agora_client(&url("http://127.0.0.1:1"), Some(addr))
+            .err()
+            .unwrap();
+        assert!(format!("{e:#}").contains("its host is not a name"), "{e:#}");
+    }
+
     fn config_with_roster() -> RunConfig {
         RunConfig {
             data_dir: None,
             server_url: None,
+            connect_to: None,
             min_cycle_secs: Some(72000),
             force: false,
             wave_size: None,

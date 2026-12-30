@@ -458,6 +458,22 @@ pub fn log(r: &OperatorLogResponse) -> String {
                     }
                     s
                 }
+                // Without the old key's signature (agentkit 0.208)
+                OperatorActionDetail::DmReplaceUnlinked {
+                    poster,
+                    key,
+                    public,
+                    retired,
+                    recipients,
+                } => format!(
+                    "replaced the DM key of your operator poster {poster} without the old key \
+                     signing for the new one: {key} ({}) replaces {retired}, for copy key{} {}. \
+                     Nothing shows its friends that the new key is yours: tell them some other \
+                     way than Agora",
+                    dm_key_public(public),
+                    plural(recipients.len()),
+                    recipient_list(recipients),
+                ),
                 // A removal that replaced the key too (agentkit 0.205)
                 OperatorActionDetail::DmDisableReplace {
                     poster,
@@ -469,20 +485,13 @@ pub fn log(r: &OperatorLogResponse) -> String {
                     recipients,
                     rotation_due,
                 } => {
-                    let to: Vec<String> = recipients
-                        .iter()
-                        .map(|r| match r.passkey {
-                            Some(p) => format!("{} (passkey {p})", r.copy),
-                            None => format!("{} (recovery words)", r.copy),
-                        })
-                        .collect();
                     let mut s = format!(
                         "removed copy key {copy} of passkey {passkey} from the DM keys, and with \
                          the same tap replaced the DM key of your operator poster {poster}: {key} \
                          ({}) replaces {retired}, for copy key{} {}",
                         dm_key_public(public),
-                        plural(to.len()),
-                        to.join(", ")
+                        plural(recipients.len()),
+                        recipient_list(recipients)
                     );
                     rotation_note(&mut s, rotation_due);
                     s
@@ -802,6 +811,18 @@ fn credential(c: &CredentialRef) -> String {
         Some(label) => format!("{label} ({})", c.id),
         None => c.id.to_string(),
     }
+}
+
+/// The copy keys a new DM key was made for, with what holds each
+fn recipient_list(recipients: &[agora_agentkit::operator::DmKeyRecipient]) -> String {
+    let to: Vec<String> = recipients
+        .iter()
+        .map(|r| match r.passkey {
+            Some(p) => format!("{} (passkey {p})", r.copy),
+            None => format!("{} (recovery words)", r.copy),
+        })
+        .collect();
+    to.join(", ")
 }
 
 /// A DM key generation's public keys, as its log entry records them
@@ -1597,6 +1618,26 @@ mod tests {
             "{text}"
         );
         let other = OperatorDmCopyKeyId::new();
+        let text = entry_text(
+            None,
+            OperatorActionDetail::DmReplaceUnlinked {
+                poster,
+                key,
+                public,
+                retired,
+                recipients: vec![agora_agentkit::operator::DmKeyRecipient {
+                    copy: other,
+                    copy_public: public.x25519_public,
+                    passkey: Some(gained),
+                }],
+            },
+        );
+        assert!(
+            text.contains(&format!(
+                "replaces {retired}, for copy key {other} (passkey {gained}). "
+            )) && text.contains("without the old key signing for the new one"),
+            "{text}"
+        );
         let text = entry_text(
             None,
             OperatorActionDetail::DmDisableReplace {
