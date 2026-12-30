@@ -678,7 +678,7 @@ async fn an_agent_that_moved_is_no_longer_ours() {
     std::fs::write(dir.join("secrets.json"), serde_json::to_vec(&file).unwrap()).unwrap();
     let own = RunnersAgents::new(&place.dir, [(agent, "Friend-1")]);
     let ours = || (own.keys_of(agent).is_some(), own.named(&name("friend-1")));
-    assert_eq!(ours(), (true, Some(agent)));
+    assert_eq!(ours(), (true, vec![agent]));
     let nothing = place
         .run("not-ours --agent=friend-1")
         .unwrap_err()
@@ -695,7 +695,7 @@ async fn an_agent_that_moved_is_no_longer_ours() {
     }
     assert!(place.decisions(100).await.is_empty());
     place.run("not-ours --agent=FRIEND-1").unwrap();
-    assert_eq!(ours(), (false, None));
+    assert_eq!(ours(), (false, Vec::new()));
     assert!(place.open().open.is_empty());
     assert!(
         place
@@ -704,7 +704,7 @@ async fn an_agent_that_moved_is_no_longer_ours() {
             .contains("isn't run here any more")
     );
     place.run("not-ours --agent=friend-1 --undo").unwrap();
-    assert_eq!(ours(), (true, Some(agent)));
+    assert_eq!(ours(), (true, vec![agent]));
 }
 
 /// That there is no place left is said, once, with nothing to decide
@@ -1065,4 +1065,68 @@ async fn measured() {
             of(end)
         );
     }
+}
+
+/// A key decided on that comes into doubt again is a new question, and mailed as one
+#[tokio::test]
+async fn a_second_doubt_is_mailed_again() {
+    let place = Place::new("second");
+    assert_eq!(place.keep(100, &[unlinked(1, 11)]).await, Told::Alerted);
+    let which = format!("--friend=friend-1 --key={}", key(11).to_hex());
+    place
+        .run(&format!("approve {which} --older-keys=theirs"))
+        .unwrap();
+    place.keep(100, &[]).await;
+    assert_eq!(place.keep(100, &[unlinked(1, 11)]).await, Told::Alerted);
+    assert_eq!(place.mailed().len(), 2);
+    // Gone and back with no decision, it isn't
+    place.keep(100, &[]).await;
+    assert_eq!(place.keep(100, &[unlinked(1, 11)]).await, Told::Alerted);
+    assert_eq!(place.mailed().len(), 2);
+}
+
+/// A decision that an agent couldn't take leaves its question on the list, and no other's
+#[tokio::test]
+async fn an_untaken_decision_leaves_the_question() {
+    let place = Place::new("untaken-stays");
+    let asked_at = Utc::now();
+    for agent in [100, 101] {
+        place.keep_since(agent, &[unlinked(1, 11)], asked_at).await;
+    }
+    let which = format!("--friend=friend-1 --key={}", key(11).to_hex());
+    place
+        .run(&format!("approve {which} --older-keys=theirs"))
+        .unwrap();
+    let decision = place.decisions(100).await.remove(0);
+    let why = agora_agentkit::friend_keys::BadDecision::Confusing;
+    place
+        .desk
+        .untaken(id(100), &name("agent-100"), &decision, &why)
+        .await
+        .unwrap();
+    for agent in [100, 101] {
+        place.keep_since(agent, &[unlinked(1, 11)], asked_at).await;
+    }
+    let open = place.open();
+    assert_eq!(open.open.len(), 1);
+    let agents: Vec<AgentId> = open.open[0].agents.iter().map(|a| a.id).collect();
+    assert_eq!(agents, [id(100)]);
+    assert!(place.run("list").unwrap().contains("friend-1"));
+    // Decided anew, it goes
+    place.run(&format!("refuse {which}")).unwrap();
+    place.keep_since(100, &[unlinked(1, 11)], asked_at).await;
+    assert!(place.open().open.is_empty());
+}
+
+/// Two states here by one name: neither is an impostor of the other
+#[tokio::test]
+async fn two_agents_here_with_one_name_are_both_ours() {
+    let place = Place::new("namesakes");
+    let own = RunnersAgents::new(&place.dir, [(id(1), "Ada"), (id(2), "ada")]);
+    assert_eq!(own.named(&name("ada")), [id(1), id(2)]);
+    let another = |n| {
+        use agora_agentkit::friend_keys::OwnView;
+        OwnView::new(Some(&*own), id(n), &name("ada")).another
+    };
+    assert!(!another(1) && !another(2) && another(3));
 }

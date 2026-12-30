@@ -175,19 +175,27 @@ impl Open {
     }
 }
 
-/// Whether a decision for `agent`, or for all, answered `w` after it was asked
-fn answered(entries: &[Entry], agent: &Asker, w: &Waiting) -> bool {
+/// Whether a decision for `agent`, or for all, answered `q` after `asked_at`. Not one that
+/// this agent's session couldn't take: there the question stands
+fn answered(entries: &[Entry], agent: &Asker, q: &Question, asked_at: DateTime<Utc>) -> bool {
+    let untaken = |decided: DateTime<Utc>| {
+        entries.iter().any(|e| {
+            matches!(e, Entry::Untaken { agent: a, decided_at, .. }
+                if a.id == agent.id && *decided_at == decided)
+        })
+    };
     entries.iter().any(|e| match e {
         Entry::Decided {
             agent: of,
             decision: d,
             ..
         } => {
-            d.at >= w.at
+            d.at >= asked_at
                 && of.as_ref().is_none_or(|of| of.id == agent.id)
-                && d.friend == w.question.friend
-                && d.what.about() == Some(w.question.key)
-                && d.name.eq_ignore_case(&w.question.name)
+                && d.friend == q.friend
+                && d.what.about() == Some(q.key)
+                && d.name.eq_ignore_case(&q.name)
+                && !untaken(d.at)
         }
         Entry::Untaken { .. } | Entry::NotOurs { .. } => false,
     })
@@ -200,7 +208,7 @@ impl OpenFile {
     fn set(&mut self, agent: &Asker, waiting: &[Waiting], entries: &[Entry], now: DateTime<Utc>) {
         let waiting: Vec<&Question> = waiting
             .iter()
-            .filter(|w| !answered(entries, agent, w))
+            .filter(|w| !answered(entries, agent, &w.question, w.at))
             .map(|w| &w.question)
             .collect();
         for open in &mut self.open {
@@ -219,9 +227,11 @@ impl OpenFile {
                     mailed_at: None,
                     tried_at: None,
                 };
-                // One that went and came back was mailed already
+                // One that went and came back was mailed already, unless it was decided
+                // since: then the doubt is another
                 let before = self.mailed.iter().rev().find(|m| {
-                    m.friend == q.friend
+                    !answered(entries, agent, q, m.at)
+                        && m.friend == q.friend
                         && m.key == q.key
                         && m.ours == open.is_ours()
                         && m.name.eq_ignore_case(&q.name)
@@ -1071,8 +1081,8 @@ impl Desk for LedgerDesk {
 pub struct RunnersAgents {
     keys: KeyStore,
     ledger: Ledger,
-    /// By name, in lower case: those this run loaded
-    names: HashMap<String, AgentId>,
+    /// By name, in lower case: those this run loaded. Two states may have one name
+    names: HashMap<String, Vec<AgentId>>,
 }
 
 impl RunnersAgents {
@@ -1081,13 +1091,22 @@ impl RunnersAgents {
         data_dir: &Path,
         agents: impl IntoIterator<Item = (AgentId, &'a str)>,
     ) -> Arc<Self> {
+        let mut names: HashMap<String, Vec<AgentId>> = HashMap::new();
+        for (id, name) in agents {
+            names.entry(name.to_ascii_lowercase()).or_default().push(id);
+        }
+        let shared = names.values().filter(|ids| ids.len() > 1).count();
+        if shared > 0 {
+            tracing::warn!(
+                event_type = "agents_share_a_name",
+                names = shared,
+                "several agents here have one name: each is known as its own"
+            );
+        }
         Arc::new(Self {
             keys: KeyStore::new(data_dir.join("secrets")),
             ledger: Ledger::new(data_dir),
-            names: agents
-                .into_iter()
-                .map(|(id, name)| (name.to_ascii_lowercase(), id))
-                .collect(),
+            names,
         })
     }
 
@@ -1113,17 +1132,19 @@ impl RunnersAgents {
 }
 
 impl OwnAgents for RunnersAgents {
-    fn named(&self, name: &AgentName) -> Option<AgentId> {
+    fn named(&self, name: &AgentName) -> Vec<AgentId> {
         let name = name.as_str().to_ascii_lowercase();
-        let id = *self.names.get(&name)?;
-        (!self.moved(|n| n == name)).then_some(id)
+        match self.names.get(&name) {
+            Some(ids) if !self.moved(|n| n == name) => ids.clone(),
+            _ => Vec::new(),
+        }
     }
 
     /// While `rotate-keys` is unfinished Agora may give either key: the old one until it
     /// takes the change, the new one after, though the new secrets are put in place last
     fn keys_of(&self, agent: AgentId) -> Option<OwnKeys> {
         use agora_agentkit::envelope::{EncryptionPublicKey, encryption_secret_from_hex};
-        if self.moved(|n| self.names.get(n) == Some(&agent)) {
+        if self.moved(|n| self.names.get(n).is_some_and(|ids| ids.contains(&agent))) {
             return None;
         }
         let read = || -> std::io::Result<Option<OwnKeys>> {
