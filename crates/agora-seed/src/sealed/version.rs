@@ -11,18 +11,22 @@
 //! `open_entry_blob`); nothing fetched is written to disk. For an agent
 //! that never uploaded ([`Reach::Local`]) nothing is asked of Agora: a
 //! missing blob, or a main line that runs past the entries here, is an
-//! error naming the version. The plaintext
+//! error naming the version. A version is opened where it is stored now
+//! (agentkit's `Versions::copy_of`: its own entry, or the last one it was
+//! stored again in), and one its operator erased is never looked for.
+//! The plaintext
 //! is never logged: errors carry hashes, kinds and counts only.
 
 use agora_agentkit::crypto::SigningKey;
 use agora_agentkit::enums::StateEntryKind;
 use agora_agentkit::govlog::Sha256Hex;
 use agora_agentkit::ids::AgentId;
-use agora_agentkit::state::chain::BlobEncoding;
+use agora_agentkit::state::acts::{ActError, SignedStateAct};
 use agora_agentkit::state::codec;
 use agora_agentkit::state::crypto::open_entry_blob;
-use agora_agentkit::state::storage::{AgentSeal, HeadFile, SealKeys};
+use agora_agentkit::state::storage::{AgentSeal, HeadFile, OpenError, OpenedState, SealKeys};
 use agora_agentkit::state::verify::verify_chain;
+use agora_agentkit::state::versions::Versions;
 use agora_agentkit::state::{SignedStateEntry, StateEntry};
 use anyhow::Context;
 
@@ -72,10 +76,19 @@ pub struct LastSealed {
     /// The main line to the head, oldest first, verified.
     pub line: Vec<SignedStateEntry>,
     /// The newest snapshot on it: the head itself, unless the head is
-    /// another kind.
+    /// another kind. Its own entry, also when it was stored again since.
     pub snapshot: SignedStateEntry,
     /// Its state. Never logged.
     pub state: serde_json::Value,
+}
+
+impl LastSealed {
+    /// Whether the head stands for [`Self::snapshot`]'s state: it is that
+    /// version, or only marks of erasing and storing again follow it
+    /// ([`super::acts::is_mark`]).
+    pub fn at_head(&self) -> bool {
+        super::acts::stands(&self.line).map(|e| e.entry_hash()) == Some(self.snapshot.entry_hash())
+    }
 }
 
 /// A sealed blob: from the first of `seals` whose `blobs/` holds it (the
@@ -319,8 +332,8 @@ async fn plaintext(
     .context("the decompression task failed")?
 }
 
-/// Open `entry`, a snapshot on `line`: its keyframe first when it is a
-/// delta.
+/// The state of `entry`, a version on `line` (a verified one), from where
+/// it is stored now.
 pub async fn open(
     seal: &AgentSeal,
     api: &dyn SealedApi,
@@ -328,7 +341,7 @@ pub async fn open(
     line: &[SignedStateEntry],
     entry: &StateEntry,
 ) -> anyhow::Result<serde_json::Value> {
-    Opener::new(vec![seal], api, keys).open(line, entry).await
+    open_reach(seal, api, keys, line, entry, Reach::Uploads).await
 }
 
 /// [`open`], asking Agora for a missing blob only when it holds the
@@ -343,8 +356,9 @@ pub async fn open_reach(
 ) -> anyhow::Result<serde_json::Value> {
     Opener::new(vec![seal], api, keys)
         .fetching(reach.on_agora())
-        .open(line, entry)
+        .open(line, &Versions::of(line), entry)
         .await
+        .map(|o| o.state)
 }
 
 /// Opens one agent's sealed versions, one after another: blobs looked for
@@ -381,23 +395,72 @@ impl<'a> Opener<'a> {
         self
     }
 
-    /// Open `entry`, sealed on `line` (whose entries hold its keyframe):
-    /// the value it sealed, a state for a snapshot.
+    /// Open `entry`, a version on `line` with its own entry, from where it
+    /// is stored now (`versions`: `line`'s): the value it sealed, and for a
+    /// version brought back the operator's act beside it. `Err` for one
+    /// that was erased, with nothing asked of Agora.
     pub async fn open(
         &mut self,
         line: &[SignedStateEntry],
+        versions: &Versions,
         entry: &StateEntry,
-    ) -> anyhow::Result<serde_json::Value> {
-        let encoding = entry
-            .blob
-            .as_ref()
-            .map(|b| b.encoding)
-            .context("the entry has no blob")?;
-        let dict = match encoding {
-            BlobEncoding::Keyframe => None,
-            BlobEncoding::Delta { base } => Some(self.keyframe(line, base).await?),
+    ) -> anyhow::Result<OpenedState> {
+        let version = versions
+            .get(&entry.entry_hash())
+            .with_context(|| format!("entry seq {} is not a version on its line", entry.seq))?;
+        if let Some(tombstone) = version.erased_by {
+            anyhow::bail!(
+                "the version at seq {} was erased by the operator; entry seq {} says why",
+                entry.seq,
+                tombstone.seq
+            );
+        }
+        let copy = version.copy().context("the entry has no blob")?;
+        let stored = line
+            .iter()
+            .find(|e| e.entry_hash() == copy.entry.entry_hash)
+            .context("where the version was stored again is not on its line")?;
+        let dict = match copy.base {
+            None => None,
+            Some(base) => Some(self.keyframe(line, base).await?),
         };
-        let bytes = plaintext(
+        let bytes = self.plaintext(&stored.entry, dict).await?;
+        // The version's own entry, not the one it was stored again in: the
+        // operator's act names the place it was brought back to
+        let entry = entry.clone();
+        tokio::task::spawn_blocking(move || {
+            OpenedState::read(&entry, &bytes).map_err(|e| match e {
+                OpenError::Json(e) => {
+                    anyhow::anyhow!("the sealed plaintext isn't JSON ({:?})", e.classify())
+                }
+                OpenError::NoBlob => anyhow::anyhow!("the sealed plaintext holds no state"),
+                e => anyhow::anyhow!("{e}"),
+            })
+        })
+        .await
+        .context("the parsing task failed")?
+    }
+
+    /// The act a tombstone holds, if it is about that tombstone's version.
+    /// The outer error: its content couldn't be had or opened. The inner:
+    /// it opened, and isn't one, or isn't this one's.
+    pub async fn act(
+        &mut self,
+        tombstone: &StateEntry,
+    ) -> anyhow::Result<Result<SignedStateAct, ActError>> {
+        let bytes = self.plaintext(tombstone, None).await?;
+        Ok(
+            SignedStateAct::from_plaintext(&bytes)
+                .and_then(|act| act.fits(tombstone).map(|()| act)),
+        )
+    }
+
+    async fn plaintext(
+        &mut self,
+        entry: &StateEntry,
+        dict: Option<Dict>,
+    ) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
+        plaintext(
             &self.seals,
             self.api,
             self.keys,
@@ -406,18 +469,7 @@ impl<'a> Opener<'a> {
             &mut self.failed,
             self.fetch,
         )
-        .await?;
-        tokio::task::spawn_blocking(move || {
-            let mut envelope: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
-                anyhow::anyhow!("the sealed plaintext isn't JSON ({:?})", e.classify())
-            })?;
-            envelope
-                .get_mut("state")
-                .map(serde_json::Value::take)
-                .context("the sealed plaintext holds no state")
-        })
         .await
-        .context("the parsing task failed")?
     }
 
     async fn keyframe(
@@ -436,18 +488,7 @@ impl<'a> Opener<'a> {
         {
             return Ok(dict.clone());
         }
-        let dict: Dict = std::sync::Arc::new(
-            plaintext(
-                &self.seals,
-                self.api,
-                self.keys,
-                keyframe,
-                None,
-                &mut self.failed,
-                self.fetch,
-            )
-            .await?,
-        );
+        let dict: Dict = std::sync::Arc::new(self.plaintext(keyframe, None).await?);
         self.keyframe = Some((base, dict.clone()));
         Ok(dict)
     }

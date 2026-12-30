@@ -1920,10 +1920,7 @@ impl Enroller {
             already: false,
             posted: !posted,
             held_by_agora,
-            versions: line
-                .iter()
-                .filter(|e| e.entry.kind == agora_agentkit::enums::StateEntryKind::Snapshot)
-                .count(),
+            versions: super::check::LineSummary::of(&line).kept(),
         })
     }
 
@@ -2099,6 +2096,7 @@ impl Enroller {
             let intent = match intent {
                 Some(i) => i,
                 None => {
+                    super::acts::refuse_losing(&waiting)?;
                     let onto = seal
                         .sent()
                         .await?
@@ -2309,7 +2307,7 @@ pub(crate) mod tests {
     /// The agent's answer on file: its first, or, when it has answered
     /// before, its answer to a re-offer the operator opens here (the only
     /// way a later answer comes into force).
-    fn answer(dir: &Path, choice: SealChoice) {
+    pub(crate) fn answer(dir: &Path, choice: SealChoice) {
         let mut l = SealLedger::load_blocking(dir).unwrap();
         if l.choice().is_some() && l.reoffer.is_none() {
             l.reopen("asked", Utc::now()).unwrap();

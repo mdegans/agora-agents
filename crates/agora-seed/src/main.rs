@@ -3214,6 +3214,7 @@ async fn check_agent(
             versions = u.versions,
             missing = u.missing,
             damaged = u.damaged,
+            reasons = u.reasons,
             "sealed versions whose copies here are missing or damaged"
         );
         found.unopenable.push((id, name.clone(), u));

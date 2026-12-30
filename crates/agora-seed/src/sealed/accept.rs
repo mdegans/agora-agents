@@ -220,6 +220,7 @@ pub async fn accept(
         ),
         (None, None) => anyhow::bail!("--note is required: the agent reads it"),
         (_, Some(note)) => {
+            not_erased(&seal, id, &current).await?;
             // What the agent will be shown beside the note: the last sealed
             // version against the state accepted. Local only, never logged
             let diff = match super::version::last_sealed(&seal, keys, api, id).await {
@@ -306,6 +307,44 @@ pub async fn accept(
         head,
         adopted: adopted.is_some(),
     })
+}
+
+/// Refuse to seal a state that the operator erased: it would be the agent's
+/// newest version again, as if nothing had gone. Known by the hash recorded
+/// when each version was sealed here, so only for versions sealed here; one
+/// whose state a version not erased holds too is no such state.
+async fn not_erased(
+    seal: &AgentSeal,
+    id: AgentId,
+    current: &serde_json::Value,
+) -> anyhow::Result<()> {
+    let mut items = seal.sent().await?;
+    items.extend(seal.outbox().await?);
+    let erased: std::collections::HashSet<_> = items
+        .iter()
+        .filter(|i| i.entry.entry.kind == StateEntryKind::Deleted)
+        .filter_map(|i| i.entry.entry.target)
+        .collect();
+    if erased.is_empty() {
+        return Ok(());
+    }
+    let here = agora_agentkit::state::storage::plaintext_hash(
+        &agora_agentkit::state::storage::as_reloaded(current)
+            .context("the agent's state won't serialize")?,
+    );
+    let (gone, kept): (Vec<_>, Vec<_>) = items
+        .iter()
+        .filter(|i| i.plaintext_sha256 == Some(here))
+        .partition(|i| erased.contains(&i.entry.entry_hash()));
+    if let (Some(version), true) = (gone.first(), kept.is_empty()) {
+        anyhow::bail!(
+            "agent {id}'s state here is the one of version {}, which was erased: accepting it \
+             would put what was erased back as its newest version. `agora-seed sealed-restore \
+             --agent {id}` puts its last sealed version back instead. The state here was not sealed",
+            version.entry.entry.seq
+        );
+    }
+    Ok(())
 }
 
 /// The roster step of an accept that was cut before it
@@ -483,6 +522,9 @@ pub async fn rebase_locked(
         "no fork to resolve and nothing lost on Agora: the local head stands {status:?} to \
          Agora's"
     );
+    // Never an erase undone by going on from a line without its tombstone
+    super::acts::refuse_losing(&lost)?;
+    super::acts::refuse_losing(&seal.outbox().await?)?;
     if agora_lost {
         // Never on a cold run: the start check must hold (or have refused)
         // the agent for it, now
@@ -854,6 +896,7 @@ pub async fn keep_line(
                 .into_iter()
                 .filter(|i| !on_line.contains(&i.entry.entry_hash()))
                 .collect();
+            super::acts::refuse_losing(&aside)?;
             let back: Vec<OutboxItem> = super::lost::displaced_items(&seal)?
                 .into_iter()
                 .filter(|i| on_line.contains(&i.entry.entry_hash()))

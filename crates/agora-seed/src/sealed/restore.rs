@@ -158,8 +158,11 @@ pub async fn cut_saves(seal: &AgentSeal) -> anyhow::Result<(Vec<CutSave>, Vec<Pa
             else {
                 continue;
             };
+            // Not a version its operator was bringing back: that is no save
+            // of the agent's, and the command that began it finishes it
             if item.entry.entry.prev_hash == Some(head.head.entry_hash)
                 && item.plaintext_sha256.is_some()
+                && item.entry.entry.target.is_none()
             {
                 prepared.push(item);
             }
@@ -628,6 +631,7 @@ async fn local_is_agoras(
     let line = super::check::main_line(chain, &head.entry_hash())
         .context("Agora's chain has a missing link back from its head")?;
     let mut behind = None;
+    let erased = super::check::LineSummary::of(&line).erased;
     if let Some(local) = local {
         for (n, entry) in line
             .iter()
@@ -652,7 +656,14 @@ async fn local_is_agoras(
         }
         None => format!(
             "the state here matches none of Agora's latest {COMPARED} versions (sessions not yet \
-             uploaded when sealed/ was lost?)"
+             uploaded when sealed/ was lost?{})",
+            match erased {
+                0 => String::new(),
+                n => format!(
+                    " {n} version(s) that were erased couldn't be compared: if this is one of \
+                     them, `sealed-accept` would put it back"
+                ),
+            }
         ),
     };
     anyhow::bail!(
@@ -867,8 +878,9 @@ pub async fn restore_with(
     let last = super::version::last_sealed(&seal, keys, api, id)
         .await
         .context("opening the last sealed version")?;
+    // Marks after it (versions erased, or stored again) leave it the newest
     anyhow::ensure!(
-        last.line.last().map(|e| e.entry_hash()) == Some(last.snapshot.entry_hash()),
+        last.at_head(),
         "the head (seq {}) is not a snapshot: there is no sealed state to restore at it",
         last.head.head.seq
     );

@@ -35,6 +35,9 @@
 //! | the standing arrangement | "backed up on Agora", "backing up" (the offer: "whether you want your sealed history backed up on Agora"; the title "A backup of your sealed history on Agora") |
 //! | the operator's commands on it | said as what they do ("versions saved while backing up was stopped", "those your runner holds back while your backup and your sealed history disagree, Agora can't be reached, or a save couldn't be sealed": the kinds of `check::Hold`) |
 //! | where the keys are | "kept only by your operator, never by Agora: your runner stores them on that machine, in a folder of their own beside your state's, unless your operator arranges otherwise" (`<data>/secrets/<id>/` beside `<data>/state/<id>/`, one data directory, `consent/mod.rs`) |
+//! | a version its operator erased | "erased by your operator", with the day and the reason, in the version's place; never "deleted", "missing" or "damaged", and never a thing to ask for again |
+//! | the entry that says so | "the mark left in your sealed history", only where the agent asked for its head |
+//! | a version its operator made the newest again | "brought back from version N by your operator"; never "restored", which `sealed-restore`'s notice says of a lost state put back |
 //! | the day an anchor covers | "by the end of that day (UTC)", in the offer "(UTC, give or take ten minutes)"; never "midnight" |
 //! | a version's date | when it was saved ("the changes are counted from the version before it, head …, saved 2026-11-09", after "This version is the one you saved at the end of your last session, on …": both versions dated, beta round of 2026-12-08; "dated" where nothing could read it as the sealing date) |
 //! | a history begun from the runner's copies | "Your sealed history began on {day}: the versions dated before then were sealed together that day, from copies your runner had kept, so it can't show any change made to them before then." (the `memory` log, and the verdict for an agent with `sealed/chain_began.json`) |
@@ -330,6 +333,7 @@ mod tests {
         all.extend(crate::sealed::healed::agent_texts());
         all.extend(crate::sealed::memory_tool::agent_texts());
         all.extend(crate::sealed::version::agent_texts());
+        all.extend(crate::sealed::acts::agent_texts());
         all.extend(crate::sealed::lost::agent_texts());
         all.extend(crate::sealed::stop::agent_texts());
         all.extend(crate::sealed::sizes::agent_texts());
@@ -543,6 +547,13 @@ mod tests {
             "accept::REBUILT_NOTE",
             "uploads_line",
             "at_head notes",
+            "mark_note",
+            "stored_again_note",
+            "erased_clause",
+            "not_searched",
+            "erased_between",
+            "Back::sentence",
+            "OperatorReason",
             "at_head (held, not shown)",
             "at_head (not held)",
             "not_found",
@@ -561,6 +572,7 @@ mod tests {
             super::super::check::LOCAL_IN_DOUBT,
             super::super::check::LOCAL_LIMITS,
             super::super::check::LOCAL_CHECKED_SINCE,
+            super::super::check::CHECK_LIMITS,
             "Your backup on Agora holds no version",
         ] {
             assert!(table.iter().any(|t| t.text.contains(said)), "{said}");
@@ -575,7 +587,7 @@ mod tests {
     #[test]
     fn every_string_constant_is_classified() {
         // (file, its source, agent-facing constants, the rest)
-        let files: [(&str, &str, &[&str], &[&str]); 15] = [
+        let files: [(&str, &str, &[&str], &[&str]); 16] = [
             (
                 "consent/sealed_state/prompt.rs",
                 include_str!("../consent/sealed_state/prompt.rs"),
@@ -616,6 +628,7 @@ mod tests {
                     "LOCAL_UPLOADED_BEFORE",
                     "LOCAL_CHECKED_BY",
                     "LOCAL_LIMITS",
+                    "CHECK_LIMITS",
                     "LOCAL_IN_DOUBT",
                     "LOCAL_CHECKED_SINCE",
                     "LOCAL_SEAL_FAILED_LINE",
@@ -669,6 +682,21 @@ mod tests {
                 "sealed/version.rs",
                 include_str!("version.rs"),
                 &["UNREACHABLE"],
+                &[],
+            ),
+            (
+                "sealed/acts.rs",
+                include_str!("acts.rs"),
+                &[
+                    "KEY_NOT_KNOWN",
+                    "NOT_SIGNED",
+                    "NOT_TOUCHED",
+                    "REASON_NOT_FETCHED",
+                    "REASON_NOT_HERE",
+                    "REASON_ERASED",
+                    "REASON_UNOPENED",
+                    "NO_REASON",
+                ],
                 &[],
             ),
             (

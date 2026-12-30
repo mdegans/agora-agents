@@ -16,6 +16,14 @@
 //! the file and the commit that checked it, never a model. Nothing here
 //! reads any content of the state: the check is over hashes.
 //!
+//! **What an operator did to the history** ([`super::acts`]) is no problem of
+//! it: with a tombstone or a version stored again at the head, the session
+//! starts from the last version before it, and the verdict names that one. An
+//! erased version isn't counted among those kept, nor among those that can't
+//! be opened. An erase, a storing again or a bringing back that agentkit's
+//! rules don't allow is a chain problem like any other
+//! ([`ProblemClass::Chain`]).
+//!
 //! [`SealedStateRefused`]: crate::alerts::AlertKind::SealedStateRefused
 //! [`SealedStateSealFailed`]: crate::alerts::AlertKind::SealedStateSealFailed
 //! [`SealedStateHeadMissing`]: crate::alerts::AlertKind::SealedStateHeadMissing
@@ -31,6 +39,7 @@ use agora_agentkit::ids::{AgentId, GovernanceLogId};
 use agora_agentkit::state::SignedStateEntry;
 use agora_agentkit::state::storage::{AgentSeal, Recovery};
 use agora_agentkit::state::verify::{HeadRef, HeadStatus, head_status, verify_chain};
+use agora_agentkit::state::versions::Versions;
 
 use super::KeyStore;
 use super::api::SealedApi;
@@ -42,7 +51,7 @@ use agora_agentkit::reactor::seed::memory::short_head;
 
 /// What checked it, as the verdict line names it. Pinned to the agentkit
 /// in `Cargo.lock` by `the_verifier_is_the_locked_agentkit`.
-pub const VERIFIER: &str = "git:agora-agentkit:v0.208.0:src/state/verify.rs";
+pub const VERIFIER: &str = "git:agora-agentkit:v0.209.0:src/state/verify.rs";
 
 /// Why uploads are held this run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +174,7 @@ pub fn class_of(p: &agora_agentkit::state::verify::ChainProblem) -> ProblemClass
         | P::UnknownKind { .. }
         | P::DeltaWithoutBase { .. }
         | P::MissingBlob { .. }
+        | P::Version { .. }
         | P::MergeNotAllowed { .. }
         | P::TimeWentBack { .. } => ProblemClass::Chain,
     }
@@ -365,6 +375,7 @@ fn problem_seq(p: &agora_agentkit::state::verify::ChainProblem) -> Option<u64> {
         | P::UnknownKind { seq, .. }
         | P::DeltaWithoutBase { seq }
         | P::MissingBlob { seq }
+        | P::Version { seq, .. }
         | P::MergeNotAllowed { seq }
         | P::TimeWentBack { seq } => *seq,
     })
@@ -515,6 +526,13 @@ pub const LOCAL_NOTHING_ON_AGORA: &str =
 /// After [`LOCAL_NOT_UPLOADED`], for [`Kept::Unmarked`].
 pub const LOCAL_UPLOADED_BEFORE: &str = ". Its files show versions of it uploaded to Agora \
      before; it has not asked Agora whether they are still there.";
+
+/// What an intact verdict shows and what it doesn't, where Agora's copy was
+/// read too (design § 7): one sentence, at its end. A verdict on a record
+/// kept on one machine says [`LOCAL_LIMITS`] instead, which claims less.
+pub const CHECK_LIMITS: &str = "A clean check shows that nothing in your sealed history was removed or changed without a \
+     mark that says so; it can't show that your operator, who holds your keys, never altered a \
+     version before it was sealed.";
 
 /// Ends a local verdict, after its sizes.
 pub const LOCAL_CHECKED_BY: &str = "Checked by your runner with";
@@ -883,7 +901,55 @@ pub fn verdict_line(
         anchors,
         checks_later,
         began,
+        line.iter()
+            .rposition(|e| !super::acts::is_mark(e.entry.kind))
+            .and_then(|at| back_of(line, at)),
     )
+}
+
+/// Whether `line`'s entry `at` was brought back, and from which version.
+fn back_of(line: &[SignedStateEntry], at: usize) -> Option<Back> {
+    let from = line[at].entry.target?;
+    Some(
+        line.iter()
+            .find(|e| e.entry_hash() == from)
+            .map_or(Back::Earlier, |e| Back::Version(e.entry.seq)),
+    )
+}
+
+/// The version a session starts from was brought back by the operator from
+/// an earlier one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Back {
+    /// This one.
+    Version(u64),
+    /// One before the part of the line this start read.
+    Earlier,
+}
+
+impl Back {
+    /// After what the verdict says of the head.
+    fn sentence(self) -> String {
+        let from = match self {
+            Self::Version(n) => format!("version {n}"),
+            Self::Earlier => "an earlier version".into(),
+        };
+        format!(
+            " Your operator brought it back from {from}; the `memory` tool's `log` says when and \
+             why."
+        )
+    }
+}
+
+/// What a verdict says of the versions erased, within its count: the count
+/// itself never goes down.
+fn erased_clause(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        n => format!(
+            ", {n} of them erased by your operator (the `memory` tool's `log` says when and why)"
+        ),
+    }
 }
 
 /// The day the agent's chain began, if `sealed/chain_began.json` says it.
@@ -935,14 +1001,41 @@ pub struct LineSummary {
     /// summary written before 2026-12-08, until its next full check
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genesis_at: Option<i64>,
+    /// How many of the snapshots its operator erased
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub erased: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl LineSummary {
+    /// Of a line from its genesis.
     pub fn of(line: &[SignedStateEntry]) -> Self {
-        Self::default().then(line)
+        let mut out = Self::default().then(line);
+        let erased = erased_on(line);
+        if erased.is_empty() {
+            return out;
+        }
+        for e in line.iter().filter(|e| erased.contains(&e.entry_hash())) {
+            match e.entry.kind {
+                StateEntryKind::Snapshot => out.erased += 1,
+                StateEntryKind::ArchivedPrior => out.prior = None,
+                _ => {}
+            }
+        }
+        out
     }
 
-    /// This summary, then `more` (entries after the ones it covers).
+    /// The versions that still open: its snapshots, less those erased.
+    pub fn kept(&self) -> usize {
+        self.snapshots.saturating_sub(self.erased)
+    }
+
+    /// This summary, then `more` (entries after the ones it covers). A
+    /// tombstone in `more` isn't taken off it: [`tail_line`] leaves a line
+    /// with one to the full check.
     pub fn then(mut self, more: &[SignedStateEntry]) -> Self {
         for e in more {
             match e.entry.kind {
@@ -961,7 +1054,10 @@ impl LineSummary {
             if e.entry.prev_hash.is_none() && self.genesis_at.is_none() {
                 self.genesis_at = Some(e.entry.created_at);
             }
-            self.last = Some(e.entry.state_at);
+            // A mark is no state the session could start from
+            if !super::acts::is_mark(e.entry.kind) {
+                self.last = Some(e.entry.state_at);
+            }
         }
         self
     }
@@ -978,6 +1074,7 @@ fn verdict_of(
     anchors: &AnchorsSaid,
     checks_later: bool,
     began: Option<chrono::NaiveDate>,
+    back: Option<Back>,
 ) -> String {
     // "Earlier", not "previous": the baseline is the newest version whose
     // sizes were recorded, which may be older than the one just before
@@ -1069,13 +1166,18 @@ fn verdict_of(
             "{LOCAL_CHECKED_BY} {VERIFIER}: links, signatures, and that your state matches the \
              last sealed version. {LOCAL_LIMITS}"
         ),
+        // Agora's copy unread: this machine's record is all that was checked
+        Server::Unchecked => format!(
+            "Checked by {VERIFIER}: links, signatures, and that your state matches the last \
+             sealed version. {LOCAL_LIMITS}"
+        ),
         Server::Local(_, Checked::Since(day)) => format!(
             "{LOCAL_CHECKED_BY} {VERIFIER}{LOCAL_CHECKED_SINCE} {}. {LOCAL_LIMITS}",
             day.format(super::text::DATE)
         ),
         _ => format!(
             "Checked by {VERIFIER}: links, signatures, and that your state matches the last \
-             sealed version."
+             sealed version. {CHECK_LIMITS}"
         ),
     };
     let since = line
@@ -1144,9 +1246,11 @@ fn verdict_of(
             )
         })
         .filter(|c| {
+            // A later entry than the version's own is a mark about another
+            // one: an anchor that holds it covers this version
             c.finding
                 .held()
-                .is_some_and(|held| held.entry_hash != head.entry_hash)
+                .is_some_and(|held| held.entry_hash != head.entry_hash && held.seq <= head.seq)
                 && anchors.unjudged.is_none()
         })
         .filter(|_| checks_later)
@@ -1164,10 +1268,12 @@ fn verdict_of(
         })
         .unwrap_or_default();
     let short = short_head(&head.entry_hash);
+    let erased = erased_clause(line.erased);
+    let back = back.map(Back::sentence).unwrap_or_default();
     format!(
         "Your sealed state: {verdict}{kept} It has {} version{} since \
-         {since}{prior}.{began}{anchored}{unanchored} This session starts from head {short} \
-         {HEAD_MARKER} In this version, your \
+         {since}{erased}{prior}.{began}{anchored}{unanchored} This session starts from head {short} \
+         {HEAD_MARKER}{back} In this version, your \
          memory is {} characters{memory_change} and your soul {}{soul_change}.{baseline} \
          {checked_by}",
         line.snapshots,
@@ -1318,8 +1424,8 @@ pub fn say_told(lines: &mut [String], hold: Hold, sent: bool) -> bool {
         .any(|marker| say_told_after(lines, marker, sent))
 }
 
-/// The sizes of the newest earlier sealed version: from the sidecar, else
-/// by opening it, if its blobs are still here.
+/// The sizes of the newest earlier sealed version that wasn't erased: from
+/// the sidecar, else by opening it, if its blobs are still here.
 async fn earlier_sizes(
     agent_dir: &Path,
     seal: &AgentSeal,
@@ -1328,9 +1434,11 @@ async fn earlier_sizes(
     line: &[SignedStateEntry],
     upto: usize,
 ) -> Option<Recorded> {
+    let erased = erased_on(line);
     let snapshots: Vec<&SignedStateEntry> = line[..upto]
         .iter()
         .filter(|e| e.entry.kind == StateEntryKind::Snapshot)
+        .filter(|e| erased.is_empty() || !erased.contains(&e.entry_hash()))
         .collect();
     let hashes: Vec<Sha256Hex> = snapshots.iter().map(|e| e.entry_hash()).collect();
     if let Some(r) = SizeLog::load(agent_dir).latest_among(&hashes) {
@@ -1338,12 +1446,11 @@ async fn earlier_sizes(
     }
     let last = snapshots.last()?;
     let k = keys.seal_keys(id)?;
-    let keyframe = last.entry.blob.as_ref()?.encoding.base().and_then(|base| {
-        line.iter()
-            .map(|e| &e.entry)
-            .find(|e| e.entry_hash() == base)
-    });
-    let state = seal.open_state(&k, &last.entry, keyframe).await.ok()?;
+    let state = seal
+        .open_version(&k, line, &last.entry_hash())
+        .await
+        .ok()?
+        .state;
     Some(Recorded {
         entry_hash: last.entry_hash(),
         seq: last.entry.seq,
@@ -1864,7 +1971,7 @@ async fn check_chain(
                 Err(_) => return unreadable("sent/"),
             },
         };
-        found.unopenable = openable(&seal, &line, &entries, &sent).await;
+        found.unopenable = openable(&seal, &line, &entries, &sent, &known_keys(keys, id)).await;
         // Only the tail path's own: an agent that never uploaded
         if upload == Upload::Never {
             found.vouch = vouch_of(&seal, &line, found.unopenable).await;
@@ -1884,25 +1991,36 @@ async fn check_chain(
     }
     // Against the head when this state isn't it (a failed seal), else
     // against the version before it
+    // The version the head stands for: the head's own entry, or the one
+    // before the marks at the end of the line
+    let at = line
+        .iter()
+        .rposition(|e| !super::acts::is_mark(e.entry.kind))
+        .unwrap_or(line.len() - 1);
+    let from = HeadRef {
+        entry_hash: line[at].entry_hash(),
+        seq: line[at].entry.seq,
+    };
     let upto = if seal_failed.is_some() {
         line.len()
     } else {
-        line.len() - 1
+        at
     };
     let before = earlier_sizes(agent_dir, &seal, keys, id, &line, upto).await;
     // The snapshot just before the head: compared with that one, and with
     // no notice of an operator's act seated, the head is the agent's own
     // end-of-session save and the change its own rewrite
-    let prior_snapshot = line[..line.len() - 1]
+    let prior_snapshot = line[..at]
         .iter()
         .rev()
         .find(|e| e.entry.kind == StateEntryKind::Snapshot)
         .map(|e| e.entry.seq);
     let own_last_session = !notice
         && seal_failed.is_none()
-        && line
-            .last()
-            .is_some_and(|h| h.entry.kind == StateEntryKind::Snapshot)
+        && at + 1 == line.len()
+        && line[at].entry.kind == StateEntryKind::Snapshot
+        // Brought back: the operator's act, not a rewrite of the agent's
+        && line[at].entry.target.is_none()
         && before
             .as_ref()
             .is_some_and(|b| Some(b.seq) == prior_snapshot);
@@ -1928,23 +2046,22 @@ async fn check_chain(
     // made before the chain began. A failed seal's state is a save since
     let drops_before_chain = seal_failed.is_none()
         && before.as_ref().is_some_and(|b| {
-            super::enroll::predates_chain(agent_dir, &line, &[b.entry_hash, head.entry_hash])
+            super::enroll::predates_chain(agent_dir, &line, &[b.entry_hash, from.entry_hash])
         });
     let drops: Vec<(&'static str, String, u32)> = match &before {
-        Some(before) => drop_lines(before, sizes, drops_before_chain)
+        Some(before) => drop_lines(before, sizes, drops_before_chain, summary.erased > 0)
             .into_iter()
             .map(|(what, pct, text)| (what, text, pct))
             .collect(),
         None => Vec::new(),
     };
     if seal_failed.is_none()
-        && let Some(last) = line.last()
-        && let Some(state_at) = chrono::DateTime::from_timestamp_micros(last.entry.state_at)
+        && let Some(state_at) = chrono::DateTime::from_timestamp_micros(line[at].entry.state_at)
         && let Err(e) = SizeLog::record(
             agent_dir,
             Recorded {
-                entry_hash: head.entry_hash,
-                seq: head.seq,
+                entry_hash: from.entry_hash,
+                seq: from.seq,
                 state_at,
                 sizes,
             },
@@ -1983,13 +2100,14 @@ async fn check_chain(
             };
             seat.push(verdict_of(
                 &summary,
-                &head,
+                &from,
                 sizes,
                 previous,
                 Server::Local(kept, checked),
                 &AnchorsSaid::default(),
                 false,
                 chain_began_day(agent_dir),
+                back_of(&line, at),
             ));
             None
         };
@@ -2025,7 +2143,7 @@ async fn check_chain(
         let (said, told) = anchors_said(agent_dir, id, start, NotJudged::NoKey, None).await;
         seat.push(verdict_line(
             &line,
-            &head,
+            &from,
             sizes,
             previous,
             Server::Unchecked,
@@ -2163,7 +2281,7 @@ async fn check_chain(
     let (said, told) = anchors_said(agent_dir, id, start, why, api).await;
     seat.push(verdict_line(
         &line,
-        &head,
+        &from,
         sizes,
         previous,
         server_said,
@@ -2215,6 +2333,10 @@ pub struct Unopenable {
     /// Blob files missing, and present but damaged.
     pub missing: usize,
     pub damaged: usize,
+    /// Tombstones whose content, the operator's reason, can't be read here:
+    /// no version of theirs is lost by it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reasons: usize,
 }
 
 /// How every [`Unopenable::line`] ends: what [`say_told_after`] finds it
@@ -2235,7 +2357,28 @@ impl Unopenable {
                 day.format(super::text::DATE)
             ),
         };
-        if self.versions == 1 {
+        let reasons = match self.reasons {
+            0 => String::new(),
+            1 => "your operator's reason for erasing 1 version".into(),
+            n => format!("your operator's reasons for erasing {n} versions"),
+        };
+        if self.versions == 0 {
+            format!(
+                "{found}{} can't be read: {} {UNOPENABLE_LINE}",
+                capital(&reasons),
+                if self.reasons == 1 { "its" } else { "their" }
+            )
+        } else if self.reasons > 0 {
+            let (s, dated) = match self.versions {
+                1 => ("", "dated"),
+                _ => ("s", "the earliest dated"),
+            };
+            format!(
+                "{found}{} version{s} of your sealed history, {dated} {date}, and {reasons} \
+                 can't be opened: their {UNOPENABLE_LINE}",
+                self.versions
+            )
+        } else if self.versions == 1 {
             format!(
                 "{found}1 version of your sealed history, dated {date}, can't be opened: its {UNOPENABLE_LINE}"
             )
@@ -2248,69 +2391,139 @@ impl Unopenable {
     }
 }
 
+fn capital(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// Whether every version on `line` held here can be opened here: each
-/// blob file exists and hashes to its name. Versions uploaded (in `sent`)
+/// blob file it opens from now ([`Versions::copy_of`]) exists and hashes to
+/// its name. Versions uploaded (in `sent`)
 /// aren't looked at: their copies are on Agora, and the runner before
 /// this release removed acknowledged blobs here. Entries only Agora holds
-/// aren't either. `None`: all can be.
+/// aren't either. An erased version isn't one that can't be opened, by the
+/// line's own tombstone or one held off it, signed by a key of `known`
+/// ([`super::acts::erasures`]). `None`: all can be, and every tombstone's
+/// reason read.
 async fn openable(
     seal: &AgentSeal,
     line: &[SignedStateEntry],
     held: &[SignedStateEntry],
     sent: &std::collections::HashSet<Sha256Hex>,
+    known: &[agora_agentkit::crypto::VerifyingKey],
 ) -> Option<Unopenable> {
     use sha2::Digest as _;
     let here: std::collections::HashSet<Sha256Hex> = held.iter().map(|e| e.entry_hash()).collect();
-    let (mut missing, mut damaged) = (0, 0);
+    let versions = Versions::of(line);
+    // The entries the versions open from: where each is stored now, and
+    // the keyframe it is a difference against
+    let needed: std::collections::HashSet<Sha256Hex> = versions
+        .iter()
+        .filter_map(|v| v.copy())
+        .flat_map(|c| std::iter::once(c.entry.entry_hash).chain(c.base))
+        .collect();
+    // Only whether the files are there: an erase cut before it deleted them
+    let left: Vec<Sha256Hex> = versions
+        .erased_blobs()
+        .into_iter()
+        .filter(|sha| std::fs::exists(seal.dir().join("blobs").join(sha.to_hex())).unwrap_or(false))
+        .collect();
+    if !left.is_empty() {
+        tracing::error!(
+            event_type = "sealed_state_erased_still_here",
+            agent_id = %seal.agent_id(),
+            blobs = left.len(),
+            "the content of versions the operator erased is still here: the erase wasn't finished"
+        );
+    }
+    let (mut missing, mut damaged, mut reasons) = (0, 0, 0);
     let mut bad: std::collections::HashSet<Sha256Hex> = Default::default();
     for e in line {
         let hash = e.entry_hash();
         let Some(blob) = e.entry.blob.as_ref() else {
             continue;
         };
-        if !here.contains(&hash) || sent.contains(&hash) {
+        let tombstone = e.entry.kind == StateEntryKind::Deleted;
+        if !here.contains(&hash) || sent.contains(&hash) || !(tombstone || needed.contains(&hash)) {
             continue;
         }
-        match seal.read_blob(&blob.sha256).await {
+        let whole = match seal.read_blob(&blob.sha256).await {
             Ok(bytes) => {
                 let got: [u8; 32] = sha2::Sha256::digest(&bytes).into();
-                if Sha256Hex::from(got) != blob.sha256 {
-                    damaged += 1;
-                    bad.insert(blob.sha256);
-                }
+                let whole = Sha256Hex::from(got) == blob.sha256;
+                damaged += usize::from(!whole);
+                whole
             }
             Err(_) => {
                 missing += 1;
-                bad.insert(blob.sha256);
+                false
             }
+        };
+        if !whole {
+            reasons += usize::from(tombstone);
+            bad.insert(hash);
         }
     }
     if bad.is_empty() {
         return None;
     }
-    let keyframe_of: HashMap<Sha256Hex, Sha256Hex> = line
+    // Something is missing: was it erased on a line set aside since?
+    let aside = match held_aside(seal) {
+        Ok(entries) => super::acts::erasures(&entries, known),
+        Err(e) => {
+            tracing::warn!(
+                agent_id = %seal.agent_id(),
+                error = %format!("{e:#}"),
+                "the entries set aside couldn't be read; a version erased there counts as missing"
+            );
+            HashMap::new()
+        }
+    };
+    let state_at: HashMap<Sha256Hex, i64> = line
         .iter()
-        .filter_map(|e| Some((e.entry_hash(), e.entry.blob.as_ref()?.sha256)))
+        .map(|e| (e.entry_hash(), e.entry.state_at))
         .collect();
-    let cant: Vec<i64> = line
+    let cant: Vec<i64> = versions
         .iter()
-        .filter(|e| !sent.contains(&e.entry_hash()))
-        .filter_map(|e| {
-            let blob = e.entry.blob.as_ref()?;
-            let base_bad = blob
-                .encoding
-                .base()
-                .and_then(|base| keyframe_of.get(&base))
-                .is_some_and(|b| bad.contains(b));
-            (bad.contains(&blob.sha256) || base_bad).then_some(e.entry.state_at)
+        .filter_map(|v| Some((v, v.copy()?)))
+        .filter(|(_, c)| !sent.contains(&c.entry.entry_hash))
+        .filter(|(_, c)| {
+            bad.contains(&c.entry.entry_hash) || c.base.is_some_and(|b| bad.contains(&b))
         })
+        .filter(|(v, _)| !aside.contains_key(&v.head.entry_hash))
+        .filter_map(|(v, _)| state_at.get(&v.head.entry_hash).copied())
         .collect();
+    let erased_aside = versions
+        .iter()
+        .filter(|v| aside.contains_key(&v.head.entry_hash))
+        .filter_map(|v| v.copy())
+        .filter(|c| bad.contains(&c.entry.entry_hash))
+        .count();
+    if cant.is_empty() && reasons == 0 {
+        return None;
+    }
     Some(Unopenable {
         versions: cant.len(),
         earliest: cant.iter().copied().min().unwrap_or_default(),
-        missing,
+        missing: missing - erased_aside.min(missing),
         damaged,
+        reasons,
     })
+}
+
+/// Every entry a fork, a rebase or a resolution set aside here.
+fn held_aside(seal: &AgentSeal) -> anyhow::Result<Vec<SignedStateEntry>> {
+    let mut out: Vec<SignedStateEntry> = super::lost::displaced_items(seal)?
+        .into_iter()
+        .map(|i| i.entry)
+        .collect();
+    for (_, intent) in super::lost::resolutions(seal)? {
+        out.extend(intent.items.into_iter().map(|i| i.entry));
+    }
+    Ok(out)
 }
 
 /// The run's one alert for agents with versions that can't be opened
@@ -2332,8 +2545,14 @@ pub fn unopenable_summary(agents: &[(AgentId, String, Unopenable)]) -> Option<Al
         alert = alert.detail(
             "agent",
             format!(
-                "{name} ({id}): {} version(s), {} blob(s) missing, {} damaged",
-                u.versions, u.missing, u.damaged
+                "{name} ({id}): {} version(s), {} blob(s) missing, {} damaged{}",
+                u.versions,
+                u.missing,
+                u.damaged,
+                match u.reasons {
+                    0 => String::new(),
+                    n => format!("; the reason for {n} erased version(s) unreadable"),
+                }
             ),
         );
     }
@@ -2349,6 +2568,25 @@ pub fn unopenable_summary(agents: &[(AgentId, String, Unopenable)]) -> Option<Al
     Some(alert)
 }
 
+/// The versions tombstones on `line` say were erased.
+fn erased_on(line: &[SignedStateEntry]) -> std::collections::HashSet<Sha256Hex> {
+    line.iter()
+        .filter(|e| e.entry.kind == StateEntryKind::Deleted)
+        .filter_map(|e| e.entry.target)
+        .collect()
+}
+
+/// Whether a later version may be a difference against `e`: sealed whole, a
+/// version itself, and not erased.
+fn can_be_base(e: &SignedStateEntry, erased: &std::collections::HashSet<Sha256Hex>) -> bool {
+    e.entry
+        .blob
+        .as_ref()
+        .is_some_and(|b| b.encoding.base().is_none())
+        && !super::acts::is_mark(e.entry.kind)
+        && (erased.is_empty() || !erased.contains(&e.entry_hash()))
+}
+
 /// The vouch for a whole local line just verified.
 async fn vouch_of(
     seal: &AgentSeal,
@@ -2357,6 +2595,7 @@ async fn vouch_of(
 ) -> Option<Vouch> {
     let head = line.last()?;
     let next_ord = seal.head().await.ok()??.next_ord;
+    let erased = erased_on(line);
     Some(Vouch {
         head: HeadRef {
             entry_hash: head.entry_hash(),
@@ -2367,12 +2606,7 @@ async fn vouch_of(
         keyframe: line
             .iter()
             .rev()
-            .find(|e| {
-                e.entry
-                    .blob
-                    .as_ref()
-                    .is_some_and(|b| b.encoding.base().is_none())
-            })
+            .find(|e| can_be_base(e, &erased))
             .map(SignedStateEntry::entry_hash),
         summary: LineSummary::of(line),
         unopenable,
@@ -2422,6 +2656,11 @@ fn items_from(
 /// vouch's on. `None` on anything off (a gap in the numbering, the vouched
 /// head not on the line, any problem but the cut's own): the caller then
 /// checks the whole line, which judges it. Never a refusal on its own.
+///
+/// **An erase, a storing again or a bringing back since the vouch** is about
+/// a version that is mostly before the cut, and changes what the vouch says
+/// of the whole line, so it goes to the full check too: once, as that check
+/// leaves a new vouch.
 ///
 /// What this no longer catches at each start, until the full check comes
 /// round ([`super::roster::FULL_VERIFY_EVERY`]) or anything else is off:
@@ -2478,11 +2717,7 @@ async fn tail_line(
             before = Some(line.len());
         }
         line.push((*e).clone());
-        let keyframe = e
-            .entry
-            .blob
-            .as_ref()
-            .is_some_and(|b| b.encoding.base().is_none());
+        let keyframe = can_be_base(e, &Default::default());
         if before.is_some_and(|b| line.len() > b + LOOKBACK as usize && keyframe)
             || line.len() > items.len()
         {
@@ -2493,6 +2728,9 @@ async fn tail_line(
     let Some(after) = before else {
         return off("the vouched head is not on the line");
     };
+    if super::acts::stands(&line).is_none() {
+        return off("nothing but marks since the last version");
+    }
     line.reverse();
     // The vouched head's place, oldest first; entries after it are new
     let vouched_at = line.len() - 1 - after;
@@ -2500,12 +2738,17 @@ async fn tail_line(
     // with the vouch, and is here for the verdict's earlier version
     let trusted = keys.trusted(id).ok()??;
     let tail = &line[vouched_at..];
+    if tail[1..].iter().any(|e| e.entry.target.is_some()) {
+        return off("an operator's act on the history since the last full check");
+    }
     let report = verify_chain(id, tail, &trusted);
     if report.head != Some(*head) {
         return off("the tail's head is not the head");
     }
+    let erased = erased_on(&line[..=vouched_at]);
     let vouched_bases: std::collections::HashSet<Sha256Hex> = line[..vouched_at]
         .iter()
+        .filter(|e| erased.is_empty() || can_be_base(e, &erased))
         .map(SignedStateEntry::entry_hash)
         .chain(v.keyframe)
         .collect();
@@ -2513,6 +2756,9 @@ async fn tail_line(
     let expected = |p: &P| match p {
         // The cut's own: the tail starts after the genesis
         P::MissingGenesis => tail[0].entry.seq != 0,
+        // The vouched head itself, about a version before the cut: checked
+        // with the vouch
+        P::Version { seq, .. } => *seq == tail[0].entry.seq,
         // A base before the cut, among the vouched entries
         P::DeltaWithoutBase { seq } => tail.iter().find(|e| e.entry.seq == *seq).is_some_and(|e| {
             e.entry
@@ -2564,9 +2810,18 @@ async fn on_agora(
     }
     let there: std::collections::HashSet<Sha256Hex> =
         chain.iter().map(|e| e.entry_hash()).collect();
+    // Erased there too only once Agora has the tombstone
+    let versions = Versions::of(line);
+    let erased_there = |hash: &Sha256Hex| {
+        versions
+            .get(hash)
+            .and_then(|v| v.erased_by)
+            .is_some_and(|t| there.contains(&t.entry_hash))
+    };
     let held: Vec<&SignedStateEntry> = line
         .iter()
         .filter(|e| e.entry.kind == StateEntryKind::Snapshot && there.contains(&e.entry_hash()))
+        .filter(|e| !erased_there(&e.entry_hash()))
         .collect();
     let newest = held
         .last()
@@ -3046,6 +3301,7 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
         prior: Some(micros),
         last: Some(micros),
         genesis_at: None,
+        erased: 0,
     };
     let mut out = Vec::new();
     // Whole verdicts, by what the start check found of Agora
@@ -3089,9 +3345,16 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
                     &AnchorsSaid::default(),
                     false,
                     began,
+                    None,
                 ),
             ));
         }
+    }
+    for n in [1, 3] {
+        out.push(Text::new("erased_clause", To::Any, erased_clause(n)));
+    }
+    for back in [Back::Version(398), Back::Earlier] {
+        out.push(Text::new("Back::sentence", To::Any, back.sentence()));
     }
     out.push(Text::new(
         "memory_id_sentence",
@@ -3134,12 +3397,13 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
             out.push(Text::new(name, to, lines.remove(0)));
         }
     }
-    for versions in [1, 3] {
+    for (versions, reasons) in [(1, 0), (3, 0), (0, 1), (0, 2), (1, 1), (3, 2)] {
         let u = Unopenable {
             versions,
             earliest: micros,
             missing: 1,
             damaged: 0,
+            reasons,
         };
         for checked in [Checked::Full, Checked::Since(day)] {
             out.push(Text::new("Unopenable::line", To::Any, u.line(checked)));
@@ -4962,6 +5226,7 @@ pub(crate) mod tests {
             earliest: 1_762_300_800_000_000,
             missing: 2,
             damaged: 1,
+            reasons: 0,
         };
         assert_eq!(
             three.line(Checked::Full),
@@ -4974,7 +5239,8 @@ pub(crate) mod tests {
                 versions: 1,
                 earliest: 1_762_300_800_000_000,
                 missing: 1,
-                damaged: 0
+                damaged: 0,
+                reasons: 0,
             }
             .line(Checked::Since(day)),
             "As your runner found at its last full check, on 2026-11-05: 1 version of your \
@@ -5579,6 +5845,7 @@ pub(crate) mod tests {
             earliest: 0,
             missing: 1,
             damaged: 0,
+            reasons: 0,
         };
         let unopenable: Vec<_> = drops.iter().map(|d| (d.0, d.1.clone(), u)).collect();
         let alert = unopenable_summary(&unopenable).unwrap();
