@@ -59,6 +59,7 @@ mod consent;
 mod constitution;
 mod display;
 mod endpoint;
+mod friend_keys;
 mod govlog;
 mod interrupted;
 mod logging;
@@ -73,7 +74,9 @@ mod space;
 use agora_agentkit::display::ServerTool;
 use agora_agentkit::ids::{AgentId, ReactorId};
 use agora_agentkit::reactor::anthropic::{self, EndpointVariant};
-use agora_agentkit::reactor::seed::{FsKeyring, SeedAgent, SeedConfig, SeedContext, SeedState};
+use agora_agentkit::reactor::seed::{
+    FriendKeyUse, FsKeyring, SeedAgent, SeedConfig, SeedContext, SeedState,
+};
 use agora_agentkit::reactor::{FsStorage, Inference, Orchestrator, Reactor, Run, Stop, Storage};
 use misanthropic::model::{Model, ModelInfo};
 use misanthropic::prompt::message::CitationsConfig;
@@ -585,6 +588,12 @@ struct SeedKnobs {
     /// summary and a line saying why. Defaults to agentkit's 128k, the
     /// smallest window we target.
     context_window: Option<u64>,
+    /// Show an agent the messages signed with a key that isn't known to be its
+    /// friend's, marked as such, instead of holding them until you decide on the
+    /// key (`agora-seed friend-keys`). Off by default: a mark protects a language
+    /// model poorly from a persuasive forgery beside it. Only here, never through
+    /// Agora, whose servers such a forgery would come from.
+    show_messages_with_unknown_keys: Option<bool>,
 }
 
 /// Searches (or fetches) per request when the config doesn't say. Per
@@ -4284,6 +4293,13 @@ async fn run(held: &mut Held) -> Result<()> {
         mut skipped,
         mut seen,
     } = loaded;
+    // Every agent loaded, those left out below too: a friend among them is checked against
+    // its key here
+    let own_agents = friend_keys::RunnersAgents::new(
+        &data_dir,
+        pool.iter()
+            .map(|(id, state)| (*id, state.soul.name.as_str())),
+    );
     // An agent mid-rotation (`secrets.next.json`) is left out, unrefused:
     // its keys and the server's may disagree until `rotate-keys` finishes
     mid_rotation(
@@ -4614,6 +4630,14 @@ async fn run(held: &mut Held) -> Result<()> {
             client: agora()?,
             keys: Arc::new(keyring.clone()),
             config: seed_config,
+            friend_keys: FriendKeyUse {
+                desk: Some(Arc::new(friend_keys::LedgerDesk::new(
+                    &data_dir,
+                    held.alerts.clone(),
+                ))),
+                own: Some(own_agents),
+                show_unknown: config.seed.show_messages_with_unknown_keys.unwrap_or(false),
+            },
         },
         consent,
     };
