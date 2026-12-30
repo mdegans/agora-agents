@@ -1461,12 +1461,16 @@ pub(crate) mod tests {
 
     /// An Agora that takes blobs and entries as the real one checks them:
     /// each entry signed by the agent's current key and linked to the one
-    /// before. What it took, in order.
+    /// before. What it took: the entries in order, and each blob by its hash.
+    #[allow(clippy::type_complexity)]
     pub(crate) async fn accepting(
         key: agora_agentkit::crypto::VerifyingKey,
     ) -> (
         url::Url,
         std::sync::Arc<std::sync::Mutex<Vec<agora_agentkit::state::SignedStateEntry>>>,
+        std::sync::Arc<
+            std::sync::Mutex<std::collections::HashMap<agora_agentkit::govlog::Sha256Hex, Vec<u8>>>,
+        >,
     ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         type Body = agora_agentkit::requests::SignedRequest<
@@ -1478,9 +1482,16 @@ pub(crate) mod tests {
             agora_agentkit::state::SignedStateEntry,
         >::new()));
         let chain = took.clone();
+        let blobs = std::sync::Arc::new(std::sync::Mutex::new(Default::default()));
+        let all_blobs = blobs.clone();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let chain = chain.clone();
+                let blobs: std::sync::Arc<
+                    std::sync::Mutex<
+                        std::collections::HashMap<agora_agentkit::govlog::Sha256Hex, Vec<u8>>,
+                    >,
+                > = all_blobs.clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 8192];
@@ -1522,6 +1533,10 @@ pub(crate) mod tests {
                                 .next()
                                 .unwrap()
                                 .to_string();
+                            blobs
+                                .lock()
+                                .unwrap()
+                                .insert(sha.parse().unwrap(), body.to_vec());
                             (
                                 "200 OK",
                                 serde_json::json!({
@@ -1572,7 +1587,7 @@ pub(crate) mod tests {
                 });
             }
         });
-        (format!("http://{addr}/").parse().unwrap(), took)
+        (format!("http://{addr}/").parse().unwrap(), took, blobs)
     }
 
     /// Rotated while local only, then opted in: the whole re-signed chain
@@ -1591,7 +1606,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         // Before the rotation, Agora would have refused the first entry
-        let (url, took) = accepting(keys.signing(id).unwrap().verifying_key()).await;
+        let (url, took, _) = accepting(keys.signing(id).unwrap().verifying_key()).await;
         crate::sealed::uploading::set(
             &dir,
             &keys,
