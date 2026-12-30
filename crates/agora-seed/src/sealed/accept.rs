@@ -393,6 +393,12 @@ async fn finish_roster_step(
     Ok(Some(head.head))
 }
 
+/// Why a rebase that `rebase_onto` refused changed nothing: it writes every
+/// tombstone the line would lose again, or does nothing.
+pub const REBASE_FAILED: &str = "sealing the current state on top of what Agora holds, with every \
+     record of an erase that waits written again after it (where that can't be done, nothing in \
+     the history here is changed)";
+
 /// What `sealed-accept --rebase` did: hashes and counts only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rebased {
@@ -496,7 +502,16 @@ pub async fn rebase_locked(
         );
         let lock = super::session::take(state_dir, id, true).await?;
         return finish_lost(
-            &seal, &lock, &k, &agent_dir, &dir, &intent, &current, &chain, note,
+            &seal,
+            &lock,
+            &k,
+            &agent_dir,
+            &dir,
+            &intent,
+            &current,
+            &chain,
+            note,
+            &super::acts::site_or_none(api.passkey_site()),
         )
         .await;
     }
@@ -517,14 +532,14 @@ pub async fn rebase_locked(
         .filter(|i| !hashes.contains(&i.entry.entry_hash()))
         .collect();
     let agora_lost = status == HeadStatus::LocalMissing || !lost.is_empty();
+    // A rebase cut before it wrote every tombstone again
+    // ([`super::check::Unfinished`]): done over, on the same line
+    let owed = !seal.owed_tombstones(&chain).await?.is_empty();
     anyhow::ensure!(
-        agora_lost || matches!(status, HeadStatus::ServerAhead | HeadStatus::Diverged),
+        agora_lost || owed || matches!(status, HeadStatus::ServerAhead | HeadStatus::Diverged),
         "no fork to resolve and nothing lost on Agora: the local head stands {status:?} to \
          Agora's"
     );
-    // Never an erase undone by going on from a line without its tombstone
-    super::acts::refuse_losing(&lost)?;
-    super::acts::refuse_losing(&seal.outbox().await?)?;
     if agora_lost {
         // Never on a cold run: the start check must hold (or have refused)
         // the agent for it, now
@@ -570,24 +585,55 @@ pub async fn rebase_locked(
         let lock = super::session::take(state_dir, id, true).await?;
         let (dir, intent) = super::lost::begin(&seal, onto, &lost, note).await?;
         return finish_lost(
-            &seal, &lock, &k, &agent_dir, &dir, &intent, &current, &chain, note,
+            &seal,
+            &lock,
+            &k,
+            &agent_dir,
+            &dir,
+            &intent,
+            &current,
+            &chain,
+            note,
+            &super::acts::site_or_none(api.passkey_site()),
         )
         .await;
     }
     let lock = super::session::take(state_dir, id, true).await?;
+    let mut refused = None;
     if seal.is_refused().await? {
+        refused = Some(
+            std::fs::read_to_string(seal.dir().join("refused")).context("reading the refusal")?,
+        );
         seal.clear_refusal().await.context("clearing the refusal")?;
     }
     let server_head = chain
         .last()
         .context("Agora holds no chain: nothing to rebase onto")?;
     let set_aside = outbox.len();
+    let back = super::acts::any_brought_back(seal.outbox().await?.iter().map(|i| &i.entry));
     let head = seal
-        .rebase_onto(&lock, &k, &server_head.entry, &current)
-        .await
-        .context("sealing the current state on top of Agora's head")?;
+        .rebase_onto(
+            &lock,
+            &k,
+            &chain,
+            &current,
+            &super::acts::site_or_none(api.passkey_site()),
+        )
+        .await;
+    let head = match head {
+        Ok(head) => head,
+        Err(e) => {
+            // It did nothing: nor does this command
+            if let Some(why) = refused {
+                seal.refuse(&why)
+                    .await
+                    .context("putting the refusal back")?;
+            }
+            return Err(anyhow::Error::new(e).context(REBASE_FAILED));
+        }
+    };
     super::enroll::record_sizes(&agent_dir, head, Utc::now(), &current);
-    Notice::joined(&agent_dir, note).context("writing the notice")?;
+    Notice::joined(&agent_dir, note, back).context("writing the notice")?;
     super::roster::replace_for(state_dir, id, Some(head)).await?;
     drop(lock);
     let onto = HeadRef {
@@ -620,9 +666,10 @@ async fn finish_lost(
     current: &serde_json::Value,
     chain: &[agora_agentkit::state::SignedStateEntry],
     note: &str,
+    site: &agora_agentkit::state::acts::PasskeySite,
 ) -> anyhow::Result<Rebased> {
     let id = seal.agent_id();
-    let head = super::lost::finish(seal, lock, k, dir, intent, current, chain.last()).await?;
+    let head = super::lost::finish(seal, lock, k, dir, intent, current, chain, site).await?;
     if seal.is_refused().await? {
         seal.clear_refusal().await.context("clearing the refusal")?;
     }
@@ -635,8 +682,9 @@ async fn finish_lost(
         agent_dir,
         note,
         intent.onto.is_none(),
-        intent.items.len(),
+        super::lost::versions(intent),
         &super::lost::kept_text(intent),
+        super::acts::any_brought_back(intent.items.iter().map(|i| &i.entry)),
     )
     .context("writing the notice")?;
     tracing::warn!(
@@ -896,7 +944,7 @@ pub async fn keep_line(
                 .into_iter()
                 .filter(|i| !on_line.contains(&i.entry.entry_hash()))
                 .collect();
-            super::acts::refuse_losing(&aside)?;
+            super::acts::refuse_losing(&aside, &line)?;
             let back: Vec<OutboxItem> = super::lost::displaced_items(&seal)?
                 .into_iter()
                 .filter(|i| on_line.contains(&i.entry.entry_hash()))
@@ -952,7 +1000,7 @@ pub async fn keep_line(
     Notice::fork_kept(
         &agent_dir,
         note,
-        intent.items.len(),
+        super::lost::versions(&intent),
         state_changed,
         &super::lost::kept_text(&intent),
         chain,

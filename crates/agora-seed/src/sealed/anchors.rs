@@ -508,6 +508,17 @@ pub async fn check_anchors(
             pass.kept += 1;
         }
         let failed = finding.failed();
+        let marks = finding
+            .names()
+            .into_iter()
+            .map(|h| h.entry_hash)
+            .filter(|h| {
+                line.as_ref().is_some_and(|l| {
+                    l.at.get(h)
+                        .is_some_and(|&i| super::acts::is_mark(l.line[i].entry.kind))
+                })
+            })
+            .collect();
         judged.push(Checked {
             anc_id: anc.clone(),
             date,
@@ -515,6 +526,7 @@ pub async fn check_anchors(
             at: now,
             told: false,
             alerted: alerted && failed,
+            marks,
         });
     }
     if pass.kept > 0 {

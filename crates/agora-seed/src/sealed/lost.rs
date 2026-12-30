@@ -287,6 +287,7 @@ pub async fn begin(
 
 /// Finish the resolution `intent` describes: each step is skipped once
 /// done, so a rerun after a cut finishes it. Returns the new head.
+#[allow(clippy::too_many_arguments)]
 pub async fn finish(
     seal: &AgentSeal,
     lock: &SealLock,
@@ -294,8 +295,10 @@ pub async fn finish(
     dir: &Path,
     intent: &Intent,
     current: &serde_json::Value,
-    // Agora's head entry, read and verified by the caller just now
-    server_head: Option<&SignedStateEntry>,
+    // Agora's line, read and verified by the caller just now
+    server: &[SignedStateEntry],
+    // Where a passkey must have signed what is written again
+    site: &agora_agentkit::state::acts::PasskeySite,
 ) -> anyhow::Result<HeadRef> {
     let kept = dir.join("sealed");
     copy_aside(seal, dir, intent).await?;
@@ -339,28 +342,38 @@ pub async fn finish(
     // 3. Seal
     let head = match intent.onto {
         Some(onto) => {
-            // Done when the head is a new keyframe child of Agora's head:
-            // never the old head (which may be one too: Agora lost only it)
+            // Done when the head stands on a new keyframe child of Agora's
+            // head, with every tombstone owed written after it: never the
+            // old head (which may be one too: Agora lost only it)
             let old: Option<agora_agentkit::state::storage::HeadFile> =
                 std::fs::read(kept.join("head.json"))
                     .ok()
                     .and_then(|b| serde_json::from_slice(&b).ok());
-            let done = seal.head().await?.filter(|h| {
-                old.as_ref().is_none_or(|o| o.head != h.head)
-                    && h.keyframe.as_ref().is_some_and(|k| {
-                        k.entry_hash() == h.head.entry_hash
-                            && k.entry.prev_hash == Some(onto.entry_hash)
-                    })
+            // Agora may have taken the new versions since
+            let upto = server
+                .iter()
+                .position(|e| e.entry_hash() == onto.entry_hash)
+                .map(|at| &server[..=at]);
+            let set_aside = |h: &agora_agentkit::govlog::Sha256Hex| {
+                intent.items.iter().any(|i| i.entry.entry_hash() == *h)
+            };
+            let done = match upto {
+                Some(line) => super::acts::rebased(seal, line).await?,
+                None => None,
+            }
+            .filter(|(head, snapshot)| {
+                old.as_ref().is_none_or(|o| o.head != *head) && !set_aside(snapshot)
             });
             match done {
-                Some(h) => h.head,
+                Some((head, _)) => head,
                 None => {
-                    let server_head = server_head
-                        .filter(|e| e.entry_hash() == onto.entry_hash)
-                        .context("Agora's head is no longer the one this resolution began on")?;
-                    seal.rebase_onto(lock, keys, &server_head.entry, current)
+                    anyhow::ensure!(
+                        server.last().map(SignedStateEntry::entry_hash) == Some(onto.entry_hash),
+                        "Agora's head is no longer the one this resolution began on"
+                    );
+                    seal.rebase_onto(lock, keys, server, current, site)
                         .await
-                        .context("sealing the current state on top of Agora's head")?
+                        .context(super::accept::REBASE_FAILED)?
                 }
             }
         }
@@ -589,10 +602,20 @@ pub fn resign_record(
     Ok(count)
 }
 
+/// How many versions a resolution set aside, as the agent is told it: its
+/// marks aren't versions ([`super::acts::is_mark`]).
+pub fn versions(intent: &Intent) -> usize {
+    super::acts::versions_among(intent.items.iter().map(|i| &i.entry))
+}
+
 /// What the agent is told is kept.
 pub fn kept_text(intent: &Intent) -> String {
-    kept_words(intent.items.len(), intent.full_copy)
+    kept_words(versions(intent), intent.full_copy)
 }
+
+/// What a line held that isn't a version: where one was erased, or stored
+/// again.
+pub const MARKS: &str = "the marks in it about your versions";
 
 /// [`kept_text`], from its two facts: how many versions were set aside,
 /// and when the whole state the runner still holds was sealed, if it
@@ -601,6 +624,11 @@ pub fn kept_text(intent: &Intent) -> String {
 pub fn kept_words(n: usize, full_copy: Option<DateTime<Utc>>) -> String {
     let s = if n == 1 { "" } else { "s" };
     match full_copy {
+        Some(at) if n == 0 => format!(
+            "your whole state as sealed on {}, and {MARKS}",
+            at.format(super::text::DATE)
+        ),
+        None if n == 0 => MARKS.to_string(),
         Some(at) => format!(
             "your whole state as sealed on {}, and what it has of the {n} version{s} after it",
             at.format(super::text::DATE)
@@ -621,5 +649,7 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
         Text::new("lost::kept_text", To::Uploaded, kept_words(4, None)),
         Text::new("lost::kept_text", To::Uploaded, kept_words(1, at)),
         Text::new("lost::kept_text", To::Uploaded, kept_words(4, at)),
+        Text::new("lost::kept_text", To::Uploaded, kept_words(0, None)),
+        Text::new("lost::kept_text", To::Uploaded, kept_words(0, at)),
     ]
 }

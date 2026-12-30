@@ -133,7 +133,7 @@ pub fn drop_lines(
 ) -> Vec<(&'static str, u32, String)> {
     let date = before.state_at.format(super::text::DATE);
     let kept = if erased {
-        "Your earlier versions are sealed and kept, but for those your operator erased."
+        "Your earlier versions are sealed and kept, but for those that were erased."
     } else {
         "Your earlier versions are sealed and kept."
     };

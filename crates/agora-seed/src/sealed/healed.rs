@@ -411,6 +411,7 @@ mod tests {
                 waiting: 0,
                 held: Default::default(),
                 healing,
+                waits: None,
             })
         };
         note_drained(&dir, id, &ran(Healing::default()));

@@ -35,9 +35,9 @@
 //! | the standing arrangement | "backed up on Agora", "backing up" (the offer: "whether you want your sealed history backed up on Agora"; the title "A backup of your sealed history on Agora") |
 //! | the operator's commands on it | said as what they do ("versions saved while backing up was stopped", "those your runner holds back while your backup and your sealed history disagree, Agora can't be reached, or a save couldn't be sealed": the kinds of `check::Hold`) |
 //! | where the keys are | "kept only by your operator, never by Agora: your runner stores them on that machine, in a folder of their own beside your state's, unless your operator arranges otherwise" (`<data>/secrets/<id>/` beside `<data>/state/<id>/`, one data directory, `consent/mod.rs`) |
-//! | a version its operator erased | "erased by your operator", with the day and the reason, in the version's place; never "deleted", "missing" or "damaged", and never a thing to ask for again |
+//! | a version its operator erased | "erased", with the day and the reason, in the version's place, and "by your operator" as a fact only where the signature was checked against its key; never "deleted", "missing" or "damaged", and never a thing to ask for again |
 //! | the entry that says so | "the mark left in your sealed history", only where the agent asked for its head |
-//! | a version its operator made the newest again | "brought back from version N by your operator"; never "restored", which `sealed-restore`'s notice says of a lost state put back |
+//! | a version its operator made the newest again | "brought back from version N"; never "restored", which `sealed-restore`'s notice says of a lost state put back |
 //! | the day an anchor covers | "by the end of that day (UTC)", in the offer "(UTC, give or take ten minutes)"; never "midnight" |
 //! | a version's date | when it was saved ("the changes are counted from the version before it, head …, saved 2026-11-09", after "This version is the one you saved at the end of your last session, on …": both versions dated, beta round of 2026-12-08; "dated" where nothing could read it as the sealing date) |
 //! | a history begun from the runner's copies | "Your sealed history began on {day}: the versions dated before then were sealed together that day, from copies your runner had kept, so it can't show any change made to them before then." (the `memory` log, and the verdict for an agent with `sealed/chain_began.json`) |
@@ -548,7 +548,7 @@ mod tests {
             "uploads_line",
             "at_head notes",
             "mark_note",
-            "stored_again_note",
+            "BACK_SET_ASIDE",
             "erased_clause",
             "not_searched",
             "erased_between",
@@ -646,7 +646,7 @@ mod tests {
             (
                 "sealed/notice.rs",
                 include_str!("notice.rs"),
-                &["RESTORED_LOCALLY", "NO_DIFF"],
+                &["RESTORED_LOCALLY", "NO_DIFF", "MARKS_LOST"],
                 &["NOTICE"],
             ),
             (
@@ -676,7 +676,8 @@ mod tests {
                 "sealed/accept.rs",
                 include_str!("accept.rs"),
                 &["REBUILT_LOCAL_NOTE", "REBUILT_NOTE"],
-                &[],
+                // The operator's
+                &["REBASE_FAILED"],
             ),
             (
                 "sealed/version.rs",
@@ -688,21 +689,27 @@ mod tests {
                 "sealed/acts.rs",
                 include_str!("acts.rs"),
                 &[
+                    "BACK_SET_ASIDE",
                     "KEY_NOT_KNOWN",
                     "NOT_SIGNED",
-                    "NOT_TOUCHED",
+                    "PASSKEY_NOT_GOOD",
+                    "NO_SITE",
                     "REASON_NOT_FETCHED",
                     "REASON_NOT_HERE",
                     "REASON_ERASED",
                     "REASON_UNOPENED",
                     "NO_REASON",
+                    "SOURCE_ERASED",
+                    "SOURCE_UNOPENED",
+                    "THIS_ERASED",
+                    "THIS_UNOPENED",
                 ],
                 &[],
             ),
             (
                 "sealed/lost.rs",
                 include_str!("lost.rs"),
-                &[],
+                &["MARKS"],
                 &["LOST", "INTENT", "DONE"],
             ),
             (

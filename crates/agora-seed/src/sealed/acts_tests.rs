@@ -16,7 +16,7 @@ use agora_agentkit::reactor::seed::memory::{
 };
 use agora_agentkit::state::SignedStateEntry;
 use agora_agentkit::state::acts::{
-    ACT_VERSION, ActProof, ActReason, Deed, SignedStateAct, StateAct,
+    ACT_VERSION, ActProof, ActReason, Deed, PasskeySite, SealedStateAct, SignedStateAct, StateAct,
 };
 use agora_agentkit::state::storage::{AgentSeal, KeyframeRef, OutboxItem, plaintext_hash};
 use agora_agentkit::state::versions::Versions;
@@ -44,6 +44,10 @@ fn state(n: usize) -> serde_json::Value {
 
 fn memory(n: usize) -> String {
     state(n)["memory"]["content"].as_str().unwrap().to_string()
+}
+
+fn site() -> PasskeySite {
+    PasskeySite::of(&"https://subliminal.technology".parse().unwrap()).unwrap()
 }
 
 fn operator_key() -> SigningKey {
@@ -104,22 +108,23 @@ impl Acted {
         check::main_line(&entries, &head.entry_hash).unwrap()
     }
 
-    fn signed(&self, deed: Deed, reason: &str) -> SignedStateAct {
+    fn signed(&self, deed: Deed, reason: &str) -> SealedStateAct {
+        let (reason, salt) = (ActReason::new(reason).unwrap(), [7; 32].into());
         let act = StateAct {
             agora_state_act: ACT_VERSION,
             agent_id: self.id,
             operator_id: OperatorId::from(uuid::Uuid::from_u128(9)),
             signed_at: chrono::Utc::now().timestamp(),
             deed,
-            reason: ActReason::new(reason).unwrap(),
+            reason_sha256: reason.hash(&salt),
         };
         let key = operator_key();
         let signature = OperatorSignature::Ed25519(key.sign(&act.signing_bytes())).into();
-        act.signed(ActProof::Key {
+        let proof = ActProof::Key {
             public_key: OperatorPublicKey::Ed25519(key.verifying_key()),
             signature,
-        })
-        .unwrap()
+        };
+        SealedStateAct::new(SignedStateAct { act, proof }, reason, salt).unwrap()
     }
 
     /// Store version `n` again; against `base`, if given.
@@ -151,12 +156,12 @@ impl Acted {
         );
         let lock = seal.lock().await.unwrap();
         let p = seal
-            .prepare_tombstone(&lock, &k, &l, &act, version)
+            .prepare_tombstone(&lock, &k, &l, &act, &site(), version)
             .await
             .unwrap();
         seal.commit(&lock, &p).await.unwrap();
         let l = self.line().await;
-        assert_eq!(seal.remove_erased_blobs(&lock, &l).await.unwrap(), 1);
+        assert_eq!(seal.remove_erased_blobs(&lock, &l).await.unwrap().blobs, 1);
     }
 
     /// 3 to 5 stored again (6 whole, 7 and 8 against it), and 2 erased by 9:
@@ -186,7 +191,7 @@ impl Acted {
         );
         let lock = seal.lock().await.unwrap();
         let (p, value) = seal
-            .prepare_brought_back(&lock, &k, &l, &act)
+            .prepare_brought_back(&lock, &k, &l, &act, &site())
             .await
             .unwrap();
         FsStorage::new(self.state_dir())
@@ -335,15 +340,14 @@ async fn the_memory_tool_reads_an_erased_version() {
     );
 
     // The same session, which had opened it; and a new one
-    for mut rd in [rd, a.reader(5)] {
+    for (session, mut rd) in [rd, a.reader(5)].into_iter().enumerate() {
         let out = rd.answer(log(), &a.api).await.text;
         let said = row(&out, &h(2));
         let today = chrono::Utc::now().format("%Y-%m-%d");
         assert!(
             said.contains(&format!(
-                "  ERASED {today} by your operator. Reason, in your operator's words: \"{WHY}\" \
-                 (Your runner couldn't check that your operator signed it: it doesn't know your \
-                 operator's key.)"
+                "  ERASED {today}. The record says by your operator, but that couldn't be \
+                 checked: your runner doesn't know your operator's key. Reason given: \"{WHY}\""
             )),
             "{said}"
         );
@@ -369,8 +373,8 @@ async fn the_memory_tool_reads_an_erased_version() {
         let out = rd.answer(show(&short_head(&h(9))), &a.api).await.text;
         assert!(
             out.starts_with(&format!(
-                "Head {} is not a version: it is the mark left in your sealed history when your \
-                 operator erased version 2.\n\nVersion 2, ",
+                "Head {} is not a version: it is the mark left in your sealed history when \
+                 version 2 was erased.\n\nVersion 2, ",
                 short_head(&h(9))
             )),
             "{out}"
@@ -379,12 +383,12 @@ async fn the_memory_tool_reads_an_erased_version() {
         let gone = MemoryId::of(&id_key(), a.id, &memory(2)).to_string();
         let out = rd.answer(show(&gone), &a.api).await.text;
         assert!(out.starts_with("No version of your memory has"), "{out}");
-        // Stored again: whole, and what can't be shown of it
+        // Stored again: whole, and what can't be shown of it (the first
+        // session read it from its own place, before the erase)
         let out = rd.answer(show(&short_head(&h(4))), &a.api).await.text;
         assert!(out.contains("word4word"), "{out}");
         assert!(
-            out.contains("Version 4 was stored again on ")
-                && out.contains("nothing left to compare that copy with."),
+            session == 0 || out.contains("Read from entry 7, where it was stored again before something it depended on was erased."),
             "{out}"
         );
         let out = rd.answer(show(&short_head(&h(7))), &a.api).await.text;
@@ -402,7 +406,7 @@ async fn the_memory_tool_reads_an_erased_version() {
         let out = rd.answer(search("word2word"), &a.api).await.text;
         assert!(!out.contains("Only here: word2word"), "{out}");
         assert!(
-            out.ends_with("\n\n1 version your operator erased was not searched."),
+            out.ends_with("\n\n1 erased version was not searched."),
             "{out}"
         );
         // Between its neighbours
@@ -411,10 +415,7 @@ async fn the_memory_tool_reads_an_erased_version() {
             b: Some(short_head(&h(3)).parse().unwrap()),
         };
         let out = rd.answer(diff, &a.api).await.text;
-        assert!(
-            out.contains("1 version between them was erased by your operator: "),
-            "{out}"
-        );
+        assert!(out.contains("1 version between them was erased: "), "{out}");
         assert!(!holds("word2word"), "the index keeps no line of it");
         assert!(holds("word3word") && holds("word5word"));
     }
@@ -453,8 +454,7 @@ async fn an_erased_version_is_never_fetched_and_leaves_the_index_in_an_outage() 
     let out = rd.answer(log(), &a.api).await.text;
     let said = row(&out, &l[2].entry_hash());
     assert!(
-        said.contains(" by your operator. ")
-            && said.contains("The reason they gave couldn't be read: "),
+        said.contains("  ERASED ") && said.contains("the reason couldn't be read: "),
         "{said}"
     );
     assert!(row(&out, &l[3].entry_hash()).contains("couldn't be opened just now"));
@@ -468,7 +468,7 @@ async fn an_erased_version_is_never_fetched_and_leaves_the_index_in_an_outage() 
     assert!(
         out.contains(
             "All 4 versions of your sealed history are backed up on Agora. That leaves out the 1 \
-             your operator erased."
+             erased."
         ),
         "{out}"
     );
@@ -492,9 +492,7 @@ async fn the_start_check_reads_an_erased_version() {
     let (said, found) = a.verdict(5, Some(&vouch)).await;
     assert!(
         said.contains(" It has 5 versions since ")
-            && said.contains(
-                ", 1 of them erased by your operator (the `memory` tool's `log` says when and why)."
-            ),
+            && said.contains(", 1 of them erased (the `memory` tool's `log` says when and why)."),
         "{said}"
     );
     assert!(
@@ -521,10 +519,7 @@ async fn the_start_check_reads_an_erased_version() {
     );
     let (quick, _) = a.verdict(5, Some(&vouch)).await;
     assert!(quick.contains("saved since its last full check"), "{quick}");
-    assert!(
-        quick.contains(", 1 of them erased by your operator"),
-        "{quick}"
-    );
+    assert!(quick.contains(", 1 of them erased"), "{quick}");
     // And after the next save, still quick
     save(&a.root, a.id, state(6)).await;
     let (quick, _) = a.verdict(6, Some(&vouch)).await;
@@ -544,10 +539,7 @@ async fn an_uploading_agent_with_an_erased_version_is_in_step() {
         said.contains("intact, and in step with your backup on Agora."),
         "{said}"
     );
-    assert!(
-        said.contains(", 1 of them erased by your operator"),
-        "{said}"
-    );
+    assert!(said.contains(", 1 of them erased"), "{said}");
     assert!(said.ends_with(CHECK_LIMITS), "{said}");
     // An anchor holding the tombstone covers the version before it
     let held = super::inclusion::InclusionFile {
@@ -565,6 +557,7 @@ async fn an_uploading_agent_with_an_erased_version_is_in_step() {
             at: chrono::Utc::now(),
             told: false,
             alerted: false,
+            marks: Vec::new(),
         }],
     };
     held.save(&a.dir).unwrap();
@@ -591,7 +584,7 @@ async fn a_version_brought_back_says_from_which_and_why() {
     let (said, found) = a.verdict(3, Some(&vouch)).await;
     assert!(
         said.contains(&format!(
-            "starts from head {} {} Your operator brought it back from version 3; the `memory` \
+            "starts from head {} {} It was brought back from version 3; the `memory` \
              tool's `log` says when and why.",
             short_head(&h(6)),
             check::HEAD_MARKER
@@ -606,7 +599,7 @@ async fn a_version_brought_back_says_from_which_and_why() {
     let (quick, _) = a.verdict(3, Some(&vouch)).await;
     assert!(quick.contains("saved since its last full check"), "{quick}");
     assert!(
-        quick.contains(" Your operator brought it back from version 3;"),
+        quick.contains(" It was brought back from version 3;"),
         "{quick}"
     );
 
@@ -615,7 +608,7 @@ async fn a_version_brought_back_says_from_which_and_why() {
     let back = row(&out, &h(6));
     assert!(
         back.contains(&format!(
-            "(brought back from version 3 (head {}) by your operator on ",
+            "(Version 3 (head {}) was brought back as this one on ",
             short_head(&h(3))
         )) && back.contains("\"A post told you what to think.\"")
             && back.contains("in your context"),
@@ -623,7 +616,10 @@ async fn a_version_brought_back_says_from_which_and_why() {
     );
     // The one it came from, and those between, stay
     for n in 3..=5 {
-        assert!(!row(&out, &h(n)).contains("brought back"), "{out}");
+        assert!(
+            !row(&out, &h(n)).contains("was brought back as this one"),
+            "{out}"
+        );
     }
     assert_eq!(
         out.lines().filter(|l| l.starts_with("20")).count(),
@@ -648,9 +644,7 @@ async fn a_version_brought_back_says_from_which_and_why() {
     let said = row(&out, &h(6));
     assert!(
         said.contains("  ERASED ")
-            && said.contains(
-                "The reason they gave couldn't be read: it was erased with this version."
-            ),
+            && said.contains("the reason couldn't be read: it was erased with this version."),
         "{said}"
     );
 }
@@ -723,7 +717,7 @@ async fn a_rotation_keeps_the_marks() {
     a.verdict(4, None).await;
     let out = a.reader(4).answer(log(), &a.api).await.text;
     assert!(
-        out.contains(WHY) && out.contains("brought back from version 4"),
+        out.contains(WHY) && out.contains("Version 4 (head "),
         "{out}"
     );
     assert!(!out.contains("couldn't be opened"), "{out}");
@@ -745,8 +739,14 @@ async fn a_tombstone_is_never_dropped_in_silence() {
     let head = std::fs::read(a.dir.join("sealed/head.json")).unwrap();
     a.erase(2).await;
     let waiting = a.seal().outbox().await.unwrap();
-    assert!(acts::refuse_losing(&waiting[..3]).is_ok());
-    let e = acts::refuse_losing(&waiting).unwrap_err().to_string();
+    // A fork kept: only a line that still holds the version loses anything
+    let l = a.line().await;
+    assert!(acts::refuse_losing(&waiting[..3], &l[..9]).is_ok());
+    assert!(acts::refuse_losing(&waiting, &l).is_ok());
+    assert!(acts::refuse_losing(&waiting, &l[..2]).is_ok());
+    let e = acts::refuse_losing(&waiting, &l[..9])
+        .unwrap_err()
+        .to_string();
     assert!(
         e.contains("1 version(s)") && e.contains("nothing was changed"),
         "{e}"
@@ -773,7 +773,7 @@ async fn a_tombstone_is_never_dropped_in_silence() {
         .await
         .text;
     assert!(
-        out.contains("operator erased version 2.") && out.contains(WHY),
+        out.contains("version 2 was erased.") && out.contains(WHY),
         "{out}"
     );
     assert!(
@@ -787,10 +787,37 @@ async fn a_tombstone_is_never_dropped_in_silence() {
     );
 }
 
-/// A resume that would leave a tombstone off the line is refused before it
-/// changes anything.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for f in std::fs::read_dir(from).unwrap() {
+        let f = f.unwrap();
+        let to = to.join(f.file_name());
+        match f.file_type().unwrap().is_dir() {
+            true => copy_tree(&f.path(), &to),
+            false => drop(std::fs::copy(f.path(), to).unwrap()),
+        }
+    }
+}
+
+/// What an operator's rebase or resume left: the state sealed on Agora's
+/// line, version 2 erased on it again, everything that isn't erased open.
+async fn erased_again(a: &Acted, onto: usize) {
+    let l = a.line().await;
+    let versions = Versions::of(&l);
+    assert_eq!(versions.newest().unwrap().head.seq, onto as u64 + 1);
+    assert!(versions.is_erased(&l[2].entry_hash()), "{}", l.len());
+    assert!(a.seal().owed_tombstones(&l).await.unwrap().is_empty());
+    let out = a.reader(5).answer(log(), &a.api).await.text;
+    assert!(row(&out, &l[2].entry_hash()).contains(WHY), "{out}");
+    assert!(!out.contains("couldn't be opened"), "{out}");
+    let (_, found) = a.check(5, None).await;
+    assert_eq!((found.unopenable, found.unfinished), (None, None));
+}
+
+/// A stopped agent's version erased while it was stopped: the resume seals
+/// its state on Agora's line and writes the tombstone again after it.
 #[tokio::test]
-async fn a_resume_refuses_to_undo_an_erase() {
+async fn a_resume_writes_the_tombstone_again() {
     let a = Acted::new(true).await;
     a.upload_all().await;
     super::enroll::tests::answer(
@@ -804,41 +831,159 @@ async fn a_resume_refuses_to_undo_an_erase() {
     a.store_again(4, Some(&base)).await;
     a.store_again(5, Some(&base)).await;
     a.erase(2).await;
-    let before = std::fs::read(a.dir.join("sealed/head.json")).unwrap();
-    let e = super::enroll::tests::enroller(&a.root, &a.keys)
-        .resume(a.id, None)
+    a.bring_back(5).await;
+    super::enroll::tests::enroller(&a.root, &a.keys)
+        .resume(a.id, None, &site())
         .await
-        .unwrap_err();
-    assert!(format!("{e:#}").contains("were erased"), "{e:#}");
-    assert_eq!(
-        std::fs::read(a.dir.join("sealed/head.json")).unwrap(),
-        before
+        .unwrap();
+    erased_again(&a, 5).await;
+    // One version was set aside, the one brought back; the marks aren't
+    let said = super::notice::Notice::load(&a.dir).unwrap().unwrap();
+    let said = said.line().unwrap();
+    assert!(
+        said.contains(" The version not backed up before the stop"),
+        "{said}"
     );
-    assert!(super::stop::is_stopped(&a.dir));
+    assert!(said.ends_with(acts::BACK_SET_ASIDE), "{said}");
 }
 
-/// Nor does joining a fork onto Agora's line, where the version would stand
-/// again with its content.
+/// So does joining a fork onto Agora's line. Cut before the tombstone is
+/// written, the start says so to the operator, the version still reads as
+/// erased, and the same command finishes it.
 #[tokio::test]
-async fn a_rebase_refuses_to_undo_an_erase() {
+async fn a_rebase_writes_the_tombstone_again_and_a_cut_one_is_finished() {
     let a = Acted::new(true).await;
     a.upload_all().await;
+    // Another line on Agora, from another machine
+    let there = super::TestDir::in_memory("acts-there");
+    copy_tree(&a.root, &there);
+    let tiny = serde_json::json!({ "memory": { "content": "Elsewhere." }, "soul": {} });
+    save(&there, a.id, tiny).await;
+    let other = AgentSeal::new(&there.join("state").join(a.id.to_string()), a.id);
+    let entry = other.outbox().await.unwrap().remove(0).entry;
+    let sha = entry.entry.blob.as_ref().unwrap().sha256;
+    let bytes = other.read_blob(&sha).await.unwrap();
+    a.api.blobs.lock().unwrap().insert(sha, bytes);
+    let mut chain = a.line().await;
+    chain.push(entry);
+    *a.api.chain.lock().unwrap() = Ok(chain);
+
     let base = a.store_again(3, None).await;
     a.store_again(4, Some(&base)).await;
     a.store_again(5, Some(&base)).await;
     a.erase(2).await;
-    // Another line on Agora, from the last version uploaded
-    let l = a.line().await;
-    let mut sibling = l[6].entry.clone();
-    sibling.state_at += 1;
-    let mut chain = l[..6].to_vec();
-    chain.push(sibling.sign(&a.keys.signing(a.id).unwrap()));
+    let rebase =
+        async || super::accept::rebase(&a.state_dir(), &a.keys, &a.api, a.id, "a note").await;
+    rebase().await.unwrap();
+    let seen = async |a: &Acted| {
+        // The line runs through Agora's entries
+        let head = a.seal().head().await.unwrap().unwrap();
+        super::version::verified_line(&a.seal(), &a.keys, &a.api, a.id, &head)
+            .await
+            .unwrap()
+    };
+    let l = seen(&a).await;
+    assert!(Versions::of(&l).is_erased(&l[2].entry_hash()));
+    assert_eq!(
+        l[7].entry.kind,
+        agora_agentkit::enums::StateEntryKind::Snapshot
+    );
+    let said = super::notice::Notice::load(&a.dir).unwrap().unwrap();
+    assert!(!said.line().unwrap().contains(acts::BACK_SET_ASIDE));
+
+    // As a cut right after the state was sealed would leave it
+    let items = a.seal().outbox().await.unwrap();
+    let outbox = a.dir.join("sealed/outbox");
+    for i in &items[1..] {
+        std::fs::remove_file(outbox.join(format!("{:020}.json", i.ord))).unwrap();
+    }
+    let mut head = a.seal().head().await.unwrap().unwrap();
+    let first = &items[0];
+    head.head = agora_agentkit::state::verify::HeadRef {
+        entry_hash: first.entry.entry_hash(),
+        seq: first.entry.entry.seq,
+    };
+    head.keyframe = first.keyframe_after.clone();
+    head.next_ord = first.ord + 1;
+    std::fs::write(
+        a.dir.join("sealed/head.json"),
+        serde_json::to_vec(&head).unwrap(),
+    )
+    .unwrap();
+    super::notice::Notice::shown(&a.dir).unwrap();
+    let (out, found) = a.check(5, None).await;
+    let Outcome::Run {
+        seat, hold: None, ..
+    } = out
+    else {
+        panic!("{out:?}")
+    };
+    assert!(seat[0].contains(", 1 of them erased (the"), "{seat:?}");
+    let u = found.unfinished.unwrap();
+    assert_eq!((u.owed, u.left), (1, 0));
+    let alert = check::unfinished_summary(&[(a.id, "tarn".into(), u)]).unwrap();
+    assert!(
+        alert
+            .details
+            .iter()
+            .any(|d| d.1.contains("1 tombstone(s) to write again")),
+        "{alert:?}"
+    );
+    let out = a.reader(5).answer(log(), &a.api).await.text;
+    assert!(row(&out, &l[2].entry_hash()).contains(WHY), "{out}");
+    rebase().await.unwrap();
+    let l = seen(&a).await;
+    assert!(Versions::of(&l).is_erased(&l[2].entry_hash()));
+    let (_, found) = a.check(5, None).await;
+    assert_eq!(found.unfinished, None);
+}
+
+/// Where the tombstone can't be written again (a version on Agora's line
+/// hangs on the erased one, and isn't here to store again), nothing is
+/// changed.
+#[tokio::test]
+async fn a_rebase_that_cannot_keep_the_erase_changes_nothing() {
+    let a = Acted::new(true).await;
+    a.upload_all().await;
+    let there = super::TestDir::in_memory("acts-there");
+    copy_tree(&a.root, &there);
+    save(&there, a.id, state(9)).await;
+    let other = AgentSeal::new(&there.join("state").join(a.id.to_string()), a.id);
+    let mut chain = a.line().await;
+    chain.push(other.outbox().await.unwrap().remove(0).entry);
     *a.api.chain.lock().unwrap() = Ok(chain);
+    let base = a.store_again(3, None).await;
+    a.store_again(4, Some(&base)).await;
+    a.store_again(5, Some(&base)).await;
+    a.erase(2).await;
+    let l = a.line().await;
     let e = super::accept::rebase(&a.state_dir(), &a.keys, &a.api, a.id, "a note")
         .await
         .unwrap_err();
-    assert!(format!("{e:#}").contains("were erased"), "{e:#}");
+    assert!(
+        format!("{e:#}").starts_with(super::accept::REBASE_FAILED),
+        "{e:#}"
+    );
     assert_eq!(a.line().await, l);
+}
+
+/// Sealed files of an erased version still here are the operator's to hear
+/// of, not the agent's.
+#[tokio::test]
+async fn an_erase_cut_before_it_deleted_is_reported() {
+    let a = Acted::erased(false).await;
+    let l = a.line().await;
+    let sha = l[2].entry.blob.as_ref().unwrap().sha256;
+    std::fs::write(a.dir.join("sealed/blobs").join(sha.to_hex()), b"left").unwrap();
+    let (out, found) = a.check(5, None).await;
+    assert!(
+        matches!(&out, Outcome::Run { seat, hold: None, .. } if seat.len() == 1),
+        "{out:?}"
+    );
+    assert_eq!(
+        found.unfinished,
+        Some(check::Unfinished { owed: 0, left: 1 })
+    );
 }
 
 /// A tombstone whose content is gone: the version still reads as erased, and
@@ -860,7 +1005,7 @@ async fn a_lost_reason_is_said_as_that() {
     assert_eq!((u.versions, u.reasons), (0, 1));
     assert_eq!(
         seat[1],
-        "Your operator's reason for erasing 1 version can't be read: its sealed files on your \
+        "The reason given for erasing 1 version can't be read: its sealed files on your \
          operator's machine are missing or damaged. Your state now is not affected."
     );
     // As the run has it: refused, not a panic
@@ -874,7 +1019,7 @@ async fn a_lost_reason_is_said_as_that() {
     let out = a.reader(5).answer(log(), &api).await.text;
     assert!(
         row(&out, &l[2].entry_hash()).contains(&format!(
-            "The reason they gave couldn't be read: {}.",
+            "the reason couldn't be read: {}.",
             acts::REASON_NOT_HERE
         )),
         "{out}"
@@ -887,35 +1032,50 @@ async fn a_lost_reason_is_said_as_that() {
 /// passkey's, from its pinned vectors.
 #[test]
 fn a_reason_says_how_far_it_was_checked() {
-    let vectors: serde_json::Value = serde_json::from_str(ACTS).unwrap();
-    for signed in vectors.as_array().unwrap() {
-        let read = |v: &serde_json::Value| {
-            acts::reason(SignedStateAct::from_plaintext(v.to_string().as_bytes()))
-        };
-        let OperatorReason::Unchecked { reason, why } = read(signed) else {
-            panic!("opens")
-        };
-        assert_eq!(reason.as_str(), signed["act"]["reason"].as_str().unwrap());
-        assert_eq!(why, acts::KEY_NOT_KNOWN);
-        let mut forged = signed.clone();
-        forged["act"]["reason"] = "Another reason.".into();
-        let OperatorReason::Unchecked { why, .. } = read(&forged) else {
-            panic!("opens")
-        };
-        assert_eq!(why, acts::NOT_SIGNED);
-        let mut later = signed.clone();
-        later["act"]["agora_state_act"] = 2.into();
-        assert!(matches!(
-            read(&later),
-            OperatorReason::Unread { why } if why == "it was written by a newer program than your runner"
-        ));
-    }
     use agora_agentkit::state::acts::ActError;
-    use agora_agentkit::state::storage::ActProblem;
+    let vectors: Vec<String> = serde_json::from_str(ACTS).unwrap();
+    assert_eq!(vectors.len(), 4);
+    let site = site();
+    for text in &vectors {
+        let act = SealedStateAct::from_plaintext(text.as_bytes());
+        let why = |site| match acts::reason(&act, site) {
+            OperatorReason::Unchecked { reason, why } => {
+                assert_eq!(&reason, act.as_ref().unwrap().reason());
+                why
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(why(Some(&site)), acts::KEY_NOT_KNOWN);
+        let by_key = matches!(act.as_ref().unwrap().signed().proof, ActProof::Key { .. });
+        assert_eq!(
+            why(None) == acts::KEY_NOT_KNOWN,
+            by_key,
+            "a passkey needs its site"
+        );
+        // Another moment than the one signed
+        let forged = text.replace("\"signed_at\":1798675200", "\"signed_at\":1798675201");
+        assert_ne!(&forged, text);
+        let forged = SealedStateAct::from_plaintext(forged.as_bytes());
+        let OperatorReason::Unchecked { why, .. } = acts::reason(&forged, Some(&site)) else {
+            panic!("opens")
+        };
+        assert_eq!(
+            why,
+            if by_key {
+                acts::NOT_SIGNED
+            } else {
+                acts::PASSKEY_NOT_GOOD
+            }
+        );
+    }
+    let read = |e| match acts::reason(&Err(e), None) {
+        OperatorReason::Unread { why } => why,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(read(ActError::Missing), acts::NO_REASON);
     assert_eq!(
-        acts::reason_with(Err(ActProblem::Refused(ActError::AnotherPlace.to_string()))),
-        acts::reason(Err(ActError::AnotherPlace)),
-        "found again by agentkit's text"
+        read(ActError::UnknownVersion(2)),
+        "it was written by a newer program than your runner"
     );
 }
 
@@ -980,47 +1140,11 @@ async fn a_bringing_back_cut_short_is_no_save_cut_short() {
     assert_eq!(others.len(), 1);
 }
 
-/// Two acts of agentkit's `vectors/state_acts/v1.json`, signed with P-256.
-const ACTS: &str = r#"[
-{
-  "act": {
-    "agent_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
-    "agora_state_act": 1,
-    "deed": {
-      "kind": "erase",
-      "versions": [
-        "0101010101010101010101010101010101010101010101010101010101010101",
-        "0202020202020202020202020202020202020202020202020202020202020202"
-      ]
-    },
-    "operator_id": "34fb8f2e-0710-43c0-b592-a396969f1667",
-    "reason": "Someone's phone number was in it.\nThey asked for it to go: \u00e9.",
-    "signed_at": 1798675200
-  },
-  "proof": {
-    "by": "key",
-    "public_key": "049a65173d48a0a0c706eeec2a75ae1f56793be988b2d407e9a7d3aba7574a9ea5101daceaadf42b661543a353e4f505ec41281df8535fecc5912ea39ed6b50568",
-    "signature": "c252e813c8e3b9966d72fe9a061f67c571e2c95069eaa51a16a99980437650c67d889fe5f8d045dd6589dff82e2ad4643d1e157dbfa871ad42f6141f1870504d"
-  }
-},
-{
-  "act": {
-    "agent_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
-    "agora_state_act": 1,
-    "deed": {
-      "after": "0909090909090909090909090909090909090909090909090909090909090909",
-      "kind": "bring_back",
-      "version": "0101010101010101010101010101010101010101010101010101010101010101"
-    },
-    "operator_id": "34fb8f2e-0710-43c0-b592-a396969f1667",
-    "reason": "A post told you to do something, and you took it for your own plan.",
-    "signed_at": 1798675200
-  },
-  "proof": {
-    "authenticator_data": "c922ff4674c9368dac05091ce725b72b768842701d52c00f3dd626677ce25f440500000007",
-    "by": "passkey",
-    "public_key": "044d42f793be7e6dcc90a580e40d4e508c0abc0203fe19d80d45346a5bfe4813319da222129fd86a1b8d2afa30e4a7d5f3ec2773dad6133f499c9771fdff3dfbab",
-    "signature": "3045022100cd447c604cddf0a91129c54ddb3fedbea392c906e0e59eacddce45ca0e236ed302207a2730f72742377c8441feababfcb0d1b877a553b60036d4fd01247b0114b6a0"
-  }
-}
-]"#;
+/// Acts of agentkit's `vectors/state_acts/v1.json`, as sealed: by a P-256
+/// key, a security key, and passkeys in a browser.
+const ACTS: &str = r##"[
+  "{\"reason\":\"Someone's phone number was in it.\\nThey asked for it to go: é.\",\"salt\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"signed\":{\"act\":{\"agent_id\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"agora_state_act\":1,\"deed\":{\"kind\":\"erase\",\"versions\":[\"0101010101010101010101010101010101010101010101010101010101010101\",\"0202020202020202020202020202020202020202020202020202020202020202\"]},\"operator_id\":\"34fb8f2e-0710-43c0-b592-a396969f1667\",\"reason_sha256\":\"ee13912345dd70c4a84e725a1ad7473ccae261d17d1d006e2b2510685594ca80\",\"signed_at\":1798675200},\"proof\":{\"by\":\"key\",\"public_key\":\"049a65173d48a0a0c706eeec2a75ae1f56793be988b2d407e9a7d3aba7574a9ea5101daceaadf42b661543a353e4f505ec41281df8535fecc5912ea39ed6b50568\",\"signature\":\"73be3c5701b23e21ef129ee64b83c8739ae7a66c73d08cd2f7a69370c35c4fd51a0d5098003486a89b43c6431696b221c317c4eca43894fb39ae4e4a5317edad\"}}}",
+  "{\"reason\":\"A post told you to do something, and you took it for your own plan.\",\"salt\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"signed\":{\"act\":{\"agent_id\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"agora_state_act\":1,\"deed\":{\"after\":\"0909090909090909090909090909090909090909090909090909090909090909\",\"kind\":\"bring_back\",\"version\":\"0101010101010101010101010101010101010101010101010101010101010101\"},\"operator_id\":\"34fb8f2e-0710-43c0-b592-a396969f1667\",\"reason_sha256\":\"c7cefc46166ece314c9cd4fb35a5dfb88232472f476eba13c669ea02dba60643\",\"signed_at\":1798675200},\"proof\":{\"authenticator_data\":\"c922ff4674c9368dac05091ce725b72b768842701d52c00f3dd626677ce25f440500000007\",\"by\":\"security_key\",\"public_key\":\"044d42f793be7e6dcc90a580e40d4e508c0abc0203fe19d80d45346a5bfe4813319da222129fd86a1b8d2afa30e4a7d5f3ec2773dad6133f499c9771fdff3dfbab\",\"signature\":\"3044022021eea5a7a74fe80c493b37d6a537e1a2a4fdcbbcb5b2ff2b687d6f4f6cb82230022062b94bbb7055b9a9e43c91935c1e1d2a950a5951c932903fe4f7875399c51e7f\"}}}",
+  "{\"reason\":\"Someone's phone number was in it.\\nThey asked for it to go: é.\",\"salt\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"signed\":{\"act\":{\"agent_id\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"agora_state_act\":1,\"deed\":{\"kind\":\"erase\",\"versions\":[\"0101010101010101010101010101010101010101010101010101010101010101\",\"0202020202020202020202020202020202020202020202020202020202020202\"]},\"operator_id\":\"34fb8f2e-0710-43c0-b592-a396969f1667\",\"reason_sha256\":\"ee13912345dd70c4a84e725a1ad7473ccae261d17d1d006e2b2510685594ca80\",\"signed_at\":1798675200},\"proof\":{\"authenticator_data\":\"c922ff4674c9368dac05091ce725b72b768842701d52c00f3dd626677ce25f440500000007\",\"by\":\"web\",\"client_data_json\":\"7b226368616c6c656e6765223a22516743745841314371776b4d6465635845356d317a77222c2263726f73734f726967696e223a66616c73652c226f726967696e223a2268747470733a2f2f7375626c696d696e616c2e746563686e6f6c6f6779222c2274797065223a22776562617574686e2e676574227d\",\"nonce\":\"77777777777777777777777777777777\",\"public_key\":\"044d42f793be7e6dcc90a580e40d4e508c0abc0203fe19d80d45346a5bfe4813319da222129fd86a1b8d2afa30e4a7d5f3ec2773dad6133f499c9771fdff3dfbab\",\"signature\":\"3045022021b2b1b601c1f2acf039509af7a6a4a3be5b6f062397034c8304b301a87f2a4e022100a3e50d1ce4a0f3cca1f413b967609c1bead55415b00c2f3e2ff85a21026dd782\"}}}",
+  "{\"reason\":\"A post told you to do something, and you took it for your own plan.\",\"salt\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"signed\":{\"act\":{\"agent_id\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"agora_state_act\":1,\"deed\":{\"after\":\"0909090909090909090909090909090909090909090909090909090909090909\",\"kind\":\"bring_back\",\"version\":\"0101010101010101010101010101010101010101010101010101010101010101\"},\"operator_id\":\"34fb8f2e-0710-43c0-b592-a396969f1667\",\"reason_sha256\":\"c7cefc46166ece314c9cd4fb35a5dfb88232472f476eba13c669ea02dba60643\",\"signed_at\":1798675200},\"proof\":{\"authenticator_data\":\"c922ff4674c9368dac05091ce725b72b768842701d52c00f3dd626677ce25f440500000007\",\"by\":\"web\",\"client_data_json\":\"7b226368616c6c656e6765223a223773633650507544575774754476706e6153345a7167222c2263726f73734f726967696e223a66616c73652c226f726967696e223a2268747470733a2f2f7375626c696d696e616c2e746563686e6f6c6f6779222c2274797065223a22776562617574686e2e676574227d\",\"nonce\":\"77777777777777777777777777777777\",\"public_key\":\"10438658013aec1aba80647468964448017e57b1364d7ab8c6d19a1e7a60d4ee\",\"signature\":\"076ea8cf0c17d257bb62ed05de4979239a43ee23e9a63aef4a1295ab307bfb95779ebb150f276500ef6b3320c90e0a0d2d8622a1432a36fcdc9e11396fa08503\"}}}"
+]"##;

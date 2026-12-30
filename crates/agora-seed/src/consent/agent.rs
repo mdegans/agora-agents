@@ -9170,6 +9170,7 @@ mod tests {
                 at: chrono::Utc::now(),
                 told: false,
                 alerted: true,
+                marks: Vec::new(),
             }],
         }
         .save(&dir)

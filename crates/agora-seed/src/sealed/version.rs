@@ -12,8 +12,8 @@
 //! that never uploaded ([`Reach::Local`]) nothing is asked of Agora: a
 //! missing blob, or a main line that runs past the entries here, is an
 //! error naming the version. A version is opened where it is stored now
-//! (agentkit's `Versions::copy_of`: its own entry, or the last one it was
-//! stored again in), and one its operator erased is never looked for.
+//! (agentkit's `Versions::copy_of`: its own entry, or, once what that
+//! depended on was erased, the last one it was stored again in before), and one its operator erased is never looked for.
 //! The plaintext
 //! is never logged: errors carry hashes, kinds and counts only.
 
@@ -21,12 +21,15 @@ use agora_agentkit::crypto::SigningKey;
 use agora_agentkit::enums::StateEntryKind;
 use agora_agentkit::govlog::Sha256Hex;
 use agora_agentkit::ids::AgentId;
-use agora_agentkit::state::acts::{ActError, SignedStateAct};
+use agora_agentkit::reactor::seed::memory::SameAsBefore;
+use agora_agentkit::state::acts::{ActError, PasskeySite, SealedStateAct};
 use agora_agentkit::state::codec;
 use agora_agentkit::state::crypto::open_entry_blob;
-use agora_agentkit::state::storage::{AgentSeal, HeadFile, OpenError, OpenedState, SealKeys};
+use agora_agentkit::state::storage::{
+    AgentSeal, HeadFile, OpenError, OpenedState, SealKeys, as_reloaded,
+};
 use agora_agentkit::state::verify::verify_chain;
-use agora_agentkit::state::versions::Versions;
+use agora_agentkit::state::versions::{SealedCopy, Version, Versions};
 use agora_agentkit::state::{SignedStateEntry, StateEntry};
 use anyhow::Context;
 
@@ -374,6 +377,11 @@ pub struct Opener<'a> {
     pub failed: FailedBlobs,
     /// Whether a blob not here is asked of Agora.
     fetch: bool,
+    /// Versions erased by a tombstone that isn't on the line read
+    /// ([`super::acts::erasures`]): what they held is no longer read, not
+    /// even as what another is a difference against, while that can be
+    /// opened anywhere else.
+    pub erased_aside: std::collections::HashSet<Sha256Hex>,
 }
 
 impl<'a> Opener<'a> {
@@ -385,6 +393,7 @@ impl<'a> Opener<'a> {
             keyframe: None,
             failed: FailedBlobs::default(),
             fetch: true,
+            erased_aside: Default::default(),
         }
     }
 
@@ -415,7 +424,10 @@ impl<'a> Opener<'a> {
                 tombstone.seq
             );
         }
-        let copy = version.copy().context("the entry has no blob")?;
+        let copy = *self
+            .copy_past_erased(line, versions, version)
+            .or_else(|| versions.copy_of(&entry.entry_hash()))
+            .context("nothing it was stored in opens")?;
         let stored = line
             .iter()
             .find(|e| e.entry_hash() == copy.entry.entry_hash)
@@ -429,7 +441,7 @@ impl<'a> Opener<'a> {
         // operator's act names the place it was brought back to
         let entry = entry.clone();
         tokio::task::spawn_blocking(move || {
-            OpenedState::read(&entry, &bytes).map_err(|e| match e {
+            OpenedState::read(&entry, &bytes, &copy).map_err(|e| match e {
                 OpenError::Json(e) => {
                     anyhow::anyhow!("the sealed plaintext isn't JSON ({:?})", e.classify())
                 }
@@ -441,18 +453,91 @@ impl<'a> Opener<'a> {
         .context("the parsing task failed")?
     }
 
+    /// With tombstones off the line ([`Self::erased_aside`]): the version's
+    /// own place, or else the last it was stored in, that depends on nothing
+    /// erased by one.
+    fn copy_past_erased<'v>(
+        &self,
+        line: &[SignedStateEntry],
+        versions: &Versions,
+        version: &'v Version,
+    ) -> Option<&'v SealedCopy> {
+        if self.erased_aside.is_empty() {
+            return None;
+        }
+        let opens = |c: &&SealedCopy| {
+            c.base.is_none_or(|base| {
+                let holds = line
+                    .iter()
+                    .find(|e| e.entry_hash() == base)
+                    .filter(|e| super::acts::is_mark(e.entry.kind))
+                    .and_then(|e| e.entry.target)
+                    .unwrap_or(base);
+                !self.erased_aside.contains(&holds) && !versions.is_erased(&holds)
+            })
+        };
+        let own = version.copies().first().filter(opens);
+        own.or_else(|| version.copies().iter().rfind(opens))
+    }
+
     /// The act a tombstone holds, if it is about that tombstone's version.
     /// The outer error: its content couldn't be had or opened. The inner:
     /// it opened, and isn't one, or isn't this one's.
     pub async fn act(
         &mut self,
         tombstone: &StateEntry,
-    ) -> anyhow::Result<Result<SignedStateAct, ActError>> {
+    ) -> anyhow::Result<Result<SealedStateAct, ActError>> {
         let bytes = self.plaintext(tombstone, None).await?;
-        Ok(
-            SignedStateAct::from_plaintext(&bytes)
-                .and_then(|act| act.fits(tombstone).map(|()| act)),
-        )
+        Ok(SealedStateAct::from_plaintext(&bytes)
+            .and_then(|act| act.signed().fits(tombstone).map(|()| act)))
+    }
+
+    /// Whether `state`, brought back by `entry`, is the state of the version
+    /// it says it came from: agentkit's `AgentSeal::check_brought_back`, with
+    /// what isn't here fetched.
+    pub async fn same_as_before(
+        &mut self,
+        line: &[SignedStateEntry],
+        versions: &Versions,
+        entry: &StateEntry,
+        state: &serde_json::Value,
+    ) -> SameAsBefore {
+        let unchecked = |why: &str| SameAsBefore::Unchecked { why: why.into() };
+        let from = entry
+            .target
+            .and_then(|t| line.iter().find(|e| e.entry_hash() == t));
+        let Some(from) = from else {
+            return unchecked(super::acts::SOURCE_UNOPENED);
+        };
+        if versions.is_erased(&from.entry_hash()) {
+            return unchecked(super::acts::SOURCE_ERASED);
+        }
+        let was = match self.open(line, versions, &from.entry).await {
+            Ok(opened) => opened.state,
+            Err(e) => {
+                tracing::warn!(
+                    event_type = "memory_history_source_unopened",
+                    agent_id = %entry.agent_id,
+                    seq = entry.seq,
+                    error = %format!("{e:#}"),
+                    "the version one was brought back from couldn't be opened to compare them"
+                );
+                return unchecked(super::acts::SOURCE_UNOPENED);
+            }
+        };
+        // Read back twice, as agentkit compares them: a float may change each
+        // time
+        let reread = as_reloaded(&was).and_then(|v| as_reloaded(&v));
+        if was == *state || reread.is_ok_and(|v| v == *state) {
+            SameAsBefore::Same
+        } else {
+            SameAsBefore::Differs
+        }
+    }
+
+    /// Where a passkey must have signed for this Agora.
+    pub fn site(&self) -> Option<PasskeySite> {
+        self.api.passkey_site()
     }
 
     async fn plaintext(

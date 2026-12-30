@@ -24,8 +24,10 @@ use agora_agentkit::enums::StateEntryKind;
 use agora_agentkit::govlog::Sha256Hex;
 use agora_agentkit::reactor::seed::memory::OperatorReason;
 use agora_agentkit::state::SignedStateEntry;
-use agora_agentkit::state::acts::{ActError, SignedStateAct};
-use agora_agentkit::state::storage::{ActProblem, OutboxItem};
+use agora_agentkit::state::acts::{ActError, PasskeySite, SealedStateAct};
+use agora_agentkit::state::storage::{AgentSeal, OutboxItem};
+use agora_agentkit::state::verify::HeadRef;
+use agora_agentkit::state::versions::Versions;
 
 /// Whether an entry of `kind` is a mark about another version and holds no
 /// state of its own.
@@ -54,35 +56,117 @@ pub fn erasures<'a>(
         .collect()
 }
 
-/// Refuse to set `aside` a tombstone: the line that goes on would hold the
-/// erased version without its mark (and Agora may still have its content),
-/// so an erase would be undone without a word. The way on is to erase it
-/// again there, which this runner can't do yet.
-pub fn refuse_losing<'a>(aside: impl IntoIterator<Item = &'a OutboxItem>) -> anyhow::Result<()> {
+/// Refuse to set `aside` a tombstone whose version `line`, the one that goes
+/// on, holds without it: the erase would be undone without a word. For a
+/// fork in a chain kept here (`sealed-accept --keep`); onto Agora's line,
+/// agentkit's `rebase_onto` writes such a tombstone again itself.
+pub fn refuse_losing<'a>(
+    aside: impl IntoIterator<Item = &'a OutboxItem>,
+    line: &[SignedStateEntry],
+) -> anyhow::Result<()> {
+    let versions = Versions::of(line);
     let n = aside
         .into_iter()
-        .filter(|i| i.entry.entry.kind == StateEntryKind::Deleted)
+        .map(|i| &i.entry.entry)
+        .filter(|e| e.kind == StateEntryKind::Deleted)
+        .filter_map(|e| e.target)
+        .filter(|t| versions.get(t).is_some() && !versions.is_erased(t))
         .count();
     anyhow::ensure!(
         n == 0,
         "this would set aside the record that {n} version(s) of the agent's history were \
-         erased: the line that goes on would hold them again with no mark, and Agora may still \
-         have their content. This runner can't erase them there again yet, so nothing was \
-         changed"
+         erased: the line kept would hold them again with no mark. This runner can't erase them \
+         there again yet, so nothing was changed. Keeping the other line keeps the record"
     );
     Ok(())
 }
 
-// Why a reason couldn't be checked or read, in the agent's words: after
-// "Your runner couldn't check that your operator signed it:" and "The reason
-// they gave couldn't be read:" (agentkit's `OperatorReason`).
+/// Whether a rebase onto `line` (Agora's, or as much of it as is here) is
+/// complete: the head stands on a snapshot sealed whole right after `line`'s
+/// last entry, with nothing but marks after it, and no tombstone set aside
+/// is still owed ([`AgentSeal::owed_tombstones`]). `Some`: the head, and that
+/// snapshot.
+pub async fn rebased(
+    seal: &AgentSeal,
+    line: &[SignedStateEntry],
+) -> anyhow::Result<Option<(HeadRef, Sha256Hex)>> {
+    let (Some(head), Some(onto)) = (seal.head().await?, line.last()) else {
+        return Ok(None);
+    };
+    let onto = onto.entry_hash();
+    let entries = super::check::local_entries(seal)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let mut after = Vec::new();
+    let mut at = Some(head.head.entry_hash);
+    while let Some(hash) = at.filter(|h| *h != onto) {
+        let Some(e) = entries.iter().find(|e| e.entry_hash() == hash) else {
+            return Ok(None);
+        };
+        after.push(e.clone());
+        at = e.entry.prev_hash;
+    }
+    after.reverse();
+    let Some((first, marks)) = after.split_first() else {
+        return Ok(None);
+    };
+    let whole = first
+        .entry
+        .blob
+        .as_ref()
+        .is_some_and(|b| b.encoding.base().is_none());
+    if at.is_none()
+        || first.entry.kind != StateEntryKind::Snapshot
+        || !whole
+        || !marks.iter().all(|e| is_mark(e.entry.kind))
+    {
+        return Ok(None);
+    }
+    let snapshot = first.entry_hash();
+    let mut now = line.to_vec();
+    now.extend(after);
+    Ok(seal
+        .owed_tombstones(&now)
+        .await?
+        .is_empty()
+        .then_some((head.head, snapshot)))
+}
+
+/// How many of `entries` an agent is told of as versions: all but the marks.
+pub fn versions_among<'a>(entries: impl IntoIterator<Item = &'a SignedStateEntry>) -> usize {
+    entries
+        .into_iter()
+        .filter(|e| !is_mark(e.entry.kind))
+        .count()
+}
+
+/// Whether one of `entries` is a version brought back.
+pub fn any_brought_back<'a>(entries: impl IntoIterator<Item = &'a SignedStateEntry>) -> bool {
+    entries
+        .into_iter()
+        .any(|e| e.entry.kind == StateEntryKind::Snapshot && e.entry.target.is_some())
+}
+
+/// What a resume's or a rebase's notice adds when a version brought back was
+/// among what it set aside: the operator signed that act for its place, so
+/// it can't be written again on the line that goes on.
+pub const BACK_SET_ASIDE: &str = " Your operator had brought an earlier version of yours back; the \
+     record of that was set aside with the line it was on, and your state goes on as an ordinary \
+     version.";
+
+// Why whose act it was couldn't be checked, or its reason read, in the
+// agent's words: after "that couldn't be checked:" and "the reason couldn't
+// be read:" (agentkit's `OperatorReason`), and after "couldn't be checked:"
+// (its `SameAsBefore`).
 
 /// The signature is good, and nothing here says whose key made it.
-pub const KEY_NOT_KNOWN: &str = "it doesn't know your operator's key";
-/// The signature isn't one over this reason.
+pub const KEY_NOT_KNOWN: &str = "your runner doesn't know your operator's key";
+/// The signature isn't one over this act.
 pub const NOT_SIGNED: &str = "the signature with it doesn't match";
-/// A passkey's signature without the touch.
-pub const NOT_TOUCHED: &str = "the security key that signed it wasn't touched";
+/// A passkey's signature that isn't a good one for Agora's website.
+pub const PASSKEY_NOT_GOOD: &str = "the passkey's signature with it doesn't check";
+/// The runner can't tell which website a passkey must have signed for.
+pub const NO_SITE: &str = "your runner can't check a passkey's signature here";
 /// Its sealed content isn't here, and couldn't be had from Agora.
 pub const REASON_NOT_FETCHED: &str = "the file that holds it couldn't be fetched";
 /// Its sealed content isn't here, and nothing is asked of Agora.
@@ -94,65 +178,66 @@ pub const REASON_ERASED: &str = "it was erased with this version";
 pub const REASON_UNOPENED: &str = "it is sealed with this version, which couldn't be opened";
 /// A version brought back with no act in it.
 pub const NO_REASON: &str = "none was saved with this version";
+/// The version it came from was erased since.
+pub const SOURCE_ERASED: &str = "that version was erased since";
+/// The version it came from couldn't be opened.
+pub const SOURCE_UNOPENED: &str = "that version couldn't be opened";
+/// This one was erased.
+pub const THIS_ERASED: &str = "this one was erased";
+/// This one couldn't be opened.
+pub const THIS_UNOPENED: &str = "this one couldn't be opened";
+
+/// `site`, or one no passkey signed for: with it a signature by a key still
+/// checks, and a passkey's never does.
+pub fn site_or_none(site: Option<PasskeySite>) -> PasskeySite {
+    site.unwrap_or(PasskeySite {
+        rp_id: String::new(),
+        origins: Vec::new(),
+    })
+}
 
 /// Why an act is not this entry's, or not one, in the agent's words.
 fn unread(e: &ActError) -> &'static str {
     match e {
+        ActError::Missing => NO_REASON,
         ActError::AnotherAgent => "it is about another agent",
         ActError::AnotherVersion => "it is about another version",
         ActError::AnotherPlace => "it was signed for another place in your history",
-        ActError::AnotherDeed => "it is about something else your operator did",
+        ActError::AnotherDeed => "it is about something else that was done",
+        ActError::AnotherReason => "it isn't the reason that was signed",
         ActError::UnknownVersion(_) => "it was written by a newer program than your runner",
         _ => "it isn't in a form your runner can read",
     }
 }
 
 /// What the agent is told of an act that opened: its reason, and how far
-/// the runner could check it.
+/// the runner could check whose it is. `site`: where a passkey must have
+/// signed ([`SealedApi::passkey_site`](super::api::SealedApi::passkey_site)).
 ///
 /// Never [`OperatorReason::Checked`] today: the signature shows that the key
 /// beside it signed, not whose key that is, and the runner is told nowhere
 /// what its operator's key is. When it is, this is where it is compared.
-pub fn reason(act: Result<SignedStateAct, ActError>) -> OperatorReason {
+pub fn reason(
+    act: &Result<SealedStateAct, ActError>,
+    site: Option<&PasskeySite>,
+) -> OperatorReason {
     let act = match act {
         Ok(act) => act,
         Err(e) => {
             return OperatorReason::Unread {
-                why: unread(&e).into(),
+                why: unread(e).into(),
             };
         }
     };
-    let why = match act.verify() {
+    let why = match act.signed().verify(&site_or_none(site.cloned())) {
         Ok(_) => KEY_NOT_KNOWN,
-        Err(ActError::NotTouched) => NOT_TOUCHED,
+        Err(ActError::Passkey(_)) if site.is_none() => NO_SITE,
+        Err(ActError::Passkey(_)) => PASSKEY_NOT_GOOD,
         Err(_) => NOT_SIGNED,
     };
     OperatorReason::Unchecked {
-        reason: act.act.reason,
+        reason: act.reason().clone(),
         why: why.into(),
-    }
-}
-
-/// [`reason`], of the act sealed with a version brought back.
-pub fn reason_with(act: Result<SignedStateAct, ActProblem>) -> OperatorReason {
-    match act {
-        Ok(act) => reason(Ok(act)),
-        Err(ActProblem::Missing) => OperatorReason::Unread {
-            why: NO_REASON.into(),
-        },
-        // agentkit keeps the error's text only: the same one is found again
-        Err(ActProblem::Refused(said)) => {
-            let e = [
-                ActError::AnotherAgent,
-                ActError::AnotherVersion,
-                ActError::AnotherPlace,
-                ActError::AnotherDeed,
-            ]
-            .into_iter()
-            .find(|e| e.to_string() == said)
-            .unwrap_or(ActError::Unreadable);
-            reason(Err(e))
-        }
     }
 }
 
@@ -173,13 +258,16 @@ pub fn unopened(error: &str) -> OperatorReason {
 #[cfg(test)]
 pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
     use crate::sealed::text::{Text, To};
-    let unchecked = [KEY_NOT_KNOWN, NOT_SIGNED, NOT_TOUCHED]
-        .map(|why| format!("Your runner couldn't check that your operator signed it: {why}."));
+    let unchecked = [KEY_NOT_KNOWN, NOT_SIGNED, PASSKEY_NOT_GOOD, NO_SITE].map(|why| {
+        format!("The record says by your operator, but that couldn't be checked: {why}.")
+    });
     let refused = [
+        ActError::Missing,
         ActError::AnotherAgent,
         ActError::AnotherVersion,
         ActError::AnotherPlace,
         ActError::AnotherDeed,
+        ActError::AnotherReason,
         ActError::UnknownVersion(2),
         ActError::Unreadable,
     ];
@@ -191,12 +279,20 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
             REASON_NOT_HERE,
             REASON_ERASED,
             REASON_UNOPENED,
-            NO_REASON,
         ])
-        .map(|why| format!("The reason they gave couldn't be read: {why}."));
+        .map(|why| {
+            format!(
+                "The record says by your operator, but that couldn't be checked, and the reason \
+                 couldn't be read: {why}."
+            )
+        });
+    let same = [SOURCE_ERASED, SOURCE_UNOPENED, THIS_ERASED, THIS_UNOPENED]
+        .map(|why| format!("Whether it is what version 398 was couldn't be checked: {why}."));
     unchecked
         .into_iter()
         .chain(unread)
+        .chain(same)
         .map(|text| Text::new("OperatorReason", To::Any, text))
+        .chain([Text::new("BACK_SET_ASIDE", To::Any, BACK_SET_ASIDE)])
         .collect()
 }

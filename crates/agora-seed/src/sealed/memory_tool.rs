@@ -146,7 +146,7 @@ pub fn enrollment_sentence(earliest: &str, began: Option<&str>) -> String {
 /// dated before it was sealed by that enrolment too (set aside later). The
 /// pre-loss copy is not a "version" here: [`prior_line`] says when it was
 /// added. The start check's verdict says it in the same words
-/// ([`super::check::verdict_line`]'s `began`).
+/// ([`super::check::began_day`]).
 pub fn chain_began_line(began: chrono::NaiveDate) -> String {
     let began = began.format(super::text::DATE);
     format!(
@@ -804,8 +804,8 @@ fn head_note(source: &Source, short: &str, its: &str) -> Option<String> {
 fn not_searched(erased: usize) -> String {
     match erased {
         0 => String::new(),
-        1 => "1 version your operator erased was not searched.".into(),
-        n => format!("{n} versions your operator erased were not searched."),
+        1 => "1 erased version was not searched.".into(),
+        n => format!("{n} erased versions were not searched."),
     }
 }
 
@@ -813,11 +813,11 @@ fn not_searched(erased: usize) -> String {
 fn erased_between(n: usize) -> Option<String> {
     Some(match n {
         0 => return None,
-        1 => "1 version between them was erased by your operator: what changed in it is part of \
+        1 => "1 version between them was erased: what changed in it is part of \
               this."
             .into(),
         n => format!(
-            "{n} versions between them were erased by your operator: what changed in them is part \
+            "{n} versions between them were erased: what changed in them is part \
              of this."
         ),
     })
@@ -835,24 +835,14 @@ fn mark_note(kind: agora_agentkit::enums::StateEntryKind, short: &str, version: 
     use agora_agentkit::enums::StateEntryKind;
     match kind {
         StateEntryKind::Deleted => format!(
-            "Head {short} is not a version: it is the mark left in your sealed history when your \
-             operator erased version {version}."
+            "Head {short} is not a version: it is the mark left in your sealed history when \
+             version {version} was erased."
         ),
         _ => format!(
             "Head {short} is not a version of its own: it is where version {version} was stored \
              again."
         ),
     }
-}
-
-/// What `show` and `diff` say of a version stored again since a version it
-/// was saved against was erased.
-fn stored_again_note(version: u64, on: DateTime<Utc>) -> String {
-    format!(
-        "Version {version} was stored again on {}, before your operator erased the version it had \
-         been saved as a difference from. Your runner has nothing left to compare that copy with.",
-        on.format(super::text::DATE)
-    )
 }
 
 /// Where a ref led: a row, with notes, or only words.
@@ -917,6 +907,7 @@ impl View {
                         anchored: None,
                         text: VersionText::Erased(tombstone.clone()),
                         brought_back: None,
+                        stored_again: None,
                     },
                     None,
                 ),
@@ -954,6 +945,7 @@ impl View {
                                 reason: reason.into(),
                             },
                             brought_back: None,
+                            stored_again: None,
                         },
                         twin,
                     )
@@ -961,6 +953,7 @@ impl View {
             };
             row.head = primary.head().map(|h| h.entry_hash);
             row.brought_back = v.brought_back.clone();
+            row.stored_again = v.stored_again;
             row.anchored = v.heads().find_map(|h| anchors.get(&h.entry_hash).cloned());
             rows.push((i, row, named));
         }
@@ -1027,8 +1020,8 @@ impl View {
             let erased = self.history.versions.iter().filter(|v| v.erased.is_some());
             match erased.count() {
                 0 => {}
-                1 => count.push_str(" That leaves out the 1 your operator erased."),
-                n => count.push_str(&format!(" That leaves out the {n} your operator erased.")),
+                1 => count.push_str(" That leaves out the 1 erased."),
+                n => count.push_str(&format!(" That leaves out the {n} erased.")),
             }
             count
         }));
@@ -1089,22 +1082,6 @@ impl View {
             .collect()
     }
 
-    /// The row a ref led to, with what is said of a version stored again.
-    fn at_row(&self, row: usize, mut notes: Vec<String>) -> Pick {
-        let version = self
-            .placed
-            .iter()
-            .position(|p| *p == Some(row))
-            .map(|i| &self.history.versions[i]);
-        if let Some(v) = version
-            && let Some(on) = v.stored_again
-            && let Some(head) = v.heads().next()
-        {
-            notes.push(stored_again_note(head.seq, on));
-        }
-        Pick::At(row, notes)
-    }
-
     /// Where `r` leads, among both namespaces: a memory id (under any key)
     /// or any head held here.
     fn pick(&self, r: &HistoryRef) -> Pick {
@@ -1114,7 +1091,7 @@ impl View {
         let notes: Vec<String> = resolution.note(r).into_iter().collect();
         match resolution.candidate() {
             Some(Candidate::Memory(id)) => match self.ids.iter().find(|(m, _)| *m == id) {
-                Some((_, row)) => self.at_row(*row, notes),
+                Some((_, row)) => Pick::At(*row, notes),
                 None => Pick::Say(not_found(r, sealed)),
             },
             Some(Candidate::Head(head)) => self.at_head(&head, notes),
@@ -1170,7 +1147,7 @@ impl View {
                     None => String::new(),
                 };
                 notes.extend(head_note(source, &short, &its));
-                self.at_row(row, notes)
+                Pick::At(row, notes)
             }
             // The resolver's reason is the operator's (paths, error
             // text): logged when it was left out, never shown
@@ -1630,7 +1607,6 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
             mark_note(kind, "030303030303", 398),
         ));
     }
-    out.extend(at.map(|at| Text::new("stored_again_note", To::Any, stored_again_note(398, at))));
     for (r, sealed) in [("mem-3f9a1c07be", false), ("030303030303", true)] {
         out.extend(
             r.parse::<HistoryRef>()
@@ -2108,6 +2084,7 @@ mod tests {
             at: Utc::now(),
             told: true,
             alerted: false,
+            marks: Vec::new(),
         };
         InclusionFile {
             through: Some("ANC-2026-0004".parse().unwrap()),
@@ -2172,6 +2149,7 @@ mod tests {
                 at: Utc::now(),
                 told: true,
                 alerted: false,
+                marks: Vec::new(),
             })
         };
         let every = [

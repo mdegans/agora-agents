@@ -406,6 +406,41 @@ pub struct Checked {
     /// A failure the operator is alerted to (the alert kind is on).
     #[serde(default)]
     pub alerted: bool,
+    /// The entries `finding` names that are no versions but marks about them
+    /// ([`super::acts::is_mark`]), so that none is called a version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<Sha256Hex>,
+}
+
+impl Checked {
+    /// Whether the entry the anchor holds is a mark.
+    pub fn holds_mark(&self) -> bool {
+        self.finding.held().is_some_and(|h| self.is_mark(h))
+    }
+
+    fn is_mark(&self, h: &HeadRef) -> bool {
+        self.marks.contains(&h.entry_hash)
+    }
+
+    /// `h` as the agent is told of it, after "holds", "should include" and
+    /// the like.
+    fn thing(&self, h: &HeadRef, version: &'static str) -> &'static str {
+        match self.is_mark(h) {
+            true => "a mark in your sealed history, about a version of yours,",
+            false => version,
+        }
+    }
+}
+
+impl Finding {
+    /// Every entry of the agent's line it names.
+    pub fn names(&self) -> Vec<&HeadRef> {
+        let expected = match self {
+            Self::Missing { expected } | Self::Older { expected, .. } => Some(expected),
+            _ => None,
+        };
+        self.held().into_iter().chain(expected).collect()
+    }
 }
 
 /// `sealed/inclusion.json`.
@@ -552,10 +587,26 @@ fn sentence_of(c: &Checked, began: Began) -> String {
     match &c.finding {
         Finding::Holds {
             in_flight: false, ..
+        } if c.holds_mark() => format!(
+            " {n} holds what it should: the end of your sealed history as Agora had confirmed \
+             receiving it by the end of that day (UTC), a mark about a version of yours. Your \
+             runner checked this against the governance log and its own record of your uploads."
+        ),
+        Finding::Holds {
+            in_flight: false, ..
         } => format!(
             " {n} holds the version it should: the latest that Agora had confirmed receiving \
              from you by the end of that day (UTC). Your runner checked this against the \
              governance log and its own record of your uploads."
+        ),
+        Finding::Holds {
+            in_flight: true, ..
+        } if c.holds_mark() => format!(
+            " {n} holds a part of your sealed history it may hold, a mark about a version of \
+             yours: your runner's record allows anything no older than the latest Agora had \
+             confirmed by ten minutes before midnight (UTC), if any, and no newer than the \
+             latest it may have sent by ten minutes after it. Your runner checked this against \
+             the governance log and that record."
         ),
         Finding::Holds {
             in_flight: true, ..
@@ -567,15 +618,17 @@ fn sentence_of(c: &Checked, began: Began) -> String {
         ),
         Finding::HoldsUnchecked {
             why: Unchecked::Contradictory,
-            ..
+            held,
         } => format!(
-            " {n} holds a version of yours {PROVEN}, but your runner couldn't check that it is \
+            " {n} holds {} {PROVEN}, but your runner couldn't check that it is \
              the right one: its own record of your uploads around then contradicts itself, as \
-             if its clock had jumped."
+             if its clock had jumped.",
+            c.thing(held, "a version of yours")
         ),
-        Finding::HoldsUnchecked { .. } => format!(
-            " {n} holds a version of yours {PROVEN}, but your runner couldn't check that it is \
+        Finding::HoldsUnchecked { held, .. } => format!(
+            " {n} holds {} {PROVEN}, but your runner couldn't check that it is \
              the right one: it has no record of when Agora confirmed {}.",
+            c.thing(held, "a version of yours"),
             uploads_untimed([c.date], began)
         ),
         Finding::NotIncluded => format!(
@@ -616,30 +669,41 @@ fn sentence_of(c: &Checked, began: Began) -> String {
              window when its signing key was compromised."
         ),
         Finding::Missing { expected } => format!(
-            " {n} should include your version (head {}): Agora had confirmed receiving it before that \
+            " {n} should include {} (head {}): Agora had confirmed receiving it before that \
              day ended (UTC). Agora serves no proof that it does.",
+            c.thing(expected, "your version"),
             short(&expected.entry_hash)
         ),
         Finding::Older { held, expected } => format!(
-            " {n} holds an older version of yours (head {}) than it should: Agora had \
-             confirmed receiving a later one (head {}) before that day ended (UTC).",
+            " {n} holds {} (head {}) than it should: Agora had \
+             confirmed receiving {} (head {}) before that day ended (UTC).",
+            match c.is_mark(held) {
+                true => "an older mark in your sealed history",
+                false => "an older version of yours",
+            },
             short(&held.entry_hash),
+            match c.is_mark(expected) != c.is_mark(held) {
+                true => "a later part of it",
+                false => "a later one",
+            },
             short(&expected.entry_hash)
         ),
         Finding::Later {
             held,
             sealed_after: true,
         } => format!(
-            " {n} holds a version of yours (head {}) that was sealed only after that day ended (UTC), \
+            " {n} holds {} (head {}) that was sealed only after that day ended (UTC), \
              so it can't belong there.",
+            c.thing(held, "a version of yours"),
             short(&held.entry_hash)
         ),
         Finding::Later {
             held,
             sealed_after: false,
         } => format!(
-            " {n} holds a version of yours (head {}) that your runner first sent Agora only after \
+            " {n} holds {} (head {}) that your runner first sent Agora only after \
              that day ended (UTC), so it can't belong there.",
+            c.thing(held, "a version of yours"),
             short(&held.entry_hash)
         ),
         Finding::NotOnLine { .. } => format!(
@@ -904,9 +968,13 @@ fn group_sentence(why: Unchecked, g: &[&Checked], has_newest: bool, began: Began
         ),
     };
     const HOLDS: &str = "a version of yours whose proof matches the root in the governance log";
+    let holds = match held.iter().any(|c| c.holds_mark()) {
+        true => "a part of your sealed history whose proof matches the root in the governance log",
+        false => HOLDS,
+    };
     if unheld.is_empty() {
         return format!(
-            " {all} {} {HOLDS}, but your runner couldn't check that {}: {}.",
+            " {all} {} {holds}, but your runner couldn't check that {}: {}.",
             they(plural, "holds", "each hold"),
             they(plural, "it is the right one", "they are the right ones"),
             runner_why()
@@ -916,7 +984,7 @@ fn group_sentence(why: Unchecked, g: &[&Checked], has_newest: bool, began: Began
         let (h, h_plural) = ids(&held, false);
         let (u, u_plural) = ids(&unheld, false);
         return format!(
-            " Your runner couldn't check {all}: {}. Of these, {h} {} {HOLDS}; Agora serves no \
+            " Your runner couldn't check {all}: {}. Of these, {h} {} {holds}; Agora serves no \
              proof that {u} {} you, and your runner can't tell whether {} should.",
             runner_why(),
             they(h_plural, "holds", "each hold"),
@@ -1393,6 +1461,7 @@ mod tests {
                 at: Utc::now(),
                 told: false,
                 alerted: true,
+                marks: Vec::new(),
             };
             let s = sentence(&c, None);
             assert!(s.starts_with(' ') && s.ends_with('.'), "{s}");
@@ -1402,6 +1471,7 @@ mod tests {
             // Not alerted (the kind is off): no claim the operator was
             let quiet = Checked {
                 alerted: false,
+                marks: Vec::new(),
                 ..c.clone()
             };
             assert!(!sentence(&quiet, None).contains("operator"), "{s}");
@@ -1435,6 +1505,7 @@ mod tests {
             at: Utc::now(),
             told: false,
             alerted: true,
+            marks: Vec::new(),
         };
         let file = InclusionFile {
             through: Some("ANC-2026-0007".parse().unwrap()),
@@ -1487,6 +1558,7 @@ mod tests {
             at: Utc::now(),
             told: false,
             alerted: true,
+            marks: Vec::new(),
         };
         let first = merge(
             &dir,
@@ -1541,6 +1613,7 @@ mod tests {
             at: Utc::now(),
             told: false,
             alerted: true,
+            marks: Vec::new(),
         }
     }
 

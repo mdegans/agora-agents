@@ -40,6 +40,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use agora_agentkit::client::ActWaits;
 use agora_agentkit::ids::AgentId;
 use agora_agentkit::state::outbox::{AgoraOutbox, Damage, Drained, Healing};
 use agora_agentkit::state::storage::AgentSeal;
@@ -623,6 +624,39 @@ impl Drainer {
                 uploaded = report.uploaded,
                 waiting = report.waiting,
                 "sealed versions uploaded"
+            );
+        }
+        // An erase, or a version brought back, that Agora doesn't take yet: it
+        // and everything after it stay here, and the next drain tries again
+        if let Some((seq, why)) = report.waits {
+            tracing::warn!(
+                event_type = "sealed_state_act_waits",
+                agent_id = %id,
+                seq,
+                why = ?why,
+                waiting = report.waiting,
+                "sealed uploads wait at an operator's act that Agora doesn't take yet"
+            );
+            self.alerts.notify(
+                Alert::new(
+                    AlertKind::SealedStateUploadFailing,
+                    format!("{name}: sealed uploads wait at an operator's act"),
+                )
+                .agent(name, id)
+                .detail("version", seq)
+                .detail("waiting", report.waiting)
+                .detail(
+                    "why",
+                    match why {
+                        ActWaits::NotTaken => {
+                            "Agora doesn't take erased or brought-back versions yet; nothing to do here"
+                        }
+                        ActWaits::NotAuthorised => {
+                            "the key that signed the act isn't one of the operator's in effect: it \
+                             has to be signed again with one that is"
+                        }
+                    },
+                ),
             );
         }
         let hold = match report.status {

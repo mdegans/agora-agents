@@ -212,6 +212,10 @@ pub enum AlertKind {
     /// missing or damaged: those versions can't be opened here. One alert
     /// a run.
     SealedStateBlobsMissing,
+    /// Agents whose operator's erase was cut short: a tombstone to write
+    /// again on the line that goes on, or sealed files of an erased version
+    /// still here. One alert a run.
+    SealedStateEraseUnfinished,
     /// Agora reported sealed blobs of uploading agents missing or damaged
     /// at rest that this runner can't send again (not here, or not hashing
     /// to their names here): those versions can't be opened from Agora.
@@ -268,7 +272,7 @@ pub enum AlertKind {
 
 impl AlertKind {
     /// Every configurable kind: the default for `[alerts] events`.
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 44] = [
         Self::GovernanceLogRefused,
         Self::ConstitutionRefused,
         Self::ModelReviewNoAnswer,
@@ -301,6 +305,7 @@ impl AlertKind {
         Self::SealedStateUntrustedKey,
         Self::SealedStateUnchainedAgents,
         Self::SealedStateBlobsMissing,
+        Self::SealedStateEraseUnfinished,
         Self::SealedStateAgoraBlobsUnhealable,
         Self::SealedStateRosterStale,
         Self::MemoryIdKeyRefused,
@@ -362,6 +367,7 @@ impl AlertKind {
             Self::SealedStateUntrustedKey => "sealed_state_untrusted_key",
             Self::SealedStateUnchainedAgents => "sealed_state_unchained_agents",
             Self::SealedStateBlobsMissing => "sealed_state_unopenable",
+            Self::SealedStateEraseUnfinished => "sealed_state_erase_unfinished",
             Self::SealedStateAgoraBlobsUnhealable => "sealed_state_agora_blobs_unhealable",
             Self::SealedStateRosterStale => "sealed_roster_stale",
             Self::MemoryIdKeyRefused => "memory_id_key_refused",
@@ -618,6 +624,16 @@ impl AlertKind {
                  they don't run until repaired and chained; the record names \
                  each one's class and remedy, and the next `sealed-enroll` \
                  that chains one takes it off."
+            }
+            Self::SealedStateEraseUnfinished => {
+                "At their full check, agents were found with an erase that was \
+                 cut short. They run, and read those versions as erased. A \
+                 tombstone to write again: a rebase or resume was cut before it \
+                 wrote it on the line that goes on, and Agora may still have the \
+                 content; `agora-seed sealed-accept --agent <id> --rebase --note \
+                 \"…\"` finishes it (for a chain kept only here, `--keep`). \
+                 Sealed files still here: the erase stopped before it deleted \
+                 them; run the erase again."
             }
             Self::SealedStateBlobsMissing => {
                 "At their full check (every 7 to 14 days), chained agents were \

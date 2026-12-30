@@ -2996,6 +2996,8 @@ struct StartFound {
     /// Full verifications made, kept in the roster.
     vouches: Vec<(AgentId, sealed::roster::Vouch)>,
     unopenable: Vec<(AgentId, String, sealed::check::Unopenable)>,
+    /// Erases cut short, for one alert.
+    unfinished: Vec<(AgentId, String, sealed::check::Unfinished)>,
     /// The agents held, with their hold and its alert, sent at
     /// [`StartFound::settle`].
     held: Vec<(AgentId, String, sealed::check::Hold, alerts::Alert)>,
@@ -3073,6 +3075,9 @@ impl StartFound {
                     tell(run, id, hold, done.sent());
                 }
             }
+        }
+        if let Some(alert) = sealed::check::unfinished_summary(&self.unfinished) {
+            ctx.alerts.notify(alert);
         }
         if let Some(alert) = sealed::check::unopenable_summary(&self.unopenable) {
             // Awaited, and each agent told what came of it
@@ -3206,6 +3211,17 @@ async fn check_agent(
         (outcome, checked) = check(&again, sizes).await;
     }
     found.vouches.extend(checked.vouch.map(|v| (id, v)));
+    if let Some(u) = checked.unfinished {
+        tracing::error!(
+            event_type = "sealed_state_erase_unfinished",
+            agent = %name,
+            agent_id = %id,
+            owed = u.owed,
+            left = u.left,
+            "an erase of the agent's saved history was cut short"
+        );
+        found.unfinished.push((id, name.clone(), u));
+    }
     if let Some(u) = checked.unopenable {
         tracing::warn!(
             event_type = "sealed_state_unopenable",
@@ -5918,6 +5934,7 @@ mod tests {
                 at: chrono::Utc::now(),
                 told: false,
                 alerted: true,
+                marks: Vec::new(),
             }],
         };
         file.save(&dir).unwrap();

@@ -64,8 +64,9 @@ use std::path::{Path, PathBuf};
 use agora_agentkit::enums::StateEntryKind;
 use agora_agentkit::govlog::Sha256Hex;
 use agora_agentkit::ids::AgentId;
-use agora_agentkit::reactor::seed::memory::{BroughtBack, OperatorReason, Tombstone};
+use agora_agentkit::reactor::seed::memory::{BroughtBack, OperatorReason, SameAsBefore, Tombstone};
 use agora_agentkit::state::SignedStateEntry;
+use agora_agentkit::state::acts::{ActError, SealedStateAct};
 use agora_agentkit::state::storage::{AgentSeal, OutboxItem, plaintext_hash};
 use agora_agentkit::state::verify::{HeadRef, TrustedKeys, verify_chain};
 use agora_agentkit::state::versions::Versions;
@@ -205,10 +206,10 @@ pub struct Version {
     pub erased: Option<Tombstone>,
     /// Set when its operator brought it back from an earlier version.
     pub brought_back: Option<BroughtBack>,
-    /// When it was last stored again, if the version its own entry was a
-    /// difference against has been erased since: what it holds can no longer
-    /// be compared with what was first sealed.
-    pub stored_again: Option<DateTime<Utc>>,
+    /// The number of the entry it is read from, where that isn't its own:
+    /// it was stored again there, and what its own was a difference against
+    /// has been erased since.
+    pub stored_again: Option<u64>,
 }
 
 /// An entry that is no version but a mark about one
@@ -377,13 +378,17 @@ struct Opened {
     memory: Option<Zeroizing<String>>,
     /// For a version brought back: why.
     why_back: Option<OperatorReason>,
+    /// And whether it is the version it came from, once that is known.
+    same: Option<SameAsBefore>,
+    /// The entry it was read from, where that isn't its own.
+    stored_again: Option<u64>,
 }
 
 /// What a version is besides its state, read from its line.
 #[derive(Default)]
 struct About {
     brought_back: Option<BroughtBack>,
-    stored_again: Option<DateTime<Utc>>,
+    stored_again: Option<u64>,
 }
 
 /// What [`resolve`] opened and read, kept for the next call: sealed
@@ -396,8 +401,8 @@ struct About {
 #[derive(Default)]
 pub struct HistoryCache {
     sealed: HashMap<Sha256Hex, Opened>,
-    /// The operator's reasons that opened, by their tombstones' hashes.
-    reasons: HashMap<Sha256Hex, OperatorReason>,
+    /// What the tombstones that opened hold, by their hashes.
+    acts: HashMap<Sha256Hex, Result<SealedStateAct, ActError>>,
     files: HashMap<(PathBuf, u64, std::time::SystemTime), Opened>,
     /// Agora's chain, asked once a session.
     chain: ChainCache,
@@ -875,6 +880,7 @@ async fn sealed(
     );
     let mut opener = Opener::new(seals, api, &k);
     opener.failed = std::mem::take(&mut cache.failed);
+    opener.erased_aside = erased_aside.keys().copied().collect();
     let mut ctx = Ctx {
         b,
         opener: &mut opener,
@@ -1112,16 +1118,18 @@ impl Ctx<'_, '_, '_> {
         let hash = entry.entry_hash();
         let recorded = self.recorded.get(&hash).copied();
         // What the entry itself says of a version brought back, in the clear
-        let back = |reason: OperatorReason| {
+        let back = |reason: OperatorReason, same: SameAsBefore| {
             let from = versions.get(&entry.entry.target?)?.head;
             Some(BroughtBack {
                 from: from.seq,
                 from_head: from.entry_hash,
                 on: DateTime::from_timestamp_micros(entry.entry.created_at)?,
                 reason,
+                same,
             })
         };
         let not_read = |why: &str| OperatorReason::Unread { why: why.into() };
+        let not_checked = |why: &str| SameAsBefore::Unchecked { why: why.into() };
         // Before the cache: it may have opened earlier in the session
         let tombstone = match versions.get(&hash).and_then(|v| v.erased_by) {
             Some(t) => line.iter().find(|e| e.entry_hash() == t.entry_hash),
@@ -1129,49 +1137,46 @@ impl Ctx<'_, '_, '_> {
         };
         if let Some(t) = tombstone {
             self.cache.sealed.remove(&hash);
+            let act = self.act_of(t).await;
             let tombstone = Tombstone {
                 version: entry.entry.seq,
                 on: DateTime::from_timestamp_micros(t.entry.created_at).unwrap_or_default(),
                 chars: super::sizes::SizeLog::load(self.agent_dir)
                     .latest_among(&[hash])
                     .map(|r| r.sizes.memory_chars),
-                reason: self.reason_of(t).await,
+                act: act
+                    .as_ref()
+                    .ok()
+                    .and_then(|a| a.as_ref().ok())
+                    .map(|a| Box::new(a.signed().clone())),
+                reason: match &act {
+                    Ok(act) => super::acts::reason(act, self.opener.site().as_ref()),
+                    Err(unopened) => unopened.clone(),
+                },
             };
-            let back = back(not_read(super::acts::REASON_ERASED));
+            let back = back(
+                not_read(super::acts::REASON_ERASED),
+                not_checked(super::acts::THIS_ERASED),
+            );
             self.b.add_erased(source, at, recorded, tombstone, back);
             return;
         }
-        // Stored again, and its first copy's base gone: nothing left to
-        // compare it with
-        let first_base = entry.entry.blob.as_ref().and_then(|b| b.encoding.base());
-        let stored_again = versions
-            .copy_of(&hash)
-            .filter(|c| c.entry.entry_hash != hash)
-            .filter(|_| first_base.is_some_and(|b| versions.is_erased(&b)))
-            .and_then(|c| line.iter().find(|e| e.entry_hash() == c.entry.entry_hash))
-            .and_then(|e| DateTime::from_timestamp_micros(e.entry.created_at));
         let opened = match self.cache.sealed.get(&hash) {
             Some(opened) => Ok(opened.clone()),
-            None => Self::by_deadline(
-                self.deadline,
-                self.opener.open(line, versions, &entry.entry),
-            )
-            .await
-            .map(|value| Opened {
-                state_hash: plaintext_hash(&value.state),
-                memory: memory_of(entry.entry.kind, &value.state),
-                why_back: value.brought_back.map(super::acts::reason_with),
-            }),
+            None => self.open_new(line, versions, entry).await,
         };
         match opened {
             Ok(opened) => {
-                self.cache
-                    .sealed
-                    .entry(hash)
-                    .or_insert_with(|| opened.clone());
+                let same = match &opened.same {
+                    Some(same) => same.clone(),
+                    None if entry.entry.target.is_some_and(|t| versions.is_erased(&t)) => {
+                        not_checked(super::acts::SOURCE_ERASED)
+                    }
+                    None => not_checked(super::acts::SOURCE_UNOPENED),
+                };
                 let about = About {
-                    brought_back: opened.why_back.clone().and_then(back),
-                    stored_again,
+                    brought_back: opened.why_back.clone().and_then(|why| back(why, same)),
+                    stored_again: opened.stored_again,
                 };
                 self.b.add(source, at, opened, about);
             }
@@ -1181,24 +1186,73 @@ impl Ctx<'_, '_, '_> {
                 recorded,
                 format!("couldn't be opened just now: {e:#}"),
                 About {
-                    brought_back: back(not_read(super::acts::REASON_UNOPENED)),
-                    stored_again,
+                    brought_back: back(
+                        not_read(super::acts::REASON_UNOPENED),
+                        not_checked(super::acts::THIS_UNOPENED),
+                    ),
+                    stored_again: None,
                 },
             ),
         }
     }
 
-    /// Why a version was erased, from its tombstone's content.
-    async fn reason_of(&mut self, tombstone: &SignedStateEntry) -> OperatorReason {
+    /// Open a version not in the cache, and keep it there: a version brought
+    /// back whose earlier one couldn't be opened is kept only for this call,
+    /// so it is compared the next time.
+    async fn open_new(
+        &mut self,
+        line: &[SignedStateEntry],
+        versions: &Versions,
+        entry: &SignedStateEntry,
+    ) -> anyhow::Result<Opened> {
+        let value = Self::by_deadline(
+            self.deadline,
+            self.opener.open(line, versions, &entry.entry),
+        )
+        .await?;
+        let same = match &value.brought_back {
+            None => None,
+            Some(_) => {
+                let compare =
+                    self.opener
+                        .same_as_before(line, versions, &entry.entry, &value.state);
+                Self::by_deadline(self.deadline, async { Ok(compare.await) })
+                    .await
+                    .ok()
+                    .filter(|s| !matches!(s, SameAsBefore::Unchecked { .. }))
+            }
+        };
+        let opened = Opened {
+            state_hash: plaintext_hash(&value.state),
+            memory: memory_of(entry.entry.kind, &value.state),
+            why_back: value
+                .brought_back
+                .map(|act| super::acts::reason(&act, self.opener.site().as_ref())),
+            same,
+            stored_again: value.stored_again.map(|e| e.seq),
+        };
+        let known =
+            opened.same.is_some() || entry.entry.target.is_none_or(|t| versions.is_erased(&t));
+        if known {
+            self.cache.sealed.insert(entry.entry_hash(), opened.clone());
+        }
+        Ok(opened)
+    }
+
+    /// What a tombstone holds; `Err` with what the agent is told where that
+    /// couldn't be opened.
+    async fn act_of(
+        &mut self,
+        tombstone: &SignedStateEntry,
+    ) -> Result<Result<SealedStateAct, ActError>, OperatorReason> {
         let hash = tombstone.entry_hash();
-        if let Some(reason) = self.cache.reasons.get(&hash) {
-            return reason.clone();
+        if let Some(act) = self.cache.acts.get(&hash) {
+            return Ok(act.clone());
         }
         match Self::by_deadline(self.deadline, self.opener.act(&tombstone.entry)).await {
             Ok(act) => {
-                let reason = super::acts::reason(act);
-                self.cache.reasons.insert(hash, reason.clone());
-                reason
+                self.cache.acts.insert(hash, act.clone());
+                Ok(act)
             }
             Err(e) => {
                 let error = format!("{e:#}");
@@ -1207,9 +1261,9 @@ impl Ctx<'_, '_, '_> {
                     agent_id = %tombstone.entry.agent_id,
                     seq = tombstone.entry.seq,
                     error = %error,
-                    "the operator's reason for erasing a version couldn't be opened"
+                    "the reason given for erasing a version couldn't be opened"
                 );
-                super::acts::unopened(&error)
+                Err(super::acts::unopened(&error))
             }
         }
     }
@@ -1285,6 +1339,8 @@ fn local_files(agent_dir: &Path, mut cache: Files) -> (anyhow::Result<Vec<Found>
                         state_hash: plaintext_hash(&state),
                         memory: memory_of(StateEntryKind::Snapshot, &state),
                         why_back: None,
+                        same: None,
+                        stored_again: None,
                     };
                     if let Some(k) = key {
                         kept.insert(k, opened.clone());

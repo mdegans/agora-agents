@@ -871,42 +871,6 @@ impl AnchorsSaid {
     }
 }
 
-/// The verdict line for an intact chain: the verdict, the snapshots since
-/// the earliest one's date, a pre-loss copy apart, what the anchor check
-/// found and the anchors in the verified log it hasn't judged, with why
-/// ([`AnchorsSaid::text`]) and, when every one is judged, the head is
-/// newer than the version the newest anchor holds and the runner does the
-/// anchor work for the agent (`checks_later`), that it isn't anchored yet;
-/// the head marker, and the state's sizes (counts only) against the
-/// earlier version's, dated. `began`: the day the chain began, from
-/// `sealed/chain_began.json` ([`super::enroll::chain_began`]), when it is
-/// on record: the versions dated before it were sealed together then.
-#[allow(clippy::too_many_arguments)]
-pub fn verdict_line(
-    line: &[SignedStateEntry],
-    head: &HeadRef,
-    sizes: Sizes,
-    previous: Option<Previous>,
-    server: Server,
-    anchors: &AnchorsSaid,
-    checks_later: bool,
-    began: Option<chrono::NaiveDate>,
-) -> String {
-    verdict_of(
-        &LineSummary::of(line),
-        head,
-        sizes,
-        previous,
-        server,
-        anchors,
-        checks_later,
-        began,
-        line.iter()
-            .rposition(|e| !super::acts::is_mark(e.entry.kind))
-            .and_then(|at| back_of(line, at)),
-    )
-}
-
 /// Whether `line`'s entry `at` was brought back, and from which version.
 fn back_of(line: &[SignedStateEntry], at: usize) -> Option<Back> {
     let from = line[at].entry.target?;
@@ -934,10 +898,7 @@ impl Back {
             Self::Version(n) => format!("version {n}"),
             Self::Earlier => "an earlier version".into(),
         };
-        format!(
-            " Your operator brought it back from {from}; the `memory` tool's `log` says when and \
-             why."
-        )
+        format!(" It was brought back from {from}; the `memory` tool's `log` says when and why.")
     }
 }
 
@@ -946,9 +907,7 @@ impl Back {
 fn erased_clause(n: usize) -> String {
     match n {
         0 => String::new(),
-        n => format!(
-            ", {n} of them erased by your operator (the `memory` tool's `log` says when and why)"
-        ),
+        n => format!(", {n} of them erased (the `memory` tool's `log` says when and why)"),
     }
 }
 
@@ -1063,7 +1022,16 @@ impl LineSummary {
     }
 }
 
-/// [`verdict_line`], over a [`LineSummary`].
+/// The verdict line for an intact chain: the verdict, the snapshots since
+/// the earliest one's date, a pre-loss copy apart, what the anchor check
+/// found and the anchors in the verified log it hasn't judged, with why
+/// ([`AnchorsSaid::text`]) and, when every one is judged, the head is
+/// newer than the version the newest anchor holds and the runner does the
+/// anchor work for the agent (`checks_later`), that it isn't anchored yet;
+/// the head marker, and the state's sizes (counts only) against the
+/// earlier version's, dated. `began`: the day the chain began, from
+/// `sealed/chain_began.json` ([`super::enroll::chain_began`]), when it is
+/// on record: the versions dated before it were sealed together then.
 #[allow(clippy::too_many_arguments)]
 fn verdict_of(
     line: &LineSummary,
@@ -1259,8 +1227,12 @@ fn verdict_of(
         .map(|(anc, d)| {
             // Named: an earlier anchors' sentence may stand between
             // (review of round 13: "that anchor" read as one of them)
+            let one = match newest.is_some_and(super::inclusion::Checked::holds_mark) {
+                true => "what",
+                false => "the one",
+            };
             format!(
-                " The version this session starts from, dated {d}, is newer than the one {anc} \
+                " The version this session starts from, dated {d}, is newer than {one} {anc} \
                  holds. Each daily anchor should hold the latest version Agora had received \
                  from you by the end of that day (UTC); your runner checks each new anchor after it is \
                  written, and a later session's verdict says what it found."
@@ -1514,6 +1486,8 @@ pub struct Found {
     /// Sealed versions that can't be opened here ([`Unopenable`]), as
     /// this check or the vouch it relied on found.
     pub unopenable: Option<Unopenable>,
+    /// An erase cut short ([`Unfinished`]); only a full check looks.
+    pub unfinished: Option<Unfinished>,
 }
 
 /// [`check_with`], given the roster's last full verification of the agent
@@ -1976,7 +1950,11 @@ async fn check_chain(
         if upload == Upload::Never {
             found.vouch = vouch_of(&seal, &line, found.unopenable).await;
         }
-        let summary = LineSummary::of(&line);
+        let unfinished = unfinished(&seal, &line).await;
+        let mut summary = LineSummary::of(&line);
+        // Read as erased, so counted as that
+        summary.erased += unfinished.owed;
+        found.unfinished = (unfinished != Unfinished::default()).then_some(unfinished);
         (line, entries, fetched, summary)
     };
 
@@ -2141,8 +2119,8 @@ async fn check_chain(
     }
     let Some(signing) = keys.signing(id) else {
         let (said, told) = anchors_said(agent_dir, id, start, NotJudged::NoKey, None).await;
-        seat.push(verdict_line(
-            &line,
+        seat.push(verdict_of(
+            &summary,
             &from,
             sizes,
             previous,
@@ -2150,6 +2128,7 @@ async fn check_chain(
             &said,
             false,
             chain_began_day(agent_dir),
+            back_of(&line, at),
         ));
         seat.extend(drop_lines);
         return Outcome::Run {
@@ -2279,8 +2258,8 @@ async fn check_chain(
     };
     let api = (server_said != Server::Unchecked).then_some(server);
     let (said, told) = anchors_said(agent_dir, id, start, why, api).await;
-    seat.push(verdict_line(
-        &line,
+    seat.push(verdict_of(
+        &summary,
         &from,
         sizes,
         previous,
@@ -2288,6 +2267,7 @@ async fn check_chain(
         &said,
         checks_later,
         chain_began_day(agent_dir),
+        back_of(&line, at),
     ));
     seat.extend(found.unopenable.map(|u| u.line(Checked::Full)));
     seat.extend(drop_lines);
@@ -2359,8 +2339,8 @@ impl Unopenable {
         };
         let reasons = match self.reasons {
             0 => String::new(),
-            1 => "your operator's reason for erasing 1 version".into(),
-            n => format!("your operator's reasons for erasing {n} versions"),
+            1 => "the reason given for erasing 1 version".into(),
+            n => format!("the reasons given for erasing {n} versions"),
         };
         if self.versions == 0 {
             format!(
@@ -2389,6 +2369,91 @@ impl Unopenable {
             )
         }
     }
+}
+
+/// An erase or a rebase that was cut short, as a full check finds it: the
+/// agent runs, and reads those versions as erased; the operator is alerted
+/// once a run, and has to finish it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unfinished {
+    /// Versions the line holds again with no tombstone, one held here off it
+    /// (agentkit's `owed_tombstones`): `sealed-accept --rebase` writes it
+    /// again. Agora may still have their content.
+    pub owed: usize,
+    /// Sealed files of erased versions that are still here.
+    pub left: usize,
+}
+
+/// What is [`Unfinished`] of the erases in `line`. Reads only names and
+/// entries, and nothing more than the set-aside ones where no version was
+/// ever erased.
+async fn unfinished(seal: &AgentSeal, line: &[SignedStateEntry]) -> Unfinished {
+    let left = Versions::of(line)
+        .erased_blobs()
+        .into_iter()
+        .filter(|sha| std::fs::exists(seal.dir().join("blobs").join(sha.to_hex())).unwrap_or(false))
+        .count();
+    let aside = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let erased_aside =
+        ["outbox", "sent"]
+            .iter()
+            .any(|sub| match std::fs::read_dir(seal.dir().join(sub)) {
+                Ok(files) => files.flatten().any(|f| {
+                    f.path()
+                        .extension()
+                        .is_some_and(|x| x == "displaced" || x == "lost")
+                }),
+                Err(e) => !aside(&e),
+            });
+    let owed = match erased_aside {
+        false => 0,
+        true => match seal.owed_tombstones(line).await {
+            Ok(owed) => owed.len(),
+            Err(e) => {
+                tracing::error!(
+                    event_type = "sealed_state_owed_unread",
+                    agent_id = %seal.agent_id(),
+                    error = %e,
+                    "whether an erase is still owed to the agent's history couldn't be read"
+                );
+                0
+            }
+        },
+    };
+    Unfinished { owed, left }
+}
+
+/// The run's one alert for agents with an erase left [`Unfinished`].
+pub fn unfinished_summary(agents: &[(AgentId, String, Unfinished)]) -> Option<Alert> {
+    if agents.is_empty() {
+        return None;
+    }
+    let mut alert = Alert::new(
+        AlertKind::SealedStateEraseUnfinished,
+        format!("{} agent(s) have an erase that was cut short", agents.len()),
+    )
+    .count(agents.len())
+    .detail("agents", agents.len());
+    for (id, name, u) in agents.iter().take(SUMMARY_LIST) {
+        alert = alert.detail(
+            "agent",
+            format!(
+                "{name} ({id}): {} tombstone(s) to write again, {} sealed file(s) of erased \
+                 versions still here",
+                u.owed, u.left
+            ),
+        );
+    }
+    if agents.len() > SUMMARY_LIST {
+        alert = alert.detail(
+            "more",
+            format!(
+                "{} more; each is a sealed_state_erase_unfinished event in the run log",
+                agents.len() - SUMMARY_LIST
+            ),
+        );
+    }
+    Some(alert)
 }
 
 fn capital(s: &str) -> String {
@@ -2422,23 +2487,9 @@ async fn openable(
     // the keyframe it is a difference against
     let needed: std::collections::HashSet<Sha256Hex> = versions
         .iter()
-        .filter_map(|v| v.copy())
+        .filter_map(|v| versions.copy_of(&v.head.entry_hash))
         .flat_map(|c| std::iter::once(c.entry.entry_hash).chain(c.base))
         .collect();
-    // Only whether the files are there: an erase cut before it deleted them
-    let left: Vec<Sha256Hex> = versions
-        .erased_blobs()
-        .into_iter()
-        .filter(|sha| std::fs::exists(seal.dir().join("blobs").join(sha.to_hex())).unwrap_or(false))
-        .collect();
-    if !left.is_empty() {
-        tracing::error!(
-            event_type = "sealed_state_erased_still_here",
-            agent_id = %seal.agent_id(),
-            blobs = left.len(),
-            "the content of versions the operator erased is still here: the erase wasn't finished"
-        );
-    }
     let (mut missing, mut damaged, mut reasons) = (0, 0, 0);
     let mut bad: std::collections::HashSet<Sha256Hex> = Default::default();
     for e in line {
@@ -2488,7 +2539,7 @@ async fn openable(
         .collect();
     let cant: Vec<i64> = versions
         .iter()
-        .filter_map(|v| Some((v, v.copy()?)))
+        .filter_map(|v| Some((v, versions.copy_of(&v.head.entry_hash)?)))
         .filter(|(_, c)| !sent.contains(&c.entry.entry_hash))
         .filter(|(_, c)| {
             bad.contains(&c.entry.entry_hash) || c.base.is_some_and(|b| bad.contains(&b))
@@ -2499,7 +2550,7 @@ async fn openable(
     let erased_aside = versions
         .iter()
         .filter(|v| aside.contains_key(&v.head.entry_hash))
-        .filter_map(|v| v.copy())
+        .filter_map(|v| versions.copy_of(&v.head.entry_hash))
         .filter(|c| bad.contains(&c.entry.entry_hash))
         .count();
     if cant.is_empty() && reasons == 0 {
@@ -3268,6 +3319,34 @@ fn hold_kind(hold: Hold) -> (AlertKind, &'static str) {
     }
 }
 
+/// [`verdict_of`] a whole line.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn verdict_line(
+    line: &[SignedStateEntry],
+    head: &HeadRef,
+    sizes: Sizes,
+    previous: Option<Previous>,
+    server: Server,
+    anchors: &AnchorsSaid,
+    checks_later: bool,
+    began: Option<chrono::NaiveDate>,
+) -> String {
+    verdict_of(
+        &LineSummary::of(line),
+        head,
+        sizes,
+        previous,
+        server,
+        anchors,
+        checks_later,
+        began,
+        line.iter()
+            .rposition(|e| !super::acts::is_mark(e.entry.kind))
+            .and_then(|at| back_of(line, at)),
+    )
+}
+
 /// Every sentence this module can tell an agent, for the one table of
 /// agent-facing text ([`crate::sealed::text`]): add a new one here, or
 /// its banned-phrase test never sees it.
@@ -3877,6 +3956,7 @@ pub(crate) mod tests {
             at: chrono::Utc::now(),
             told: false,
             alerted: true,
+            marks: Vec::new(),
         };
         let file = InclusionFile {
             through: Some("ANC-2026-0003".parse().unwrap()),
@@ -4861,6 +4941,7 @@ pub(crate) mod tests {
                 at: chrono::Utc::now(),
                 told: false,
                 alerted: true,
+                marks: Vec::new(),
             },
             earlier: Vec::new(),
             more: 0,
@@ -5131,6 +5212,7 @@ pub(crate) mod tests {
             at: chrono::Utc::now(),
             told: false,
             alerted: true,
+            marks: Vec::new(),
         }];
         many.more = 2;
         let text = verdict_line(

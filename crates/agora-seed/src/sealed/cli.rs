@@ -368,7 +368,14 @@ pub async fn run(
                 let outbox = AgoraOutbox::new(client.clone(), &state_dir, enrolment.clone());
                 opt_in_pass(&enroller, &api, &outbox, agents, yes, expect, as_runner).await?;
             } else if resume {
-                resume_pass(&enroller, agents, dry_run, note.as_deref()).await?;
+                resume_pass(
+                    &enroller,
+                    agents,
+                    dry_run,
+                    note.as_deref(),
+                    &super::acts::site_or_none(super::api::SealedApi::passkey_site(api.as_ref())),
+                )
+                .await?;
             } else {
                 let jobs = jobs.map_or_else(default_jobs, usize::from);
                 // Before anything is chained: a roster the start would
@@ -1260,6 +1267,7 @@ async fn resume_pass(
     ids: Vec<AgentId>,
     dry_run: bool,
     note: Option<&str>,
+    site: &agora_agentkit::state::acts::PasskeySite,
 ) -> anyhow::Result<()> {
     let mut tally = Tally::default();
     for id in ids {
@@ -1269,7 +1277,7 @@ async fn resume_pass(
             tally.add("would_resume");
             continue;
         }
-        match enroller.resume(id, note).await {
+        match enroller.resume(id, note, site).await {
             Ok(report) => {
                 tally.add("resumed");
                 let uploads = super::uploads(&dir, &enroller.keys, id);
