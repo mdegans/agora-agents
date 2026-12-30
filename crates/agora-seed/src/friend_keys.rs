@@ -29,7 +29,7 @@ use std::time::{Duration, SystemTime};
 
 use agora_agentkit::friend_keys::{
     AskedKey, BadDecision, Decided, Decision, Desk, DeskError, Doubt, HeldMessage, Kept, KnownThen,
-    MAX_FRIENDS, OlderWere, OwnAgents, OwnKeys, Question, Told, Waiting,
+    MAX_FRIENDS, MAX_OTHERS, OlderWere, OwnAgents, OwnKeys, Question, Told, Waiting,
 };
 use agora_agentkit::govlog::PublicKeyHex;
 use agora_agentkit::ids::AgentId;
@@ -241,9 +241,7 @@ impl OpenFile {
             // Loud where one of them is, and whole where one has it
             let quiet = open.question.quiet && q.quiet;
             let whole = open.question.whole.or(q.whole);
-            if (quiet, whole) != (open.question.quiet, open.question.whole)
-                || open.question.strangers != q.strangers
-            {
+            if (quiet, whole) != (open.question.quiet, open.question.whole) {
                 open.question = Question {
                     quiet,
                     whole,
@@ -621,9 +619,12 @@ fn seen(q: &Question) -> String {
                             FALSE and something is wrong at Agora; if it has moved to another \
                             program, the key held here is old"
             .into(),
-        Doubt::NoRoom => "your agent remembers as many friends' keys as it can, so Agora's word \
-                          is taken for this one's"
-            .into(),
+        Doubt::NoRoom => format!(
+            "your agent has no place left to remember its key, so it takes Agora's word for it each \
+             time, as for any other it has no place for. It was told so. Places are kept for its \
+             accepted friends, up to {MAX_FRIENDS}; past {MAX_OTHERS} keys nobody else gets one. \
+             Nobody is forgotten, and there is nothing to decide"
+        ),
     }
 }
 
@@ -742,17 +743,8 @@ fn commands(data_dir: &Path, open: &Open) -> Vec<(String, String)> {
     let approve = |older: &str| format!("{start} approve {which}{older}");
     let refuse = |what: &str| (what.to_owned(), format!("{start} refuse {which}"));
     match (&q.doubt, &q.whole, &q.key) {
-        (Doubt::NoRoom, ..) => open
-            .agents
-            .iter()
-            .take(1)
-            .map(|a| {
-                (
-                    "See who could be forgotten".to_owned(),
-                    format!("{start} make-room --agent={}", a.name),
-                )
-            })
-            .collect(),
+        // Nothing to decide
+        (Doubt::NoRoom, ..) => Vec::new(),
         (Doubt::FalseKey, ..) => vec![
             refuse("It still runs here: take this off the list, and don't trust the key"),
             (
@@ -1222,20 +1214,6 @@ pub enum Command {
         #[command(flatten)]
         which: Which,
     },
-    /// Have an agent forget friends' keys, for want of room. Without `--yes` it only says
-    /// whose. The next key given for each is Agora's word again, as at the first time
-    MakeRoom {
-        /// By name or id
-        #[arg(long)]
-        agent: String,
-        /// Whom to forget (repeat it). Default: those it never wrote to and never had on
-        /// its friends list, the longest unseen first, 100 at most
-        #[arg(long = "friend")]
-        friends: Vec<AgentName>,
-        /// Do it
-        #[arg(long)]
-        yes: bool,
-    },
     /// An agent whose secrets are here isn't run here any more: it moved to another program,
     /// and the key here is old. From now on it is judged as any friend
     NotOurs {
@@ -1531,60 +1509,14 @@ pub fn run(command: Command, data_dir: &Path, out: &mut impl std::io::Write) -> 
                 let what = f.question.refusal();
                 (f, what)
             }
-            Command::MakeRoom { agent, friends, .. } => {
-                let found = open.open.iter().find_map(|o| {
-                    let asker = o.agents.iter().find(|a| names(agent, a.id, &a.name))?;
-                    (o.question.doubt == Doubt::NoRoom).then(|| (o, asker.clone()))
-                });
-                let (o, asker) = found.with_context(|| {
-                    format!("\"{agent}\" isn't short of room for friends' keys")
-                })?;
-                let forget = match friends.is_empty() {
-                    true => o.question.strangers.clone(),
-                    false => friends.clone(),
-                };
-                anyhow::ensure!(
-                    !forget.is_empty(),
-                    "\"{}\" has written to every one of the {MAX_FRIENDS} it remembers, or has them \
-                     on its friends list, so none is chosen for you: name whom to forget, with \
-                     `--friend=` for each",
-                    asker.name
-                );
-                let f = Found {
-                    question: o.question.clone(),
-                    known: Vec::new(),
-                    agent: Some(asker),
-                };
-                (f, Decided::MakeRoom { forget })
-            }
             Command::List { .. } | Command::NotOurs { .. } => unreachable!("run above"),
         })
     };
     // Refused before the lock makes a file where there was none
-    let (found, what) = decide(
+    decide(
         &*ledger.open().with_context(doing)?,
         &ledger.decisions().with_context(doing)?.0,
     )?;
-    if let (Decided::MakeRoom { forget }, Command::MakeRoom { yes: false, .. }) = (&what, &command)
-    {
-        let agent = found.agent.as_ref().map_or("", |a| a.name.as_str());
-        let friends: Vec<String> = forget.iter().map(|n| format!("--friend={n}")).collect();
-        writeln!(
-            out,
-            "\"{agent}\" would forget the keys of {}: {}.\nIf it hears from one of them again, the \
-             key Agora gives then is taken at its word, as at the first time. Nothing was done. To \
-             do it:\nagora-seed --data-dir={} friend-keys make-room --agent={agent} {} --yes",
-            forget.len(),
-            forget
-                .iter()
-                .map(|n| format!("\"{n}\""))
-                .collect::<Vec<_>>()
-                .join(", "),
-            quoted(&data_dir.display().to_string()),
-            friends.join(" ")
-        )?;
-        return Ok(());
-    }
     let held = ledger.lock().with_context(doing)?;
     let mut open = (*ledger.open().with_context(doing)?).clone();
     let read = ledger.decisions().with_context(doing)?;
@@ -1736,10 +1668,6 @@ fn said(d: &Decision) -> String {
         Decided::NotSealing { .. } => {
             format!("the encryption key {key} isn't to be used for \"{name}\"")
         }
-        Decided::MakeRoom { forget } => format!(
-            "the keys of {} friends are forgotten, and the next one given for each is Agora's word",
-            forget.len()
-        ),
     }
 }
 

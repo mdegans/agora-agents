@@ -36,7 +36,6 @@ fn question(friend: u16, k: u8, doubt: Doubt) -> Question {
             last_seen: Some(at("2026-12-28T00:00:00Z")),
         }),
         operator: None,
-        strangers: Vec::new(),
     }
 }
 
@@ -267,10 +266,6 @@ async fn every_printed_command_can_be_pasted() {
         whole(6, 16, Doubt::FalseKey),
         whole(7, 17, Doubt::RecordLost),
         Question {
-            strangers: vec![name("x-1"), name("--yes")],
-            ..whole(8, 18, Doubt::NoRoom)
-        },
-        Question {
             name: name("--all"),
             ..unlinked(9, 19)
         },
@@ -296,16 +291,7 @@ async fn every_printed_command_can_be_pasted() {
         // Each on a place of its own
         let place = Place::new("each");
         place.keep(100, std::slice::from_ref(&all[*n])).await;
-        let mut said = place.typed(&words).unwrap();
-        if words[0] == "make-room" {
-            assert!(said.contains("Nothing was done"), "{said}");
-            assert!(said.contains("\"x-1\", \"--yes\""), "{said}");
-            assert!(place.decisions(100).await.is_empty());
-            // What it prints is what does it
-            let again = said.lines().last().unwrap();
-            let words = again.split_whitespace().skip(3).map(str::to_owned);
-            said = place.typed(&words.collect::<Vec<_>>()).unwrap();
-        }
+        let said = place.typed(&words).unwrap();
         assert!(place.open().open.is_empty(), "{words:?}: {said}");
         let what = place.decisions(100).await.pop().map(|d| d.what);
         done.push((*n, what));
@@ -326,7 +312,6 @@ async fn every_printed_command_can_be_pasted() {
                 Decided::Sealing { .. } => "sealing",
                 Decided::NotTheirs { .. } => "refused",
                 Decided::NotSealing { .. } => "not-sealing",
-                Decided::MakeRoom { .. } => "room",
             };
             (*n, what)
         })
@@ -349,10 +334,9 @@ async fn every_printed_command_can_be_pasted() {
             (6, "theirs"),
             (6, "not-theirs"),
             (6, "refused"),
-            (7, "room"),
-            (8, "theirs"),
-            (8, "not-theirs"),
-            (8, "refused"),
+            (7, "theirs"),
+            (7, "not-theirs"),
+            (7, "refused"),
         ]
     );
 }
@@ -374,7 +358,14 @@ async fn a_real_decision_is_taken_by_a_session() {
     };
     let mut keys = FriendKeys::default();
     let now = Utc::now() - TimeDelta::hours(1);
-    keys.meet(&name("friend-1"), id(1), &served, now).unwrap();
+    keys.meet(
+        &name("friend-1"),
+        id(1),
+        &served,
+        agora_agentkit::friend_keys::Place::Other,
+        now,
+    )
+    .unwrap();
     // Another account took the name; the known one goes by another
     let taker = Question {
         friend: id(9),
@@ -716,29 +707,21 @@ async fn an_agent_that_moved_is_no_longer_ours() {
     assert_eq!(ours(), (true, Some(agent)));
 }
 
-/// Without strangers nobody is chosen, and a friend goes only if it is named
+/// That there is no place left is said, once, with nothing to decide
 #[tokio::test]
-async fn nobody_is_forgotten_unasked() {
+async fn no_place_left_is_a_notice() {
     let place = Place::new("room");
-    place.keep(100, &[question(8, 18, Doubt::NoRoom)]).await;
-    let none = place
-        .run("make-room --agent=agent-100 --yes")
-        .unwrap_err()
-        .to_string();
-    assert!(none.contains("none is chosen for you"), "{none}");
-    let shown = place
-        .run("make-room --agent=agent-100 --friend=bea")
-        .unwrap();
-    assert!(shown.contains("\"bea\"") && shown.contains("Nothing was done"));
-    assert!(place.decisions(100).await.is_empty());
-    place
-        .run("make-room --agent=agent-100 --friend=bea --yes")
-        .unwrap();
-    let forget = vec![name("bea")];
-    assert_eq!(
-        place.decisions(100).await[0].what,
-        Decided::MakeRoom { forget }
-    );
+    let q = question(8, 18, Doubt::NoRoom);
+    place.keep(100, std::slice::from_ref(&q)).await;
+    place.keep(100, &[q]).await;
+    let mails = place.mailed();
+    assert_eq!(mails.len(), 1);
+    let mail = mails[0].replace('\n', " ");
+    for text in [&mail, &place.run("list").unwrap()] {
+        assert!(text.contains("there is nothing to decide"), "{text}");
+        assert!(printed(text).is_empty(), "{text}");
+    }
+    assert!(place.run("make-room --agent=agent-100").is_err());
 }
 
 /// Several friends are one mail, those that Agora certainly gives a false key for first;
