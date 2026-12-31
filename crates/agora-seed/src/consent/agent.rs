@@ -2481,6 +2481,16 @@ where
                 "sealed-state notice not set aside after the save; it is shown again"
             );
         }
+        if self.sealed_notice
+            && let Err(e) = crate::sealed::memory::told::shown(&self.agent_dir())
+        {
+            tracing::warn!(
+                agent_id = %self.inner.id(),
+                error = %e,
+                "what the operator did to the saved history not set aside after the save; it is \
+                 told again"
+            );
+        }
         if !self.sealed_anchors_told.is_empty()
             && let Err(e) = crate::sealed::inclusion::mark_told(
                 &self.agent_dir(),

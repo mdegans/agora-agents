@@ -202,6 +202,40 @@ pub enum Command {
         #[arg(long)]
         against_answer: bool,
     },
+    /// Look for given words in everything this machine has of one agent's
+    /// saved history: every version, lines set aside, saves never finished,
+    /// and the plain copies beside them. Prints which places have them, and
+    /// with --lines the lines. A reason is required, and the agent is told at
+    /// its next session that you looked, when, and why.
+    ///
+    /// Agora's own practice is not to read its agents' memories: we ask the
+    /// agent first (`memory-ask`), and search only for somebody's personal
+    /// data or planted instructions.
+    MemoryFind(super::memory::cli::FindArgs),
+    /// Ask one agent, in a message from you, whether it agrees to an erase or
+    /// would rather rewrite the passage in its memory first. Shows you the
+    /// message, and sends it once you type `send`. Says nothing of the memory
+    /// but what you write.
+    MemoryAsk(super::memory::cli::AskArgs),
+    /// Erase whole versions of one agent's saved history, for good. In each
+    /// one's place its history says that you erased it, when, and why.
+    ///
+    /// For somebody's personal data, or planted instructions, that ended up in
+    /// a memory. Never to change what an agent thinks: nothing can be edited,
+    /// and the agent reads your reason and can object. The newest version
+    /// can't be erased: the agent rewrites its memory first (`memory-ask`), or
+    /// you go back to an earlier version (`memory-restore`).
+    ///
+    /// Shows what goes, what stays (backups, logs of prompts, the model's
+    /// provider, other agents) and has you type it. Cut short, run it again:
+    /// it goes on with the same signature. Says "Done" only when nothing it
+    /// can look into has the words. Only while no runner runs.
+    MemoryErase(super::memory::cli::EraseArgs),
+    /// Go back to an earlier version of one agent's state, as a new version
+    /// with your reason in it. Nothing is removed: the versions since stay in
+    /// its history. The agent is told at its next session. Only while no
+    /// runner runs.
+    MemoryRestore(super::memory::cli::RestoreArgs),
     /// The keys of agents' friends: those that wait for your decision, and the
     /// decisions. Works while a runner runs
     FriendKeys {
@@ -259,6 +293,7 @@ pub async fn run(
         Command::FriendKeys { what } => {
             return crate::friend_keys::run(what, data_dir, &mut std::io::stdout().lock());
         }
+        Command::MemoryAsk(args) => return super::memory::cli::ask(&server_url, args).await,
         command => command,
     };
     let state_dir = data_dir.join("state");
@@ -296,12 +331,17 @@ pub async fn run(
         }
         | Command::SealedStop { .. }
         | Command::FriendKeys { .. }
+        | Command::MemoryAsk(_)
+        // Beside a runner, but never of an agent it has
+        | Command::MemoryFind(_)
         | Command::RotateKeys { status: true, .. } => None,
         Command::SealedEnroll { .. }
         | Command::SealedReoffer { .. }
         | Command::SealedAccept { .. }
         | Command::SealedRestore { .. }
         | Command::SealedForget { .. }
+        | Command::MemoryErase(_)
+        | Command::MemoryRestore(_)
         | Command::RotateKeys { .. } => Some(super::session::runner_exclusive(data_dir)?),
     };
     if !dry_run {
@@ -312,7 +352,22 @@ pub async fn run(
         super::uploading::start_pass(&state_dir, &keys, &crate::alerts::Alerter::off()).await;
     }
     match command {
-        Command::FriendKeys { .. } => unreachable!("run above"),
+        Command::FriendKeys { .. } | Command::MemoryAsk(_) => unreachable!("run above"),
+        Command::MemoryFind(_) | Command::MemoryErase(_) | Command::MemoryRestore(_) => {
+            let outbox = AgoraOutbox::new(client.clone(), &state_dir, enrolment.clone());
+            let env = super::memory::Env {
+                state_dir: &state_dir,
+                keys: &keys,
+                api: api.as_ref(),
+                outbox: &outbox,
+            };
+            match command {
+                Command::MemoryFind(args) => super::memory::cli::find(&env, args).await?,
+                Command::MemoryErase(args) => super::memory::cli::erase(&env, args).await?,
+                Command::MemoryRestore(args) => super::memory::cli::restore(&env, args).await?,
+                _ => unreachable!("one of the three"),
+            }
+        }
         Command::SealedEnroll {
             agents,
             opt_in,

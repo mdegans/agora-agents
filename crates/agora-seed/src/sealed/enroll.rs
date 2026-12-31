@@ -746,6 +746,11 @@ async fn is_sent(
     Ok(sent.iter().any(|i| i.entry == item.entry))
 }
 
+/// Whether a resume was begun and not finished.
+pub fn is_resuming(agent_dir: &Path) -> std::io::Result<bool> {
+    std::fs::exists(resuming_path(agent_dir))
+}
+
 fn resuming_path(agent_dir: &Path) -> PathBuf {
     agent_dir
         .join(agora_agentkit::state::storage::SEALED_DIR)

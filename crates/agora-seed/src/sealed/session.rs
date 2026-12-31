@@ -136,7 +136,7 @@ pub fn runner_shared_within(
             Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
                 "{} is held exclusively: an operator's command is running (`sealed-enroll`, \
                  `sealed-reoffer`, `sealed-accept`, `sealed-restore`, `sealed-forget`, \
-                 or `rotate-keys`), or another runner has been starting for more than {} s (its \
+                 `memory-erase`, `memory-restore` or `rotate-keys`), or another runner has been starting for more than {} s (its \
                  promotion of saves cut short); start the runner when it has finished",
                 data_dir.join(RUNNER_LOCK).display(),
                 wait.as_secs()
@@ -155,7 +155,7 @@ pub fn runner_exclusive(data_dir: &Path) -> anyhow::Result<std::fs::File> {
         Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
             "a runner holds {}: stop the runner (`just runner-stop`) first. `sealed-enroll`, \
              `sealed-reoffer`, `sealed-accept`, `sealed-restore`, `sealed-forget`, \
-             and `rotate-keys` run only while no runner does (a session saving unsealed over a new \
+             `memory-erase`, `memory-restore` and `rotate-keys` run only while no runner does (a session saving unsealed over a new \
              chain, signing with a key retired under it, or saving over a restored state)",
             data_dir.join(RUNNER_LOCK).display()
         ),

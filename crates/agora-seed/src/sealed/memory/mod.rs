@@ -1,0 +1,370 @@
+//! What an operator may do with an agent's saved history (agora
+//! `docs/design-memory-tombstones.md`): look for given words ([`look`]), ask
+//! the agent ([`ask`]), erase whole versions ([`erase`]), and bring an
+//! earlier one back ([`bring_back`]). Each with a reason the agent reads
+//! ([`told`]), one agent at a time, under its session lock, and typed out by
+//! a person at a terminal: no flag says yes.
+//!
+//! **We don't read our agents' memory** (`CLAUDE.md`). Other operators may
+//! have to, so `memory-find` can show lines, and then the agent is told.
+//!
+//! **Nothing here logs, stores or prints words that were looked for**, and
+//! only `memory-find --lines` prints any of a memory's text.
+
+pub mod ask;
+pub mod bring_back;
+pub mod cli;
+pub mod erase;
+pub mod look;
+pub mod told;
+pub mod words;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use agora_agent_lib::act_to_sign::ActToSign;
+use agora_agentkit::crypto::SigningKey;
+use agora_agentkit::govlog::Sha256Hex;
+use agora_agentkit::ids::{AgentId, OperatorId};
+use agora_agentkit::operator_security::challenge::BindingSalt;
+use agora_agentkit::reactor::seed::memory::short_head;
+use agora_agentkit::reactor::{FsStorage, Storage as _};
+use agora_agentkit::state::SignedStateEntry;
+use agora_agentkit::state::acts::{
+    ACT_VERSION, ActProof, ActReason, Deed, SealedStateAct, SignedStateAct, StateAct,
+};
+use agora_agentkit::state::outbox::{AgoraOutbox, Drained};
+use agora_agentkit::state::storage::{AgentSeal, Recovery, SealKeys, SealLock, plaintext_hash};
+use agora_agentkit::state::verify::{HeadRef, TrustedKeys};
+use anyhow::Context as _;
+
+use super::api::SealedApi;
+use super::version::Reach;
+use super::{KeyStore, SealedEnrolment};
+
+/// Refused before anything is done: the reason says the thing itself.
+const WORDS_IN_REASON: &str = "the reason holds the words themselves. The agent reads \
+     it, and it is kept for good, so say what it was without repeating it. Nothing was changed";
+
+/// What a command works with.
+pub struct Env<'a> {
+    pub state_dir: &'a Path,
+    pub keys: &'a KeyStore,
+    pub api: &'a dyn SealedApi,
+    pub outbox: &'a AgoraOutbox<SealedEnrolment>,
+}
+
+/// The person at the terminal.
+pub trait Hand: Send + Sync {
+    fn say(&self, text: &str);
+    /// Whether they typed exactly `phrase`.
+    fn types(&self, phrase: &str) -> anyhow::Result<bool>;
+}
+
+/// Whoever signs for the operator. The runner holds no operator's key.
+// async_trait marks each boxed future `#[must_use]`, which it already is
+#[allow(clippy::double_must_use)]
+#[async_trait::async_trait]
+pub trait Signs: Send + Sync {
+    /// The proof of `asked`'s act. Checked by whoever asked.
+    async fn sign(&self, asked: &ActToSign) -> anyhow::Result<ActProof>;
+}
+
+/// The operator, as an act names and signs it.
+pub struct Operator<'a> {
+    pub id: OperatorId,
+    pub signs: &'a dyn Signs,
+}
+
+impl Operator<'_> {
+    /// Have `deed` signed. A hardware key may wait for its touch here.
+    async fn sign(
+        &self,
+        agent: AgentId,
+        deed: Deed,
+        reason: &ActReason,
+    ) -> anyhow::Result<SealedStateAct> {
+        let salt = BindingSalt::random();
+        let act = StateAct {
+            agora_state_act: ACT_VERSION,
+            agent_id: agent,
+            operator_id: self.id,
+            signed_at: chrono::Utc::now().timestamp(),
+            deed,
+            reason_sha256: reason.hash(&salt),
+        };
+        let asked = ActToSign {
+            act,
+            reason: reason.clone(),
+            salt,
+        };
+        asked.check()?;
+        let proof = self
+            .signs
+            .sign(&asked)
+            .await
+            .context("the act wasn't signed, and nothing was changed")?;
+        let signed = SignedStateAct {
+            act: asked.act,
+            proof,
+        };
+        // By a key: a passkey's site doesn't matter
+        signed
+            .verify(&super::acts::site_or_none(None))
+            .context("the signature that came back isn't one of this act: nothing was changed")?;
+        Ok(SealedStateAct::new(signed, asked.reason, asked.salt)?)
+    }
+}
+
+/// A version as an operator names it: its number, or the start of its head
+/// where two lines have one of that number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionName {
+    Seq(u64),
+    Head(String),
+}
+
+impl FromStr for VersionName {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let s = s.trim().to_ascii_lowercase();
+        if s.len() < 10
+            && let Ok(seq) = s.parse()
+        {
+            return Ok(Self::Seq(seq));
+        }
+        match (8..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit()) {
+            true => Ok(Self::Head(s)),
+            false => Err("a version's number, or 8 or more of its head's hex digits".into()),
+        }
+    }
+}
+
+impl std::fmt::Display for VersionName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Seq(n) => write!(f, "{n}"),
+            Self::Head(h) => f.write_str(h),
+        }
+    }
+}
+
+impl VersionName {
+    /// The one of `all` it names.
+    fn among(&self, all: &[HeadRef]) -> anyhow::Result<HeadRef> {
+        let named: Vec<&HeadRef> = all
+            .iter()
+            .filter(|h| match self {
+                Self::Seq(n) => h.seq == *n,
+                Self::Head(p) => h.entry_hash.to_hex().starts_with(p.as_str()),
+            })
+            .collect();
+        match named[..] {
+            [one] => Ok(*one),
+            [] => anyhow::bail!("there is no version {self} here. Nothing was changed"),
+            _ => anyhow::bail!(
+                "{self} names {} versions, on lines that went separate ways: name one by its \
+                 head: {}. Nothing was changed",
+                named.len(),
+                listed(&named.into_iter().copied().collect::<Vec<_>>())
+            ),
+        }
+    }
+}
+
+/// `5 (head 0123…), 7 (head …)`.
+fn listed(heads: &[HeadRef]) -> String {
+    let all: Vec<String> = heads
+        .iter()
+        .map(|h| format!("{} (head {})", h.seq, short_head(&h.entry_hash)))
+        .collect();
+    all.join(", ")
+}
+
+/// An agent, held for one command: no session of it runs, and none starts.
+struct Agent {
+    id: AgentId,
+    dir: PathBuf,
+    seal: AgentSeal,
+    keys: SealKeys,
+    signing: SigningKey,
+    trusted: TrustedKeys,
+    reach: Reach,
+    _session: super::session::SessionLock,
+}
+
+impl Agent {
+    /// Refused for whatever isn't a chained agent's directory with its keys.
+    async fn take(env: &Env<'_>, id: AgentId) -> anyhow::Result<Self> {
+        let dir = env.state_dir.join(id.to_string());
+        let seal = AgentSeal::new(&dir, id);
+        let known = super::known_chained(&dir)
+            && std::fs::exists(dir.join("state.json"))?
+            && !seal.has_legacy_marker().await?;
+        anyhow::ensure!(
+            known,
+            "{} isn't the directory of an agent whose saves this runner seals (a `state.json`, \
+             and `sealed/chained`): nothing was read or changed",
+            dir.display()
+        );
+        super::session::no_session(env.state_dir, id, true)?;
+        let session = super::session::agent_lock(env.state_dir, id)?;
+        super::session::no_session(env.state_dir, id, true)?;
+        Ok(Self {
+            keys: env
+                .keys
+                .seal_keys(id)
+                .context("no sealing keys for the agent: nothing was changed")?,
+            signing: env
+                .keys
+                .signing(id)
+                .context("no signing key for the agent: nothing was changed")?,
+            trusted: env
+                .keys
+                .trusted(id)?
+                .context("no signing key to verify the agent's history with")?,
+            reach: super::version::reach(&dir, env.keys, id),
+            id,
+            dir,
+            seal,
+            _session: session,
+        })
+    }
+
+    /// The main line to the head, verified.
+    async fn line(&self, env: &Env<'_>) -> anyhow::Result<Vec<SignedStateEntry>> {
+        let head = self
+            .seal
+            .head()
+            .await?
+            .context("the agent's sealed/head.json is missing: `sealed-restore` comes first")?;
+        super::version::verified_line(&self.seal, env.keys, env.api, self.id, &head).await
+    }
+
+    async fn state(&self, env: &Env<'_>) -> anyhow::Result<serde_json::Value> {
+        Ok(FsStorage::new(env.state_dir)
+            .load_raw(self.id)
+            .await
+            .context("the agent's state won't load")?
+            .value)
+    }
+
+    /// Refuse while anything of the agent's waits for its operator, or for
+    /// another command to finish: what would be written could go on the wrong
+    /// line, or never be sent.
+    async fn settled(&self, env: &Env<'_>) -> anyhow::Result<()> {
+        let id = self.id;
+        let wait = |what: &str, then: &str| {
+            anyhow::anyhow!("agent {id} {what}: {then} first. Nothing was changed")
+        };
+        if self.seal.is_refused().await? {
+            return Err(wait(
+                "is refused",
+                "settle that (`sealed-accept` or `sealed-restore`)",
+            ));
+        }
+        let head = self.seal.head().await?;
+        if head.is_some_and(|h| !h.displaced.is_empty()) {
+            return Err(wait(
+                "has a fork in its history",
+                "`sealed-accept --keep` or `--rebase` comes",
+            ));
+        }
+        if super::lost::pending(&self.seal)?.is_some() {
+            return Err(wait(
+                "has a `sealed-accept` that was cut short",
+                "run that again",
+            ));
+        }
+        if self.seal.is_erasing().await? {
+            return Err(wait(
+                "has an erase that isn't finished",
+                "finish it (`memory-erase`)",
+            ));
+        }
+        if super::enroll::is_resuming(&self.dir)? {
+            return Err(wait(
+                "has a `sealed-enroll --resume` that was cut short",
+                "run that again",
+            ));
+        }
+        if env.keys.pending_rotation(id)?.is_some() {
+            return Err(wait("has a key rotation under way", "finish `rotate-keys`"));
+        }
+        if let m @ (super::uploading::Marker::Contradictory(_)
+        | super::uploading::Marker::Unreadable(_)) =
+            super::uploading::state(&self.dir, env.keys, id)
+        {
+            tracing::warn!(agent_id = %id, marker = ?m, "an operator's command stopped at it");
+            return Err(wait(
+                "has an uploading marker in doubt",
+                "`sealed-stop` or `sealed-enroll --opt-in` settles that",
+            ));
+        }
+        let data_dir = env.state_dir.parent().unwrap_or(env.state_dir);
+        super::roster::ready(data_dir, env.state_dir)
+            .await
+            .map_err(|e| anyhow::anyhow!("the sealed roster: {e}. Way out: {}", e.way_out()))?;
+        Ok(())
+    }
+
+    /// The state here must be the last sealed one, a save cut short finished
+    /// first, as the runner's start does.
+    async fn saved(&self, env: &Env<'_>, lock: &SealLock) -> anyhow::Result<()> {
+        let now = plaintext_hash(&self.state(env).await?);
+        match self.seal.recover_locked(lock, Some(&now)).await? {
+            Recovery::Intact(_) | Recovery::Committed(_) => Ok(()),
+            other => {
+                tracing::warn!(agent_id = %self.id, found = ?other, "not its last sealed state");
+                anyhow::bail!(
+                    "agent {}'s state isn't its last sealed version: the runner's next start says \
+                     why. Nothing was changed",
+                    self.id
+                )
+            }
+        }
+    }
+
+    /// Record the head for the start check.
+    async fn rostered(&self, env: &Env<'_>) -> anyhow::Result<()> {
+        let head = self.seal.head().await?.map(|h| h.head);
+        super::roster::replace_for(env.state_dir, self.id, head).await
+    }
+
+    /// Send what waits, if the agent uploads. Not under its `sealed/lock`:
+    /// the upload takes that.
+    async fn send(&self, env: &Env<'_>) -> Result<Drained, String> {
+        let mut baseline = super::receipts::baseline(&self.dir, self.id).await;
+        super::receipts::drain(env.outbox, &self.dir, self.id, &mut baseline)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// The versions among `heads` with these hashes.
+fn heads_of(heads: &[HeadRef], hashes: &[Sha256Hex]) -> Vec<HeadRef> {
+    heads
+        .iter()
+        .filter(|h| hashes.contains(&h.entry_hash))
+        .copied()
+        .collect()
+}
+
+/// `text` for a terminal: a memory may hold what moves the cursor or hides
+/// a line.
+fn for_terminal(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\t' => ' ',
+            c if c.is_control() => '\u{fffd}',
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+                '\u{fffd}'
+            }
+            c => c,
+        })
+        .collect()
+}

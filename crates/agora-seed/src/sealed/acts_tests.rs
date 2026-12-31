@@ -935,6 +935,12 @@ async fn a_rebase_writes_the_tombstone_again_and_a_cut_one_is_finished() {
                     format!("{alert:?}").contains("1 tombstone(s) to write again"),
                     "{alert:?}"
                 );
+            } else {
+                // The start lets go of what Agora hasn't seen
+                let state_dir = a.state_dir();
+                let start =
+                    super::memory::erase::at_start(&state_dir, &a.keys, &a.api, a.id, false).await;
+                assert!(matches!(start, super::memory::erase::AtStart::Settled));
             }
         }
         rebase().await.unwrap();
@@ -1170,6 +1176,32 @@ async fn a_record_that_cannot_be_read_is_said_as_that_and_can_be_set_aside() {
         let (out, found) = a.check(now, None).await;
         assert!(matches!(out, Outcome::Run { hold: None, .. }), "{out:?}");
         assert_eq!(found.unfinished, None);
+    }
+}
+
+/// One tombstone refused doesn't hold up the other.
+#[tokio::test]
+async fn one_owed_tombstone_refused_leaves_the_others_written() {
+    for refused in [3, 4] {
+        let a = Acted::new(true).await;
+        a.upload_all().await;
+        let l = a.line().await;
+        let blobs = a.api.blobs.lock().unwrap().clone();
+        a.erase(3).await;
+        a.erase(4).await;
+        *a.api.chain.lock().unwrap() = Ok(l.clone());
+        *a.api.blobs.lock().unwrap() = blobs;
+        *a.api.refuses_of.lock().unwrap() = Some(l[refused].entry_hash());
+        let done = super::accept::rebase(&a.state_dir(), &a.keys, &a.api, a.id, "a note")
+            .await
+            .unwrap();
+        assert_eq!(done.owed.written, 1, "{:?}", done.owed);
+        assert_eq!(done.owed.left.unwrap().0, 1);
+        let chain = a.api.chain.lock().unwrap().clone().unwrap();
+        let versions = Versions::of(&chain);
+        for n in [3, 4] {
+            assert_eq!(versions.is_erased(&l[n].entry_hash()), n != refused, "{n}");
+        }
     }
 }
 

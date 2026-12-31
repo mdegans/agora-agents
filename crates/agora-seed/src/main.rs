@@ -1011,7 +1011,8 @@ struct Skipped {
     /// Unknown when the state would not load.
     name: Option<String>,
     /// `load`, `construct`, `sealed` (refused by the sealed-state check),
-    /// `rotation` (a key rotation unfinished), `unchainable` (enrolment
+    /// `rotation` (a key rotation unfinished), `erase` (an operator's erase
+    /// unfinished: nothing it saved would be sealed), `unchainable` (enrolment
     /// recorded it can't chain it: [`sealed::unchainable`]), or, under its
     /// session lock
     /// ([`claim_sessions`]), `lock` (the lock couldn't be taken), `reload`
@@ -3204,7 +3205,54 @@ async fn check_agent(
         )
         .await
     };
+    // An erase cut short is settled first. One that can't be keeps the agent
+    // out: while it is there nothing the agent saved would be sealed
+    let settle = async |evidence| {
+        sealed::memory::erase::at_start(ctx.state_dir, ctx.keys, ctx.api, id, evidence).await
+    };
+    let unfinished = |why: String, skipped: &mut Vec<Skipped>| {
+        skipped.push(Skipped::new(
+            id,
+            Some(name.clone()),
+            "erase",
+            format!("an erase of its saved history isn't finished: {why}"),
+        ));
+        ctx.alerts.notify(
+            alerts::Alert::new(
+                alerts::AlertKind::SealedStateErasing,
+                format!("{name}: an erase isn't finished, so it has no session"),
+            )
+            .agent(&name, id)
+            .detail("why", &why)
+            .detail(
+                "finish",
+                format!("agora-seed memory-erase --agent {id} (with the runner stopped)"),
+            ),
+        );
+        false
+    };
+    if let sealed::memory::erase::AtStart::Unfinished(why) = settle(false).await {
+        return unfinished(why, skipped);
+    }
     let (mut outcome, mut checked) = check(hash, sizes).await;
+    // Agora ahead, or content here of a version that was erased: what an erase
+    // leaves whose record here was lost (a backup restored, say)
+    let evidence = matches!(
+        outcome,
+        sealed::check::Outcome::Run {
+            hold: Some(sealed::check::Hold::Fork),
+            ..
+        }
+    ) || checked.unfinished.is_some_and(|u| u.left > 0);
+    if evidence {
+        match settle(true).await {
+            sealed::memory::erase::AtStart::Nothing => {}
+            sealed::memory::erase::AtStart::Settled => {
+                (outcome, checked) = check(hash, sizes).await;
+            }
+            sealed::memory::erase::AtStart::Unfinished(why) => return unfinished(why, skipped),
+        }
+    }
     // Another process may have saved the agent since its state was
     // loaded: read it again under its seal lock and check once more
     // before refusing a mismatch
@@ -6326,6 +6374,67 @@ mod tests {
             .unwrap();
         let run = check(&api).await;
         assert!(run.refused.is_empty(), "{:?}", run.refused);
+    }
+
+    /// An erase of one agent's that can't be settled at the start: that agent
+    /// has no session, its operator is told why, the others run; and it runs
+    /// again once the erase is settled.
+    #[tokio::test]
+    async fn an_agent_with_an_unfinished_erase_is_left_out_and_the_others_run() {
+        let root = sealed::TestDir::new("main-erasing");
+        let (erasing, keys, dir) = sealed::check::tests::enrolled_local(&root).await;
+        let (other, _, _) = sealed::check::tests::enrolled_local(&root).await;
+        let state_dir = root.join("state");
+        let begun = dir.join("sealed/erasing.json");
+        std::fs::write(&begun, b"{ cut").unwrap();
+        let sent = alerts::testing::Recorder::default();
+        let alerter = alerts::testing::recording(&root, &sent);
+        let api = sealed::api::fake::FakeApi::new();
+        let start = async |skipped: &mut Vec<Skipped>| {
+            let loaded = load_states(&FsStorage::new(&state_dir), &state_dir)
+                .await
+                .unwrap();
+            let mut pool = vec![
+                (erasing, crate::agent_selection_tests::pooled("tarn").1),
+                (other, crate::agent_selection_tests::pooled("wren").1),
+            ];
+            let run = sealed_start_check(
+                &mut pool,
+                &loaded.sealed,
+                &root,
+                &state_dir,
+                &keys,
+                &api,
+                &alerter,
+                false,
+                skipped,
+                None,
+                None,
+            )
+            .await;
+            refuse_run(&run, &alerter).unwrap();
+            pool.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        };
+        let mut skipped = Vec::new();
+        assert_eq!(start(&mut skipped).await, [other]);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!((skipped[0].id, skipped[0].stage), (erasing, "erase"));
+        let seal = agora_agentkit::state::storage::AgentSeal::new(&dir, erasing);
+        assert!(!seal.is_refused().await.unwrap(), "nothing held against it");
+        alerter.flush(Duration::from_secs(5)).await;
+        let mails = sent
+            .sent()
+            .join("\n")
+            .replace("=\r\n", "")
+            .replace("=\n", "");
+        for says in [
+            "an erase isn't finished, so it has no session",
+            "memory-erase --agent",
+        ] {
+            assert!(mails.contains(says), "{says}: {mails}");
+        }
+        std::fs::remove_file(&begun).unwrap();
+        assert_eq!(start(&mut Vec::new()).await, [erasing, other]);
     }
 
     /// Agora's copy of one agent's history fails verification while its

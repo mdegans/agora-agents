@@ -94,6 +94,10 @@ pub trait SealedApi: Send + Sync {
     /// Whether the agent's anchored head is shown on its profile.
     async fn post_anchor(&self, id: AgentId, key: &SigningKey, publish: bool)
     -> Result<(), String>;
+    /// Whether Agora takes an operator's acts on saved histories at all.
+    async fn takes_acts(&self, _: AgentId, _: &SigningKey) -> Result<bool, String> {
+        Err("nobody to ask".into())
+    }
     /// Agora, as an erase asks it ([`EraseApi`]). `Err`: not for this agent.
     fn erases<'a>(
         &'a self,
@@ -327,6 +331,14 @@ impl SealedApi for Client {
             client: self,
             auth: auth(id, key),
         }))
+    }
+
+    async fn takes_acts(&self, id: AgentId, key: &SigningKey) -> Result<bool, String> {
+        // Absent from a server from before them, which refuses them
+        self.get_state_head(auth(id, key))
+            .await
+            .map(|h| h.takes_acts == Some(true))
+            .map_err(|e| e.to_string())
     }
 
     async fn publish_chosen(&self, id: AgentId, key: &SigningKey) -> Result<bool, String> {
@@ -877,6 +889,14 @@ where
             sends: self.check(id, Call::Erase).map_err(|e| e.to_string()),
         }))
     }
+
+    async fn takes_acts(&self, id: AgentId, key: &SigningKey) -> Result<bool, String> {
+        self.check(id, Call::Head)?;
+        self.sending(id, "takes_acts", false, || {
+            "a signed read of the agent's head on Agora".into()
+        });
+        self.inner.takes_acts(id, key).await
+    }
 }
 
 /// [`EraseApi`] of an agent whose history may be read. Sent, and asked about,
@@ -976,6 +996,8 @@ pub mod fake {
         pub head_override: Mutex<Option<Option<agora_agentkit::govlog::Sha256Hex>>>,
         /// What it says to every operator's act.
         pub refuses: Mutex<Option<agora_agentkit::client::ActWaits>>,
+        /// The version whose tombstone alone it doesn't take.
+        pub refuses_of: Mutex<Option<agora_agentkit::govlog::Sha256Hex>>,
     }
 
     impl FakeApi {
@@ -1000,6 +1022,7 @@ pub mod fake {
                 unknown_agent: Mutex::default(),
                 head_override: Mutex::default(),
                 refuses: Mutex::default(),
+                refuses_of: Mutex::default(),
             }
         }
 
@@ -1116,6 +1139,10 @@ pub mod fake {
             use agora_agentkit::enums::StateEntryKind;
             self.0.call("send").map_err(ClientError::Url)?;
             if let (Some(why), Some(_)) = (*self.0.refuses.lock().unwrap(), act) {
+                return Ok(Said::No(why));
+            }
+            if act.is_some() && *self.0.refuses_of.lock().unwrap() == entry.entry.target {
+                let why = agora_agentkit::client::ActWaits::NotAuthorised;
                 return Ok(Said::No(why));
             }
             let mut chain = self.0.chain.lock().unwrap();
@@ -1399,11 +1426,17 @@ mod tests {
     /// An operator's act is sent only for an agent that uploads.
     #[tokio::test]
     async fn an_erase_is_asked_about_only_for_an_agent_that_uploads() {
-        let id = AgentId::new();
+        let (id, key) = (AgentId::new(), agora_agentkit::crypto::generate_keypair().0);
         let switch = Switch::default();
         switch.1.store(true, Ordering::SeqCst);
         let guard = UploadGuard::new(FakeApi::new(), &switch);
         assert!(guard.check(id, Call::Erase).is_err());
+        assert!(
+            guard
+                .takes_acts(id, &key)
+                .await
+                .is_err_and(|e| !is_local_only(&e))
+        );
         switch.0.store(true, Ordering::SeqCst);
         assert!(guard.check(id, Call::Erase).is_ok());
     }

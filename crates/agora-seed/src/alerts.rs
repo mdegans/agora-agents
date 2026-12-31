@@ -216,6 +216,9 @@ pub enum AlertKind {
     /// again on the line that goes on, or sealed files of an erased version
     /// still here. One alert a run.
     SealedStateEraseUnfinished,
+    /// An operator's erase of an agent's saved history was begun and couldn't
+    /// be settled at the start: the agent has no session until it is.
+    SealedStateErasing,
     /// Agents with a record in `sealed/` that couldn't be read, so that what
     /// is on it (a version set aside, an erase) isn't known. One alert a run.
     SealedStateRecordUnread,
@@ -280,7 +283,7 @@ pub enum AlertKind {
 
 impl AlertKind {
     /// Every configurable kind: the default for `[alerts] events`.
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 47] = [
         Self::GovernanceLogRefused,
         Self::ConstitutionRefused,
         Self::ModelReviewNoAnswer,
@@ -314,6 +317,7 @@ impl AlertKind {
         Self::SealedStateUnchainedAgents,
         Self::SealedStateBlobsMissing,
         Self::SealedStateEraseUnfinished,
+        Self::SealedStateErasing,
         Self::SealedStateRecordUnread,
         Self::SealedStateAgoraBlobsUnhealable,
         Self::SealedStateRosterStale,
@@ -380,6 +384,7 @@ impl AlertKind {
             Self::SealedStateUnchainedAgents => "sealed_state_unchained_agents",
             Self::SealedStateBlobsMissing => "sealed_state_unopenable",
             Self::SealedStateEraseUnfinished => "sealed_state_erase_unfinished",
+            Self::SealedStateErasing => "sealed_state_erasing",
             Self::SealedStateRecordUnread => "sealed_state_record_unread",
             Self::SealedStateAgoraBlobsUnhealable => "sealed_state_agora_blobs_unhealable",
             Self::SealedStateRosterStale => "sealed_roster_stale",
@@ -660,6 +665,14 @@ impl AlertKind {
                  erases that version anew. Sealed files still here: something on \
                  this machine still needs them or couldn't be read, as the run \
                  log says."
+            }
+            Self::SealedStateErasing => {
+                "An erase of this agent's saved history was begun and isn't \
+                 finished, and the start couldn't settle it (Agora wasn't \
+                 reached, as a rule). The agent is left out until it is: what it \
+                 saved meanwhile would not be sealed. The others run. The next \
+                 start tries again; `agora-seed memory-erase --agent <id>` \
+                 finishes the erase, with the runner stopped."
             }
             Self::SealedStateBlobsMissing => {
                 "At their full check (every 7 to 14 days), chained agents were \

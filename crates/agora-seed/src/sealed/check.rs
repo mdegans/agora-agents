@@ -1972,6 +1972,21 @@ async fn check_chain(
         seat.push(text);
         notice = true;
     }
+    match super::memory::told::load(agent_dir) {
+        Ok(told) => {
+            if let Some(text) = super::memory::told::line(&told) {
+                seat.push(text);
+                notice = true;
+            }
+        }
+        Err(e) => tracing::error!(
+            event_type = "operator_told_unread",
+            agent_id = %id,
+            error = %e,
+            "what an operator did to the agent's saved history couldn't be read, so the agent \
+             isn't told of it"
+        ),
+    }
     // Against the head when this state isn't it (a failed seal), else
     // against the version before it
     // The version the head stands for: the head's own entry, or the one

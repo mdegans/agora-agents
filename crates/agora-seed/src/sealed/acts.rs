@@ -1,7 +1,7 @@
 //! What an operator did to an agent's saved history, as the runner reads it
 //! (agora `docs/design-memory-tombstones.md`): whole versions erased, each
 //! with a tombstone in its place, and an earlier version brought back as a
-//! new one. Here is
+//! new one. The operator's commands write them ([`super::memory`]). Here is
 //! what reads them, and what keeps an erase when a history goes on from
 //! another line: [`write_owed`].
 //!
@@ -257,8 +257,12 @@ pub async fn write_owed(
         ));
     }
     super::crash::point("owed:sent")?;
-    // Prepared by a run of this that was cut short
+    // Prepared by a run of this that was cut short; `memory-erase` has its own
     if cut {
+        anyhow::ensure!(
+            !super::memory::erase::is_pending(&seal)?,
+            "an erase of agent {id} isn't finished: `memory-erase` finishes it first"
+        );
         seal.finish_erase(&k, agora, &trusted, true).await?;
     }
     loop {
