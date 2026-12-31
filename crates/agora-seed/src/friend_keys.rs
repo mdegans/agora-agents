@@ -66,7 +66,7 @@ const MAILED_MOST: usize = 2000;
 const MAILED_MAX: usize = 20;
 
 /// From how many friends of this runner's agents in a day a mail says that it may point
-/// to a problem at Agora
+/// to one cause, at Agora or with one operator
 const SEVERAL: usize = 5;
 
 /// How long a session waits for the mail to go out, to tell the agent truly
@@ -584,7 +584,9 @@ fn seen(q: &Question) -> String {
     let day = |at: &DateTime<Utc>| at.format("%Y-%m-%d %H:%M UTC").to_string();
     match &q.doubt {
         Doubt::NotLinked { .. } => {
-            "its key has changed, and nothing shows that it was the friend who changed it".into()
+            "Agora now gives another key for it, and nothing shows that it was the friend who \
+             changed it"
+                .into()
         }
         Doubt::Earlier => {
             "Agora gives an old key of its again (a restored database looks like this)".into()
@@ -674,7 +676,7 @@ fn headline(opens: &[Open]) -> String {
         }
         Doubt::RecordLost => format!("What was known of \"{name}\"'s key is damaged"),
         Doubt::NotLinked { .. } | Doubt::Withheld => {
-            format!("\"{name}\"'s key has changed; {agents} \"{name}\"")
+            format!("Agora gives another key for \"{name}\"; {agents} \"{name}\"")
         }
     }
 }
@@ -848,8 +850,9 @@ impl LedgerDesk {
             alert = alert.detail(
                 "several",
                 format!(
-                    "{lately} friends of your agents within a day. That may point to a problem at \
-                     Agora rather than with each: find out before you approve any"
+                    "{lately} friends of your agents within a day. One operator may run them all and \
+                     have set up a new machine, or something may be wrong at Agora: find out which \
+                     before you approve any"
                 ),
             );
         }

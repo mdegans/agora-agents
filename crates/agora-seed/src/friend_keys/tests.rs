@@ -184,7 +184,7 @@ async fn one_friends_key_is_one_question_for_all_agents() {
     let mails = place.mailed();
     assert_eq!(mails.len(), 1, "{mails:?}");
     for says in [
-        "\"friend-1\"'s key has changed",
+        "Agora gives another key for \"friend-1\"",
         &key(11).fingerprint(),
         &key(1).fingerprint(),
         "last given by Agora 2026-12-28",
