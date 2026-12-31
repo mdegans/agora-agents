@@ -39,6 +39,11 @@ pub enum Standing {
         #[serde(default)]
         told: bool,
     },
+    /// The file couldn't be read just now (a failing disk, no descriptor
+    /// left), so whether anything was erased isn't known. Never written. The
+    /// copy waits for the next session, and nobody is told of an erase.
+    #[serde(skip)]
+    Unread(String),
 }
 
 fn path(agent_dir: &Path) -> PathBuf {
@@ -46,7 +51,8 @@ fn path(agent_dir: &Path) -> PathBuf {
     sealed.join(super::erase::DIR).join(FILE)
 }
 
-/// One that can't be read holds the copy back: nobody knows what it said.
+/// One that doesn't parse holds the copy back: only an erase writes it, and
+/// nobody knows what it said. So does one that can't be read, for as long.
 pub fn standing(agent_dir: &Path) -> Option<Standing> {
     match std::fs::read(path(agent_dir)) {
         Ok(bytes) => Some(
@@ -56,10 +62,7 @@ pub fn standing(agent_dir: &Path) -> Option<Standing> {
             }),
         ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => Some(Standing::NotLooked {
-            at: Utc::now(),
-            told: false,
-        }),
+        Err(e) => Some(Standing::Unread(e.to_string())),
     }
 }
 
@@ -97,7 +100,7 @@ impl Standing {
     /// (`chosen`) or asked whether it wants to see it.
     pub fn line(&self, chosen: bool) -> Option<String> {
         let why = match self {
-            Self::Free => return None,
+            Self::Free | Self::Unread(_) => return None,
             Self::Held { at, reason, .. } => format!(
                 "On {}, something was erased from your saved history, and that copy has the same \
                  text in it. The reason given for the erase: \u{201c}{}\u{201d}",

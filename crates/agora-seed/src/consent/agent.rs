@@ -1885,6 +1885,17 @@ where
         }
         // Not the words that were erased from its history, over again
         if let Some(standing) = crate::sealed::memory::recovered::withheld(dir) {
+            if let crate::sealed::memory::recovered::Standing::Unread(error) = &standing {
+                tracing::warn!(
+                    event_type = "memory_restore_unavailable",
+                    agent = %name,
+                    agent_id = %self.inner.id(),
+                    error = %error,
+                    "whether an erase holds the recovered memory back can't be read; nothing \
+                     offered or delivered this session"
+                );
+                return;
+            }
             tracing::warn!(
                 event_type = "memory_restore_withheld",
                 agent = %name,
@@ -7492,6 +7503,20 @@ mod tests {
         set(&dir, &Standing::Free).unwrap();
         let (third, _) = showing_session(&h, &second, Ends::Completed).await;
         assert!(saw_recovered(&third));
+
+        // What says so can't be read: not shown, and nobody hears of an erase
+        let h = Harness::with_restore("restore-withheld-unread", &["tarn"]);
+        let says = (h.rt.state_dir.join(h.id.to_string())).join("sealed/erase/recovered.json");
+        let agent = restore_answered(&h, "show", "").await;
+        std::fs::create_dir_all(&says).unwrap();
+        let (first, intro) = showing_session(&h, &agent, Ends::Completed).await;
+        assert!(
+            !saw_recovered(&first) && !intro.contains("held back"),
+            "{intro}"
+        );
+        std::fs::remove_dir(&says).unwrap();
+        let (second, _) = showing_session(&h, &first, Ends::Completed).await;
+        assert!(saw_recovered(&second), "shown once it can be read");
 
         let h = Harness::with_restore("restore-withheld-unasked", &["tarn"]);
         let dir = h.rt.state_dir.join(h.id.to_string());

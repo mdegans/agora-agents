@@ -1724,7 +1724,14 @@ impl Sorted {
             }),
             // Not these words. What an earlier erase said of others stands
             // until the operator says otherwise: these may be other words
-            Copy::Read { .. } => Some(before.unwrap_or(Standing::Free)),
+            Copy::Read { .. } => Some(match before {
+                None => Standing::Free,
+                Some(Standing::Unread(_)) => Standing::NotLooked {
+                    at: Utc::now(),
+                    told: false,
+                },
+                Some(was) => was,
+            }),
         }
     }
 }
