@@ -1299,6 +1299,9 @@ async fn opt_in_pass(
             }
             Ok(Drained::LocalOnly) => "nothing uploaded (it doesn't upload)".to_string(),
             Ok(Drained::NotEnrolled) => "nothing uploaded (not chained)".to_string(),
+            Ok(Drained::Erasing) => "nothing uploaded yet (an erase or a restore of its isn't \
+                                     finished)"
+                .to_string(),
             Ok(Drained::Withdrawn { uploaded, healed }) => format!(
                 "uploaded {uploaded} (and {healed} damaged blob(s) sent again), then uploading \
                  was switched off; the rest stays local"

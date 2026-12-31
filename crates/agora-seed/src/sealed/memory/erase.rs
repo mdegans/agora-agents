@@ -31,11 +31,12 @@ use std::path::{Path, PathBuf};
 use agora_agentkit::enums::StateEntryKind;
 use agora_agentkit::govlog::Sha256Hex;
 use agora_agentkit::ids::AgentId;
+use agora_agentkit::reactor::{FsStorage, Storage as _};
 use agora_agentkit::state::SignedStateEntry;
 use agora_agentkit::state::acts::{ActReason, Deed};
-use agora_agentkit::state::outbox::Drained;
 use agora_agentkit::state::storage::{
-    AgentSeal, Erase, EraseApi, EraseCheck, EraseError, Erased, Said, SealKeys, SetAside,
+    AgentSeal, Erase, EraseApi, EraseCheck, EraseError, Erased, ReopenError, Said, SealError,
+    SealKeys, SetAside, plaintext_hash,
 };
 use agora_agentkit::state::verify::{HeadRef, TrustedKeys};
 use agora_agentkit::state::versions::Versions;
@@ -49,7 +50,7 @@ use super::told::{Told, What};
 use super::words::Words;
 use super::{Agent, Env, Hand, Operator, VersionName, WORDS_IN_REASON, heads_of, listed};
 use crate::sealed::KeyStore;
-use crate::sealed::acts::no_words;
+use crate::sealed::acts::{no_words, signed_by_anyone, site_or_none};
 use crate::sealed::api::SealedApi;
 use crate::sealed::version::Reach;
 
@@ -126,7 +127,7 @@ impl Plain {
     }
 }
 
-fn dir(seal: &AgentSeal) -> PathBuf {
+pub(super) fn dir(seal: &AgentSeal) -> PathBuf {
     seal.dir().join(DIR)
 }
 
@@ -178,7 +179,7 @@ impl Pending {
     }
 }
 
-fn sync(dirs: &[&Path]) -> anyhow::Result<()> {
+pub(super) fn sync(dirs: &[&Path]) -> anyhow::Result<()> {
     for d in dirs {
         if std::fs::exists(d)? {
             std::fs::File::open(d)?.sync_all()?;
@@ -200,16 +201,14 @@ pub async fn run(
     let agent = Agent::take(env, request.agent).await?;
     let id = agent.id;
     anyhow::ensure!(agent.reach != Reach::Stopped, "agent {id}: {STOPPED}");
-    let erases = match agent.reach {
-        Reach::Uploads => Some(
-            env.api
-                .erases(id, &agent.signing)
-                .map_err(anyhow::Error::msg)?,
-        ),
-        _ => None,
-    };
+    let erases = agent.erases(env)?;
     let agora = erases.as_ref().map(|a| &**a as &dyn EraseApi);
-    let pending = if agent.seal.is_erasing().await? {
+    let pending = if let Some(command) = super::under_way(&agent.seal).await? {
+        anyhow::ensure!(
+            command != super::RESTORE,
+            "an earlier version of agent {id} is being brought back, and that was cut short: \
+             `{command}` finishes it. Nothing was changed"
+        );
         let pending = Pending::load(&agent.seal)?.with_context(|| {
             format!(
                 "erases of agent {id} are being written again on a line that changed, and that was \
@@ -235,9 +234,11 @@ pub async fn run(
             listed(&pending.versions),
             pending.at.format("%Y-%m-%d %H:%M UTC")
         ));
+        agent.recovered(env).await?;
         pending
     } else {
         // Cut before it was sealed, or after it was finished
+        agent.agora_says(env, agora).await?;
         let before = settle(&agent.dir, &agent.seal, &agent.keys, &agent.trusted).await?;
         if request.versions.is_empty() {
             let Some(before) = before.filter(|b| !b.erased.is_empty()) else {
@@ -252,18 +253,23 @@ pub async fn run(
         begin(env, &agent, agora, &request, words, reason, operator, hand).await?
     };
     pending.move_away(&agent.seal, &agent.dir)?;
+    let site = site_or_none(env.api.passkey_site());
     crate::sealed::crash::point("erase:files")?;
     let done = agent
         .seal
-        .finish_erase(&agent.keys, agora, &agent.trusted, true)
+        .finish_erase(
+            &agent.keys,
+            agora,
+            &agent.trusted,
+            signed_by_anyone(&site),
+            &mut FsStorage::new(env.state_dir),
+            true,
+        )
         .await;
     let done = match done {
         Ok(done) => done,
         Err(e) if agent.seal.is_erasing().await? => {
-            return Err(anyhow::Error::new(e).context(
-                "the erase is begun and not finished. The agent has no session until it is: run \
-                 `memory-erase` for it again, with nothing but the words",
-            ));
+            return Err(super::unfinished(e, super::ERASE));
         }
         // What Agora took is recorded; something here stops the rest
         Err(e) => {
@@ -351,17 +357,8 @@ async fn begin(
         let lock = agent.seal.lock().await?;
         agent.saved(env, &lock).await?;
     }
-    if agora.is_some() && !agent.seal.outbox().await?.is_empty() {
-        match agent.send(env).await {
-            Ok(Drained::Ran(r)) if r.waiting == 0 => {}
-            Ok(other) => anyhow::bail!(
-                "what the agent saved last has to be on Agora first, and wasn't taken: {other:?}. \
-                 Nothing was changed"
-            ),
-            Err(e) => anyhow::bail!(
-                "what the agent saved last has to be on Agora first: {e}. Nothing was changed"
-            ),
-        }
+    if agora.is_some() {
+        agent.all_sent(env).await?;
     }
     let ready = agent
         .seal
@@ -475,7 +472,7 @@ async fn begin(
     }
     pending.save(&agent.seal)?;
     crate::sealed::crash::point("erase:pending")?;
-    let site = crate::sealed::acts::site_or_none(env.api.passkey_site());
+    let site = site_or_none(env.api.passkey_site());
     let prepared = {
         let lock = agent.seal.lock().await?;
         let what = Erase::By(&act);
@@ -616,13 +613,26 @@ pub enum AtStart {
     Nothing,
     /// Something was: what is known of the agent's history is out of date.
     Settled,
+    /// The removal of erased content stops at these records, which don't
+    /// verify; the operator has to be told of each once
+    /// ([`records_not_told`]). `changed`: as for [`Self::Settled`].
+    Blocked {
+        records: Vec<HeadRef>,
+        changed: bool,
+    },
+    /// What was begun met an error that doesn't end by itself, and is given
+    /// up: what it was, and why. Said once, for it is no longer begun.
+    Dropped(String),
+    /// Agora has an erase that this agent's operator didn't order, as far as
+    /// can be told here: why. Nothing of it was taken over.
+    NotOrdered(String),
     /// It isn't finished, and can't be now. **Its session must not run**:
     /// nothing it saved would be sealed.
     Unfinished(String),
 }
 
 /// `AgentSeal::finish_erase` without going on: what Agora took of a cut erase
-/// stands, the rest is dropped, and what only Agora has is taken over. With
+/// or restore stands, the rest is dropped, and what only Agora has is taken over. With
 /// `evidence` false only an erase that was begun here is looked for, which
 /// asks nobody: the caller sets it where the start check found Agora ahead, or
 /// content that should be gone.
@@ -637,11 +647,13 @@ pub async fn at_start(
     let seal = AgentSeal::new(&agent_dir, id);
     // Unreadable counts as there
     let begun = seal.is_erasing().await.unwrap_or(true);
-    let pending = is_pending(&seal).unwrap_or(true);
+    let pending =
+        is_pending(&seal).unwrap_or(true) || super::bring_back::is_pending(&seal).unwrap_or(true);
     if !begun && !pending && !evidence {
         return AtStart::Nothing;
     }
-    let work = async || -> anyhow::Result<bool> {
+    let what = begun_here(&seal);
+    let work = async || -> anyhow::Result<(bool, Vec<HeadRef>)> {
         let _session = crate::sealed::session::agent_lock(state_dir, id)?;
         let k = keys
             .seal_keys(id)
@@ -654,26 +666,68 @@ pub async fn at_start(
         };
         let agora = agora.as_ref().map(|a| &**a as &dyn EraseApi);
         let before = seal.head().await?.map(|h| h.head);
-        let done = match seal.finish_erase(&k, agora, &trusted, false).await {
+        // A save that was cut comes first. The state may be another than the
+        // last sealed one, which an unfinished restore is about to write
+        let mut local = FsStorage::new(state_dir);
+        let state = local.load_raw(id).await.ok();
+        let state = state.map(|s| plaintext_hash(&s.value));
+        seal.recover(state.as_ref()).await?;
+        let site = site_or_none(api.passkey_site());
+        let operator = signed_by_anyone(&site);
+        let done = seal
+            .finish_erase(&k, agora, &trusted, operator, &mut local, false)
+            .await;
+        let mut records = Vec::new();
+        let done = match done {
             Ok(done) => done,
+            Err(EraseError::Reopen(ReopenError::Seal(SealError::NotBelieved(heads))))
+                if !seal.is_erasing().await? =>
+            {
+                tracing::error!(
+                    event_type = "operator_memory_erase_blocked",
+                    agent_id = %id,
+                    records = %listed(&heads),
+                    "records that don't verify: what is still here of erased versions stays until \
+                     a `memory-erase` goes on without them"
+                );
+                records = heads;
+                Erased::default()
+            }
             // Recorded as far as Agora took it, and no longer in the way
             Err(e @ EraseError::Reopen(_)) if !seal.is_erasing().await? => {
                 tracing::error!(
                     event_type = "operator_memory_erase_stopped",
                     agent_id = %id,
                     error = %e,
-                    "an erase stopped at something on this machine: settle it, and run the erase again"
+                    "what is still here of erased versions stays: something on this machine \
+                     stops its removal. Settle that, or name it with `--go-on-without` at the next \
+                     `memory-erase`: no start removes anything before"
                 );
                 Erased::default()
             }
             Err(e) => return Err(e.into()),
         };
-        let settled = settle(&agent_dir, &seal, &k, &trusted).await?;
         let head = seal.head().await?.map(|h| h.head);
         if let Some(head) = head.filter(|_| head != before) {
             crate::sealed::roster::replace_for(state_dir, id, Some(head)).await?;
         }
-        let changed = begun || head != before || done.removed.blobs > 0 || settled.is_some();
+        let settled = settle(&agent_dir, &seal, &k, &trusted).await?;
+        let back = super::bring_back::settle(state_dir, &seal, &k).await?;
+        if !done.removed.not_ordered.is_empty() {
+            tracing::error!(
+                event_type = "operator_memory_erase_not_ordered",
+                agent_id = %id,
+                versions = done.removed.not_ordered.len(),
+                "erases on Agora's line with no act of the operator's that opens here: what is \
+                 here of those versions stays"
+            );
+        }
+        let changed = begun
+            || head != before
+            || done.removed.blobs > 0
+            || done.fetched > 0
+            || settled.is_some()
+            || back.is_some();
         if changed {
             tracing::warn!(
                 event_type = "operator_memory_erase_settled",
@@ -682,16 +736,38 @@ pub async fn at_start(
                 not_erased = done.not_erased.len(),
                 taken_over = done.taken_over,
                 blobs = done.removed.blobs,
-                "an erase that was cut short was settled at the start: what Agora took stands"
+                brought_back = back.map(|b| b.from.seq),
+                "an erase or a restore that was cut short was settled at the start: what Agora \
+                 took stands"
             );
         }
-        Ok(changed)
+        Ok((changed, records))
     };
     match work().await {
-        Ok(true) => AtStart::Settled,
-        Ok(false) => AtStart::Nothing,
+        Ok((changed, records)) if !records.is_empty() => AtStart::Blocked { records, changed },
+        Ok((true, _)) => AtStart::Settled,
+        Ok((false, _)) => AtStart::Nothing,
         Err(e) if seal.is_erasing().await.unwrap_or(true) => AtStart::Unfinished(format!("{e:#}")),
         Err(e) => {
+            if let Some(e @ EraseError::NotOrdered { .. }) = e.downcast_ref() {
+                tracing::error!(
+                    event_type = "operator_memory_erase_not_ordered",
+                    agent_id = %id,
+                    error = %e,
+                    "an erase that this agent's operator didn't order was found on Agora"
+                );
+                return AtStart::NotOrdered(e.to_string());
+            }
+            if begun {
+                tracing::error!(
+                    event_type = "operator_memory_erase_dropped",
+                    agent_id = %id,
+                    error = %format!("{e:#}"),
+                    "an erase or a restore that was begun met an error that doesn't end by \
+                     itself, and was given up"
+                );
+                return AtStart::Dropped(dropped(what, &e));
+            }
             // Nothing holds up its saves; the check says what it finds
             tracing::warn!(
                 event_type = "operator_memory_erase_not_settled",
@@ -702,6 +778,62 @@ pub async fn at_start(
             AtStart::Nothing
         }
     }
+}
+
+/// What was begun here, for the operator.
+fn begun_here(seal: &AgentSeal) -> String {
+    if let Ok(Some(p)) = Pending::load(seal) {
+        return format!("The erase of versions {}", listed(&p.versions));
+    }
+    match super::bring_back::begun(seal) {
+        Some(from) => format!("Bringing back version {from}"),
+        None => "Writing its erases again on a line that changed".into(),
+    }
+}
+
+fn dropped(what: String, e: &anyhow::Error) -> String {
+    format!(
+        "{what}, begun by you, was given up here, so that the agent can save again: {e:#}. What \
+         Agora had taken of it by then isn't known here. A start finds out as soon as Agora \
+         answers: what it took is then done here too, and what it didn't take is as it was before \
+         (until then, plain copies that go with an erase wait in sealed/erase/, where the agent's \
+         tools don't look). Once Agora answers this agent again, look with `memory-find`, and give \
+         the command again if it is still needed"
+    )
+}
+
+const RECORDS_TOLD: &str = "records_told.json";
+
+/// Of `records`, those the operator wasn't told of yet. One that can't be told
+/// apart counts as not told.
+pub fn records_not_told(agent_dir: &Path, records: &[HeadRef]) -> Vec<HeadRef> {
+    let told = records_told(agent_dir);
+    let new = records.iter().filter(|r| !told.contains(&r.entry_hash));
+    new.copied().collect()
+}
+
+fn records_told_path(agent_dir: &Path) -> PathBuf {
+    let sealed = agent_dir.join(agora_agentkit::state::storage::SEALED_DIR);
+    sealed.join(DIR).join(RECORDS_TOLD)
+}
+
+fn records_told(agent_dir: &Path) -> Vec<Sha256Hex> {
+    // Unreadable: told once more, which is the harmless side
+    std::fs::read(records_told_path(agent_dir))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// The operator was told of `records`.
+pub fn mark_records_told(agent_dir: &Path, records: &[HeadRef]) -> anyhow::Result<()> {
+    let mut told = records_told(agent_dir);
+    told.extend(records.iter().map(|r| r.entry_hash));
+    crate::sealed::write_private(
+        &records_told_path(agent_dir),
+        &serde_json::to_vec_pretty(&told)?,
+    )
+    .context("writing down which records the operator was told of")
 }
 
 /// Check everything, look again, and say how it ended.
@@ -731,17 +863,21 @@ async fn report(
             }
         ));
     }
+    let site = site_or_none(env.api.passkey_site());
     let check = agent
         .seal
         .check_erase(
             &agent.keys,
             &line,
             &agent.trusted,
+            signed_by_anyone(&site),
             &pending.accepted,
             &hashes,
         )
         .await?;
-    said(&check, pending, done.is_some(), &mut report);
+    // Another run may have settled it: then only the line says
+    let told = done.as_ref().is_some_and(|d| !d.not_erased.is_empty());
+    said(&check, pending, told, &mut report);
     if let Some(agora) = agora {
         gone_there(agora, &line, &settled.erased, &mut report).await;
     }
@@ -953,6 +1089,14 @@ fn said(check: &EraseCheck, pending: &Pending, told: bool, report: &mut Report) 
             "{} save(s) never finished still have a state in a file: the agent's next save \
              settles them",
             l.unfinished.len()
+        ),
+    );
+    left(
+        !l.not_ordered.is_empty(),
+        format!(
+            "the content of versions whose erase holds no order of yours that can be read and \
+             checked here: it stays on this machine: {}",
+            listed(&l.not_ordered)
         ),
     );
     left(

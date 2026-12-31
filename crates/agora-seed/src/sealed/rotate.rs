@@ -386,11 +386,12 @@ pub async fn rotate_keys(
          marker): a rotation now would strand the entries already sealed. Finish it first with \
          `agora-seed sealed-enroll --agent {id}`, then rotate. Nothing was written or sent"
     );
-    anyhow::ensure!(
-        !AgentSeal::new(&agent_dir, id).is_erasing().await?,
-        "agent {id} has an erase that isn't finished, whose entries are signed with the keys it \
-         has now: finish that (`memory-erase`) first. Nothing was written or sent"
-    );
+    if let Some(command) = super::memory::under_way(&AgentSeal::new(&agent_dir, id)).await? {
+        anyhow::bail!(
+            "agent {id} has an erase or a restore that isn't finished, whose entries are signed \
+             with the keys it has now: finish that (`{command}`) first. Nothing was written or sent"
+        );
+    }
     // The session lock either way (`take_idle` holds it and `sealed/lock`
     // for a chained one)
     let _lock = if enrolled {

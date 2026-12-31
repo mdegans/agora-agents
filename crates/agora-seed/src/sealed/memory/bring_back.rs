@@ -2,33 +2,163 @@
 //! its newest again, as a new version with the operator's reason in it.
 //! Nothing is removed: the versions since stay, and open.
 //!
-//! No intent file: the signed act is in the save that was prepared, and a run
-//! cut after the state was written is finished as a save cut short is
-//! (`AgentSeal::recover_locked`), by this command or by the runner's start.
+//! The same order as an erase ([`super::erase`]): [`Pending`] is written, then
+//! `AgentSeal::prepare_brought_back` seals the new version into
+//! `sealed/erasing.json`, and `AgentSeal::finish_erase` has Agora take it,
+//! records it here, and writes the agent's state. **Cut short,** this command
+//! goes on with the same act; the runner's start only finishes what Agora
+//! took, and drops the rest ([`super::erase::at_start`]). Either way the agent
+//! is told ([`settle`]).
 
 use agora_agentkit::enums::StateEntryKind;
 use agora_agentkit::ids::AgentId;
-use agora_agentkit::reactor::FsStorage;
+use agora_agentkit::reactor::{FsStorage, Storage as _};
 use agora_agentkit::state::SignedStateEntry;
 use agora_agentkit::state::acts::{ActReason, Deed};
-use agora_agentkit::state::outbox::Drained;
-use agora_agentkit::state::storage::Said;
+use agora_agentkit::state::storage::{
+    AgentSeal, EraseApi, EraseError, Said, SealKeys, plaintext_hash,
+};
 use agora_agentkit::state::verify::HeadRef;
 use agora_agentkit::state::versions::Versions;
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 use super::told::{Told, What};
 use super::{Agent, Env, Hand, Operator, VersionName, listed};
+use crate::sealed::acts::no_words;
 use crate::sealed::text::DATE;
 use crate::sealed::version::Reach;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Restored {
     /// The new version.
     pub head: HeadRef,
     pub from: HeadRef,
-    /// It still waits to be sent, and why.
-    pub waits: Option<String>,
+}
+
+const PENDING: &str = "bring-back.json";
+
+/// `sealed/erase/bring-back.json`: which version, so that whoever finishes it
+/// can tell the agent. No reason: that is in the sealed act.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Pending {
+    at: DateTime<Utc>,
+    from: HeadRef,
+    /// The last entry before it.
+    after: HeadRef,
+}
+
+fn path(seal: &AgentSeal) -> std::path::PathBuf {
+    super::erase::dir(seal).join(PENDING)
+}
+
+/// Which version is being brought back.
+pub(super) fn begun(seal: &AgentSeal) -> Option<String> {
+    let pending = Pending::load(seal).ok().flatten()?;
+    Some(listed(&[pending.from]))
+}
+
+/// Whether a restore the operator began waits to be finished or settled.
+pub fn is_pending(seal: &AgentSeal) -> std::io::Result<bool> {
+    std::fs::exists(path(seal))
+}
+
+impl Pending {
+    fn load(seal: &AgentSeal) -> anyhow::Result<Option<Self>> {
+        let path = path(seal);
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).map_err(|e| {
+                anyhow::anyhow!(
+                    "{} doesn't parse ({:?}). It says which version of the agent's was being \
+                     brought back: put it back from a backup",
+                    path.display(),
+                    e.classify()
+                )
+            })?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    fn forget(seal: &AgentSeal) -> anyhow::Result<()> {
+        std::fs::remove_file(path(seal))?;
+        super::erase::sync(&[&super::erase::dir(seal)])
+    }
+}
+
+/// After agentkit's part, or a cut before it: tell the agent if the version is
+/// back, and forget [`Pending`]. `None` if it isn't, or there was none. Each
+/// step can be done again.
+pub(super) async fn settle(
+    state_dir: &std::path::Path,
+    seal: &AgentSeal,
+    keys: &SealKeys,
+) -> anyhow::Result<Option<Restored>> {
+    let Some(pending) = Pending::load(seal)? else {
+        return Ok(None);
+    };
+    let (id, agent_dir) = (seal.agent_id(), state_dir.join(seal.agent_id().to_string()));
+    let head = seal.head().await?.context("sealed/head.json is missing")?;
+    let entries = crate::sealed::check::local_entries(seal)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let line = crate::sealed::check::main_line(&entries, &head.head.entry_hash)
+        .unwrap_or_else(|| entries.clone());
+    let back = line.iter().find(|e| {
+        e.entry.kind == StateEntryKind::Snapshot
+            && e.entry.target == Some(pending.from.entry_hash)
+            && e.entry.prev_hash == Some(pending.after.entry_hash)
+    });
+    let Some(back) = back else {
+        Pending::forget(seal)?;
+        return Ok(None);
+    };
+    let state = FsStorage::new(state_dir)
+        .load_raw(id)
+        .await
+        .context("the agent's state won't load")?
+        .value;
+    if head.plaintext_sha256 != Some(plaintext_hash(&state)) {
+        // Told once it is that version's: a start says what is wrong
+        anyhow::bail!(
+            "version {} is in the history again, and the agent's state isn't that one's: another \
+             was written meanwhile. `sealed-restore` makes it the last sealed version's",
+            pending.from.seq
+        );
+    }
+    let opened = seal
+        .open_version(keys, &line, &back.entry_hash())
+        .await
+        .context("opening the version brought back")?;
+    let act = opened
+        .brought_back
+        .and_then(Result::ok)
+        .context("the version brought back holds no act of its operator's")?;
+    let restored = Restored {
+        head: HeadRef {
+            entry_hash: back.entry_hash(),
+            seq: back.entry.seq,
+        },
+        from: pending.from,
+    };
+    crate::sealed::enroll::record_sizes(&agent_dir, restored.head, pending.at, &opened.state);
+    super::told::add(
+        &agent_dir,
+        Told {
+            at: DateTime::from_timestamp_micros(back.entry.created_at).unwrap_or(pending.at),
+            reason: act.reason().clone(),
+            what: What::BroughtBack {
+                act: act.act().reason_sha256,
+                version: pending.from,
+                saved: saved(&line, &pending.from),
+                until: back.entry.seq - 1,
+            },
+        },
+    )?;
+    crate::sealed::crash::point("bring-back:told")?;
+    Pending::forget(seal)?;
+    Ok(Some(restored))
 }
 
 pub(super) fn phrase(version: &HeadRef) -> String {
@@ -49,11 +179,123 @@ pub async fn run(
         "agent {id}'s uploads are stopped, and Agora still holds part of its history. What such a \
          restore does once uploads are on again isn't decided yet. Nothing was changed"
     );
+    let erases = agent.erases(env)?;
+    let agora = erases.as_ref().map(|a| &**a as &dyn EraseApi);
+    if let Some(command) = super::under_way(&agent.seal).await? {
+        anyhow::ensure!(
+            command == super::RESTORE,
+            "agent {id} has something else of its operator's that isn't finished: finish it \
+             (`{command}`) first. Nothing was changed"
+        );
+        let pending = Pending::load(&agent.seal)?.context("what was begun isn't written down")?;
+        version.among(&[pending.from]).map_err(|_| {
+            anyhow::anyhow!(
+                "version {} is being brought back, and that isn't finished. Finish it first: run \
+                 this with that version",
+                pending.from.seq
+            )
+        })?;
+        hand.say(&format!(
+            "Going on with bringing back version {}, begun on {}, with the reason it was signed \
+             for.",
+            pending.from.seq,
+            pending.at.format("%Y-%m-%d %H:%M UTC")
+        ));
+        agent.recovered(env).await?;
+    } else {
+        // Cut before it was sealed, or after it was finished
+        agent.agora_says(env, agora).await?;
+        let before = settle(env.state_dir, &agent.seal, &agent.keys).await?;
+        if let Some(done) = before.filter(|b| version.among(&[b.from]).is_ok()) {
+            agent.rostered(env).await?;
+            return Ok(done);
+        }
+        if let Some(done) = begin(env, &agent, agora, version, reason, operator, hand).await? {
+            return Ok(done);
+        }
+    }
+    let site = crate::sealed::acts::site_or_none(env.api.passkey_site());
+    let done = agent
+        .seal
+        .finish_erase(
+            &agent.keys,
+            agora,
+            &agent.trusted,
+            crate::sealed::acts::signed_by_anyone(&site),
+            &mut FsStorage::new(env.state_dir),
+            true,
+        )
+        .await
+        .map_err(|e| super::unfinished(e, super::RESTORE))?;
+    crate::sealed::crash::point("bring-back:finished")?;
+    // The line says it, whichever run finished
+    let settled = settle(env.state_dir, &agent.seal, &agent.keys).await?;
+    let Some(restored) = settled else {
+        match done.said {
+            Some(Said::No(why)) => anyhow::bail!(
+                "Agora wouldn't take it: {}. Nothing was changed",
+                no_words(why)
+            ),
+            _ => anyhow::bail!(
+                "the version wasn't brought back: the agent's history on Agora went on \
+                 meanwhile. Nothing was changed"
+            ),
+        }
+    };
+    agent.rostered(env).await?;
+    crate::sealed::crash::point("bring-back:rostered")?;
+    tracing::warn!(
+        event_type = "operator_memory_restore",
+        agent_id = %id,
+        from = restored.from.seq,
+        seq = restored.head.seq,
+        "an operator brought back an earlier version of an agent's state"
+    );
+    Ok(restored)
+}
+
+/// Everything up to the first change: send, look, say, have it typed and
+/// signed; then seal it. `Some`: it is the newest already, and nothing was
+/// done.
+async fn begin(
+    env: &Env<'_>,
+    agent: &Agent,
+    agora: Option<&dyn EraseApi>,
+    version: &VersionName,
+    reason: &ActReason,
+    operator: &Operator<'_>,
+    hand: &dyn Hand,
+) -> anyhow::Result<Option<Restored>> {
+    let id = agent.id;
     agent.settled(env).await?;
-    let lock = agent.seal.lock().await?;
-    agent.saved(env, &lock).await?;
-    let mut line = agent.line(env).await?;
-    let versions = Versions::of(&line);
+    if agora.is_some() {
+        let takes = env.api.takes_acts(id, &agent.signing).await.map_err(|e| {
+            anyhow::anyhow!(
+                "Agora couldn't be asked whether it takes versions brought back, so nothing was \
+                 changed: {e}"
+            )
+        })?;
+        anyhow::ensure!(
+            takes,
+            "Agora doesn't take versions brought back yet (its operator has \
+             `AGORA_STATE_ERASURES` off), so nothing was written here either. Try again once it \
+             does"
+        );
+    }
+    {
+        let lock = agent.seal.lock().await?;
+        agent.saved(env, &lock).await?;
+    }
+    if agora.is_some() {
+        agent.all_sent(env).await?;
+    }
+    let ready = agent
+        .seal
+        .erase_ready(agora, &agent.trusted)
+        .await
+        .context("nothing was changed")?;
+    let line = &ready.line;
+    let versions = Versions::of(line);
     let all: Vec<HeadRef> = versions
         .iter()
         .filter(|v| v.kind == StateEntryKind::Snapshot)
@@ -72,123 +314,76 @@ pub async fn run(
             "Version {} is the newest already, brought back as version {}.",
             from.seq, newest.seq
         ));
-    } else {
-        anyhow::ensure!(
-            from != newest,
-            "version {} is the state the agent has now. Nothing was changed",
-            from.seq
-        );
-        anyhow::ensure!(
-            !versions.is_erased(&from.entry_hash),
-            "version {} was erased: there is nothing to go back to. Nothing was changed",
-            from.seq
-        );
-        if agent.reach == Reach::Uploads {
-            let takes = env.api.takes_acts(id, &agent.signing).await.map_err(|e| {
-                anyhow::anyhow!(
-                    "Agora couldn't be asked whether it takes versions brought back, so nothing \
-                     was changed: {e}"
-                )
-            })?;
-            anyhow::ensure!(
-                takes,
-                "Agora doesn't take versions brought back yet (its operator has \
-                 `AGORA_STATE_ERASURES` off), and everything the agent saves after one would \
-                 wait. Nothing was written"
-            );
-        }
-        hand.say(&statement(id, &line, &from, &newest, reason));
-        let phrase = phrase(&from);
-        hand.say(&format!("Type `{phrase}` to go on, anything else to stop:"));
-        anyhow::ensure!(hand.types(&phrase)?, "not confirmed. Nothing was changed");
-        let deed = Deed::BringBack {
-            version: from.entry_hash,
-            after: last.entry_hash(),
-        };
-        let act = operator.sign(id, deed, reason).await?;
-        if agent.reach == Reach::Uploads {
-            let agora = env
-                .api
-                .erases(id, &agent.signing)
-                .map_err(anyhow::Error::msg)?;
-            // An Agora that can't be asked about a restore beforehand says no
-            // when it is sent, if it does: the version then waits, and what
-            // follows it
-            if let Ok(Said::No(why)) = agora.ask(act.signed()).await {
-                anyhow::bail!(
-                    "Agora wouldn't take it: {}. Nothing was changed",
-                    crate::sealed::acts::no_words(why)
-                );
-            }
-        }
-        let site = crate::sealed::acts::site_or_none(env.api.passkey_site());
-        let (prepared, state) = agent
-            .seal
-            .prepare_brought_back(&lock, &agent.keys, &line, &act, &site)
-            .await
-            .context("opening the earlier version: nothing was changed")?;
-        crate::sealed::crash::point("bring-back:prepared")?;
-        // Archives the state here first
-        FsStorage::new(env.state_dir)
-            .save_sealed_raw(id, state.clone())
-            .await
-            .context("writing the earlier state")?;
-        crate::sealed::crash::point("bring-back:state")?;
-        let head = agent.seal.commit(&lock, &prepared).await?;
-        line.push(prepared.item.entry.clone());
-        crate::sealed::enroll::record_sizes(&agent.dir, head, Utc::now(), &state);
-        crate::sealed::crash::point("bring-back:committed")?;
+        return Ok(Some(Restored { head: newest, from }));
     }
-    // What stands on the line now, by this run or one cut before it said so
-    let done = line.last().context("the history is empty")?;
-    let act = agent
-        .seal
-        .open_version(&agent.keys, &line, &done.entry_hash())
-        .await?
-        .brought_back
-        .and_then(Result::ok)
-        .context("the version brought back holds no act of its operator's")?;
-    super::told::add(
-        &agent.dir,
-        Told {
-            at: DateTime::from_timestamp_micros(done.entry.created_at).unwrap_or_else(Utc::now),
-            reason: act.reason().clone(),
-            what: What::BroughtBack {
-                act: act.act().reason_sha256,
-                version: from,
-                saved: saved(&line, &from),
-                until: done.entry.seq - 1,
-            },
-        },
-    )?;
-    crate::sealed::crash::point("bring-back:told")?;
-    agent.rostered(env).await?;
-    let head = HeadRef {
-        entry_hash: done.entry_hash(),
-        seq: done.entry.seq,
-    };
-    drop(lock);
-    crate::sealed::crash::point("bring-back:rostered")?;
-    let waits = match agent.reach {
-        Reach::Uploads => match agent.send(env).await {
-            Ok(Drained::Ran(r)) if r.waiting == 0 => None,
-            Ok(Drained::Ran(r)) if let Some((_, why)) = r.waits => {
-                Some(crate::sealed::acts::no_words(why))
-            }
-            Ok(other) => Some(format!("{other:?}")),
-            Err(e) => Some(e),
-        },
-        _ => None,
-    };
-    tracing::warn!(
-        event_type = "operator_memory_restore",
-        agent_id = %id,
-        from = from.seq,
-        seq = head.seq,
-        sent = waits.is_none(),
-        "an operator brought back an earlier version of an agent's state"
+    anyhow::ensure!(
+        from != newest,
+        "version {} is the state the agent has now. Nothing was changed",
+        from.seq
     );
-    Ok(Restored { head, from, waits })
+    anyhow::ensure!(
+        !versions.is_erased(&from.entry_hash),
+        "version {} was erased: there is nothing to go back to. Nothing was changed",
+        from.seq
+    );
+    if agora.is_some() {
+        let lock = agent.seal.lock().await?;
+        crate::sealed::acts::bring_here(
+            &agent.seal,
+            &lock,
+            &agent.keys,
+            env.api,
+            line,
+            &ready.aside,
+        )
+        .await?;
+    }
+    hand.say(&statement(id, line, &from, &newest, reason));
+    let phrase = phrase(&from);
+    hand.say(&format!("Type `{phrase}` to go on, anything else to stop:"));
+    anyhow::ensure!(hand.types(&phrase)?, "not confirmed. Nothing was changed");
+    let after = HeadRef {
+        entry_hash: last.entry_hash(),
+        seq: last.entry.seq,
+    };
+    let deed = Deed::BringBack {
+        version: from.entry_hash,
+        after: after.entry_hash,
+    };
+    let act = operator.sign(id, deed, reason).await?;
+    let pending = Pending {
+        at: Utc::now(),
+        from,
+        after,
+    };
+    crate::sealed::write_private(&path(&agent.seal), &serde_json::to_vec_pretty(&pending)?)
+        .context("writing down the restore before it is begun")?;
+    crate::sealed::crash::point("bring-back:pending")?;
+    let site = crate::sealed::acts::site_or_none(env.api.passkey_site());
+    let prepared = {
+        let lock = agent.seal.lock().await?;
+        agent
+            .seal
+            .prepare_brought_back(
+                &lock,
+                &agent.keys,
+                &ready,
+                &act,
+                &site,
+                &FsStorage::new(env.state_dir),
+            )
+            .await
+    };
+    if let Err(e) = prepared {
+        Pending::forget(&agent.seal)?;
+        let what = match &e {
+            EraseError::NotSaved => super::NOT_SAVED,
+            _ => "opening the earlier version: nothing was changed",
+        };
+        return Err(anyhow::Error::new(e).context(what));
+    }
+    crate::sealed::crash::point("bring-back:prepared")?;
+    Ok(None)
 }
 
 fn saved(line: &[SignedStateEntry], version: &HeadRef) -> Option<DateTime<Utc>> {

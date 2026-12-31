@@ -37,7 +37,9 @@ use agora_agentkit::state::acts::{
     ACT_VERSION, ActProof, ActReason, Deed, SealedStateAct, SignedStateAct, StateAct,
 };
 use agora_agentkit::state::outbox::{AgoraOutbox, Drained};
-use agora_agentkit::state::storage::{AgentSeal, Recovery, SealKeys, SealLock, plaintext_hash};
+use agora_agentkit::state::storage::{
+    AgentSeal, EraseApi, EraseError, Recovery, SealKeys, SealLock, plaintext_hash,
+};
 use agora_agentkit::state::verify::{HeadRef, TrustedKeys};
 use anyhow::Context as _;
 
@@ -48,6 +50,45 @@ use super::{KeyStore, SealedEnrolment};
 /// Refused before anything is done: the reason says the thing itself.
 const WORDS_IN_REASON: &str = "the reason holds the words themselves. The agent reads \
      it, and it is kept for good, so say what it was without repeating it. Nothing was changed";
+
+const ERASE: &str = "memory-erase";
+const RESTORE: &str = "memory-restore";
+
+/// The command that finishes what is written in `sealed/erasing.json`, if
+/// anything is. While it is, nothing of the agent is sealed.
+pub async fn under_way(seal: &AgentSeal) -> std::io::Result<Option<&'static str>> {
+    if !seal.is_erasing().await? {
+        return Ok(None);
+    }
+    Ok(Some(if erase::is_pending(seal)? {
+        ERASE
+    } else if bring_back::is_pending(seal)? {
+        RESTORE
+    } else {
+        // Its own erases, written again on a line that changed
+        "sealed-accept --rebase"
+    }))
+}
+
+/// `finish_erase` stopped, and what was begun is still there.
+fn unfinished(e: EraseError, command: &str) -> anyhow::Error {
+    let more = match e.passes() {
+        true => "",
+        false => {
+            ". Should it say the same again: the runner's next start keeps what Agora took, and \
+             drops the rest"
+        }
+    };
+    anyhow::Error::new(e).context(format!(
+        "it is begun and not finished. The agent has no session until it is: run `{command}` for \
+         it again{more}"
+    ))
+}
+
+/// The state would be lost if another took its place.
+const NOT_SAVED: &str = "the agent's state now is in no version of its history: it was written \
+     unsealed. Let the runner load the agent first, whose next session saves it, and then run this \
+     again. Nothing was changed";
 
 /// What a command works with.
 pub struct Env<'a> {
@@ -280,11 +321,23 @@ impl Agent {
                 "run that again",
             ));
         }
-        if self.seal.is_erasing().await? {
+        if let Some(command) = under_way(&self.seal).await? {
             return Err(wait(
-                "has an erase that isn't finished",
-                "finish it (`memory-erase`)",
+                "has an erase or a restore that isn't finished",
+                &format!("finish it (`{command}`)"),
             ));
+        }
+        // Finished, and the agent not told yet
+        for (command, waits) in [
+            (ERASE, erase::is_pending(&self.seal)?),
+            (RESTORE, bring_back::is_pending(&self.seal)?),
+        ] {
+            if waits {
+                return Err(wait(
+                    "has an erase or a restore whose last steps aren't done",
+                    &format!("run `{command}` again, or start the runner,"),
+                ));
+            }
         }
         if super::enroll::is_resuming(&self.dir)? {
             return Err(wait(
@@ -318,14 +371,83 @@ impl Agent {
         let now = plaintext_hash(&self.state(env).await?);
         match self.seal.recover_locked(lock, Some(&now)).await? {
             Recovery::Intact(_) | Recovery::Committed(_) => Ok(()),
+            Recovery::SealFailed(..) => anyhow::bail!("agent {}: {NOT_SAVED}", self.id),
             other => {
                 tracing::warn!(agent_id = %self.id, found = ?other, "not its last sealed state");
                 anyhow::bail!(
-                    "agent {}'s state isn't its last sealed version: the runner's next start says \
-                     why. Nothing was changed",
+                    "agent {}'s state now is in no version of its history. Start the runner first: \
+                     as it loads the agent it says why, and what to do. Then run this again. \
+                     Nothing was changed",
                     self.id
                 )
             }
+        }
+    }
+
+    /// Agora, for an agent that uploads.
+    fn erases<'a>(
+        &'a self,
+        env: &Env<'a>,
+    ) -> anyhow::Result<Option<Box<dyn EraseApi + Send + 'a>>> {
+        match self.reach {
+            Reach::Uploads => env
+                .api
+                .erases(self.id, &self.signing)
+                .map(Some)
+                .map_err(anyhow::Error::msg),
+            _ => Ok(None),
+        }
+    }
+
+    /// Finish a save that was cut, whatever else the state is found to be: to
+    /// go on with something begun, which may be about to replace it.
+    async fn recovered(&self, env: &Env<'_>) -> anyhow::Result<()> {
+        let now = plaintext_hash(&self.state(env).await?);
+        self.seal.recover(Some(&now)).await?;
+        Ok(())
+    }
+
+    /// With something of a command's still written down and nothing under way:
+    /// have Agora say what it took of it, which is recorded here, so that the
+    /// last steps go by that. It may have been given up at a start when Agora
+    /// refused to answer.
+    async fn agora_says(&self, env: &Env<'_>, agora: Option<&dyn EraseApi>) -> anyhow::Result<()> {
+        if !erase::is_pending(&self.seal)? && !bring_back::is_pending(&self.seal)? {
+            return Ok(());
+        }
+        self.recovered(env).await?;
+        let site = super::acts::site_or_none(env.api.passkey_site());
+        self.seal
+            .finish_erase(
+                &self.keys,
+                agora,
+                &self.trusted,
+                super::acts::signed_by_anyone(&site),
+                &mut FsStorage::new(env.state_dir),
+                false,
+            )
+            .await
+            .context(
+                "an erase or a restore was begun before, and what became of it has to be known \
+                 first. Nothing was changed",
+            )?;
+        self.rostered(env).await
+    }
+
+    /// Send what waits; refuse if any of it still does.
+    async fn all_sent(&self, env: &Env<'_>) -> anyhow::Result<()> {
+        if self.seal.outbox().await?.is_empty() {
+            return Ok(());
+        }
+        match self.send(env).await {
+            Ok(Drained::Ran(r)) if r.waiting == 0 => Ok(()),
+            Ok(other) => anyhow::bail!(
+                "what the agent saved last has to be on Agora first, and wasn't taken: {other:?}. \
+                 Nothing was changed"
+            ),
+            Err(e) => anyhow::bail!(
+                "what the agent saved last has to be on Agora first: {e}. Nothing was changed"
+            ),
         }
     }
 

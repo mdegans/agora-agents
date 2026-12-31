@@ -96,6 +96,8 @@ pub enum DrainOutcome {
     /// Uploading was switched off mid-drain, after `uploaded`, and after
     /// `healed` damaged blobs were sent again.
     Withdrawn { uploaded: usize, healed: usize },
+    /// An operator's erase or restore isn't finished: nothing sent until it is.
+    Erasing,
     /// The upload failed (retried at the next wake, or held after a 422).
     Failed,
 }
@@ -596,6 +598,14 @@ impl Drainer {
                 return self.record(id, DrainOutcome::LocalOnly);
             }
             Ok(Drained::NotEnrolled) => return self.record(id, DrainOutcome::NotEnrolled),
+            Ok(Drained::Erasing) => {
+                tracing::warn!(
+                    event_type = "sealed_state_upload_waits_for_erase",
+                    agent_id = %id,
+                    "an erase or a restore of the agent's isn't finished: nothing sent until it is"
+                );
+                return self.record(id, DrainOutcome::Erasing);
+            }
             Ok(Drained::Withdrawn { uploaded, healed }) => {
                 tracing::info!(
                     event_type = "sealed_state_upload_withdrawn",

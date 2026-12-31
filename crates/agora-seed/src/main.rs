@@ -3008,6 +3008,9 @@ struct StartFound {
     unopenable: Vec<(AgentId, String, sealed::check::Unopenable)>,
     /// Erases cut short, for one alert.
     unfinished: Vec<(AgentId, String, sealed::check::Unfinished)>,
+    /// Records that don't verify and hold up the removal of erased content,
+    /// not told of yet.
+    blocked: Vec<(AgentId, String, Vec<agora_agentkit::state::verify::HeadRef>)>,
     /// Records that couldn't be read, with no erase found unfinished.
     unread: Vec<(AgentId, String)>,
     /// The agents held, with their hold and its alert, sent at
@@ -3090,6 +3093,32 @@ impl StartFound {
         }
         if let Some(alert) = sealed::check::unread_summary(&self.unread) {
             ctx.alerts.notify(alert);
+        }
+        for (id, name, records) in &self.blocked {
+            let mut alert = alerts::Alert::new(
+                alerts::AlertKind::SealedStateEraseStopped,
+                format!(
+                    "{name}: what was erased of its history is still on this machine: {} \
+                     record(s) don't verify",
+                    records.len()
+                ),
+            )
+            .agent(name, *id);
+            for r in records {
+                alert = alert.detail(
+                    "record",
+                    format!("{} (head {})", r.seq, r.entry_hash.to_hex()),
+                );
+            }
+            // Awaited: only a mail that went out counts as told
+            if ctx.alerts.dispatch(alert, alerts::TELL_TIMEOUT).await
+                && let Err(e) = sealed::memory::erase::mark_records_told(
+                    &ctx.state_dir.join(id.to_string()),
+                    records,
+                )
+            {
+                tracing::warn!(agent_id = %id, error = %format!("{e:#}"), "told again at the next start");
+            }
         }
         if let Some(alert) = sealed::check::unfinished_summary(&self.unfinished) {
             ctx.alerts.notify(alert);
@@ -3210,29 +3239,49 @@ async fn check_agent(
     let settle = async |evidence| {
         sealed::memory::erase::at_start(ctx.state_dir, ctx.keys, ctx.api, id, evidence).await
     };
+    let command =
+        sealed::memory::under_way(&agora_agentkit::state::storage::AgentSeal::new(&dir, id))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or("memory-erase");
     let unfinished = |why: String, skipped: &mut Vec<Skipped>| {
         skipped.push(Skipped::new(
             id,
             Some(name.clone()),
             "erase",
-            format!("an erase of its saved history isn't finished: {why}"),
+            format!("an erase or a restore in its saved history isn't finished: {why}"),
         ));
         ctx.alerts.notify(
             alerts::Alert::new(
                 alerts::AlertKind::SealedStateErasing,
-                format!("{name}: an erase isn't finished, so it has no session"),
+                format!("{name}: an erase or a restore isn't finished, so it has no session"),
             )
             .agent(&name, id)
             .detail("why", &why)
             .detail(
                 "finish",
-                format!("agora-seed memory-erase --agent {id} (with the runner stopped)"),
+                format!("agora-seed {command} --agent {id} (with the runner stopped)"),
             ),
         );
         false
     };
-    if let sealed::memory::erase::AtStart::Unfinished(why) = settle(false).await {
-        return unfinished(why, skipped);
+    let gave_up = |why: String| {
+        ctx.alerts.notify(
+            alerts::Alert::new(
+                alerts::AlertKind::SealedStateEraseStopped,
+                format!("{name}: an erase or a restore that was begun is given up"),
+            )
+            .agent(&name, id)
+            .detail("what became of it", why),
+        );
+    };
+    let mut blocked = Vec::new();
+    match settle(false).await {
+        sealed::memory::erase::AtStart::Unfinished(why) => return unfinished(why, skipped),
+        sealed::memory::erase::AtStart::Dropped(why) => gave_up(why),
+        sealed::memory::erase::AtStart::Blocked { records, .. } => blocked = records,
+        _ => {}
     }
     let (mut outcome, mut checked) = check(hash, sizes).await;
     // Agora ahead, or content here of a version that was erased: what an erase
@@ -3243,10 +3292,20 @@ async fn check_agent(
             hold: Some(sealed::check::Hold::Fork),
             ..
         }
-    ) || checked.unfinished.is_some_and(|u| u.left > 0);
+    ) || checked.unfinished.is_some_and(|u| u.left + u.to_fetch > 0);
+    let mut not_ordered = None;
     if evidence {
         match settle(true).await {
             sealed::memory::erase::AtStart::Nothing => {}
+            sealed::memory::erase::AtStart::NotOrdered(why) => not_ordered = Some(why),
+            // Only what was begun is given up, and that was settled above
+            sealed::memory::erase::AtStart::Dropped(why) => gave_up(why),
+            sealed::memory::erase::AtStart::Blocked { records, changed } => {
+                if changed {
+                    (outcome, checked) = check(hash, sizes).await;
+                }
+                blocked.extend(records);
+            }
             sealed::memory::erase::AtStart::Settled => {
                 (outcome, checked) = check(hash, sizes).await;
             }
@@ -3277,6 +3336,13 @@ async fn check_agent(
     if checked.unfinished.is_some_and(|u| !u.found()) {
         found.unread.push((id, name.clone()));
     }
+    blocked.sort_by_key(|r| (r.seq, r.entry_hash.to_hex()));
+    blocked.dedup();
+    let held_up = !blocked.is_empty();
+    let new = sealed::memory::erase::records_not_told(&dir, &blocked);
+    if !new.is_empty() {
+        found.blocked.push((id, name.clone(), new));
+    }
     if let Some(u) = checked.unfinished.filter(|u| u.found()) {
         tracing::error!(
             event_type = "sealed_state_erase_unfinished",
@@ -3287,7 +3353,10 @@ async fn check_agent(
             unread = u.unread,
             "an erase of the agent's saved history was cut short"
         );
-        found.unfinished.push((id, name.clone(), u));
+        // Its records were named once: not again at every start
+        if !held_up || u.owed > 0 {
+            found.unfinished.push((id, name.clone(), u));
+        }
     }
     if let Some(u) = checked.unopenable {
         tracing::warn!(
@@ -3410,12 +3479,16 @@ async fn check_agent(
                     .held()
                     .await
                     .ok();
-                found.held.push((
-                    id,
-                    name.clone(),
-                    hold,
-                    sealed::check::hold_alert(hold, id, &name, held.as_ref()),
-                ));
+                let mut alert = sealed::check::hold_alert(hold, id, &name, held.as_ref());
+                if let Some(why) = &not_ordered {
+                    alert = alert.detail(
+                        "erase",
+                        format!(
+                            "{why}. A rebase would go on with that erase: find out who made it first"
+                        ),
+                    );
+                }
+                found.held.push((id, name.clone(), hold, alert));
                 run.held.push(id);
             }
             // Asked of Agora only for an agent that uploads
@@ -6386,7 +6459,12 @@ mod tests {
         let (other, _, _) = sealed::check::tests::enrolled_local(&root).await;
         let state_dir = root.join("state");
         let begun = dir.join("sealed/erasing.json");
-        std::fs::write(&begun, b"{ cut").unwrap();
+        // Begun with Agora, which this one doesn't ask: only it can say
+        std::fs::write(
+            &begun,
+            br#"{ "agora": true, "act": null, "accepted": [], "items": [] }"#,
+        )
+        .unwrap();
         let sent = alerts::testing::Recorder::default();
         let alerter = alerts::testing::recording(&root, &sent);
         let api = sealed::api::fake::FakeApi::new();
@@ -6428,13 +6506,20 @@ mod tests {
             .replace("=\r\n", "")
             .replace("=\n", "");
         for says in [
-            "an erase isn't finished, so it has no session",
-            "memory-erase --agent",
+            "an erase or a restore isn't finished, so it has no session",
+            "sealed-accept --rebase --agent",
         ] {
             assert!(mails.contains(says), "{says}: {mails}");
         }
-        std::fs::remove_file(&begun).unwrap();
+        // One that can't be read stops nobody for good: it is kept beside
+        std::fs::write(&begun, b"{ cut").unwrap();
         assert_eq!(start(&mut Vec::new()).await, [erasing, other]);
+        assert!(!begun.exists());
+        let kept = std::fs::read_dir(dir.join("sealed")).unwrap().filter(|f| {
+            let name = f.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("erasing.json.damaged.")
+        });
+        assert_eq!(kept.count(), 1);
     }
 
     /// Agora's copy of one agent's history fails verification while its

@@ -73,6 +73,8 @@ struct Agora {
     takes: Mutex<Option<usize>>,
     /// It takes a tombstone and serves the content all the same.
     keeps: Mutex<bool>,
+    /// It answers, and refuses this agent every call.
+    denies: Mutex<bool>,
     calls: Mutex<Vec<String>>,
     /// The call, counted from 0, whose answer is lost, and whether nothing is
     /// answered, or done, after it.
@@ -185,6 +187,9 @@ impl Agora {
     }
 
     fn answer(&self, method: &str, path: &str, body: &[u8]) -> Answer {
+        if *self.denies.lock().unwrap() {
+            return said(401, json!({ "error": "who is that" }));
+        }
         let route = path.rsplit("/api/state/").next().unwrap();
         let sha = || -> Sha256Hex { route.rsplit('/').next().unwrap().parse().unwrap() };
         match (method, route.split(['/', '?']).next().unwrap()) {
@@ -267,6 +272,15 @@ impl Agora {
             let sha = e.blob.as_ref().unwrap().sha256;
             self.erased.lock().unwrap().insert(sha);
             self.blobs.lock().unwrap().remove(&sha);
+        }
+        if e.kind == StateEntryKind::Snapshot && e.target.is_some() {
+            let Some(act) = &sent.act else {
+                return said(400, json!({ "error": "no act came with it" }));
+            };
+            act.fits(e).unwrap();
+            if let Err(no) = self.act_allowed(act) {
+                return no;
+            }
         }
         if e.kind == StateEntryKind::Deleted {
             let act = sent.act.as_ref().expect("a tombstone comes with its act");
@@ -616,28 +630,36 @@ async fn a_search_looks_everywhere_and_the_agent_is_told() {
     assert!(!holds(format!("{e:#}").as_bytes()), "{e:#}");
 }
 
+/// The steps of a restore, in order. From the third on Agora can have it.
+const BACK_CUTS: [&str; 5] = [
+    "bring-back:pending",
+    "bring-back:prepared",
+    "bring-back:finished",
+    "bring-back:told",
+    "bring-back:rostered",
+];
+
 /// An earlier version becomes the newest, and nothing goes. Cut anywhere, it
 /// is one new version, told once.
 #[tokio::test]
 async fn an_earlier_version_is_brought_back_once() {
-    let cuts = [
-        None,
-        Some("bring-back:prepared"),
-        Some("bring-back:state"),
-        Some("bring-back:committed"),
-        Some("bring-back:told"),
-        Some("bring-back:rostered"),
-    ];
+    let cuts = std::iter::once(None).chain(BACK_CUTS.map(Some));
+    let cuts: Vec<Option<&str>> = cuts.collect();
     for uploads in [true, false] {
-        for cut in cuts {
+        for &cut in &cuts {
             let f = Fleet::new(uploads).await;
             if let Some(cut) = cut {
                 crash::at(cut);
-                f.restore("5").await.err().unwrap();
+                let e = format!("{:#}", f.restore("5").await.err().unwrap());
+                assert!(e.contains(cut), "{cut}: {e}");
+                if f.seal().is_erasing().await.unwrap() {
+                    assert_eq!(cut, "bring-back:prepared");
+                    let e = format!("{:#}", f.restore("4").await.err().unwrap());
+                    assert!(e.contains("version 5 is being brought back"), "{e}");
+                }
             }
             let done = f.restore("5").await.unwrap();
             assert_eq!((done.head.seq, done.from.seq), (7, 5), "{cut:?}");
-            assert_eq!(done.waits, None, "{cut:?}");
             let line = f.line().await;
             assert_eq!(line.len(), 8, "{cut:?}");
             let k = f.keys.seal_keys(f.id).unwrap();
@@ -665,6 +687,104 @@ async fn an_earlier_version_is_brought_back_once() {
     let f = Fleet::new(false).await;
     let e = format!("{:#}", f.restore("6").await.err().unwrap());
     assert!(e.contains("the state the agent has now"), "{e}");
+}
+
+/// The runner's start instead: what was taken is the agent's state, and it is
+/// told; before that, nothing happened. It runs and saves.
+#[tokio::test]
+async fn a_start_settles_a_restore_cut_anywhere() {
+    for uploads in [true, false] {
+        for (n, cut) in BACK_CUTS.into_iter().enumerate() {
+            let f = Fleet::new(uploads).await;
+            let before = f.files();
+            crash::at(cut);
+            f.restore("5").await.err().unwrap();
+            let settled = f.at_start().await;
+            assert_eq!(
+                matches!(settled, erase::AtStart::Nothing),
+                // Nothing was sealed yet, or all is done
+                n == 0 || n >= 3 && !matches!(cut, "bring-back:told"),
+                "{cut}: {settled:?}"
+            );
+            assert!(!f.seal().is_erasing().await.unwrap());
+            assert!(!bring_back::is_pending(&f.seal()).unwrap(), "{cut}");
+            // Kept only here, the act counts as it is
+            let done = n >= 2 || (n == 1 && !uploads);
+            if !done {
+                assert_eq!(f.files(), before, "{cut}");
+            }
+            let (seat, _) = f.starts(if done { 5 } else { 6 }, false).await;
+            assert_eq!(
+                seat.join("\n").contains("brought back version 5"),
+                done,
+                "{cut}"
+            );
+            assert_eq!(told::load(&f.dir).unwrap().len(), usize::from(done));
+            assert!(matches!(f.at_start().await, erase::AtStart::Nothing));
+            save(&f.root, f.id, state(7, false)).await;
+            assert!(f.seal().seal_failed().await.unwrap().is_none(), "{cut}");
+            f.starts(7, false).await;
+        }
+    }
+}
+
+/// Any one answer of Agora's lost, or none from then on: the command goes on
+/// when it is run again, or the start settles it.
+#[tokio::test]
+async fn an_answer_lost_in_a_restore_is_made_up_for() {
+    let calls = {
+        let f = Fleet::new(true).await;
+        let before = f.agora.calls.lock().unwrap().len();
+        f.restore("5").await.unwrap();
+        before..f.agora.calls.lock().unwrap().len()
+    };
+    assert!(calls.len() > 4, "{calls:?}");
+    let one = async |lost: usize, start: bool| {
+        let f = Fleet::new(true).await;
+        let before = f.files();
+        *f.agora.lose.lock().unwrap() = Some((lost, true));
+        let done = f.restore("5").await;
+        let erasing = f.seal().is_erasing().await.unwrap();
+        if erasing {
+            let settled = f.at_start().await;
+            assert!(
+                matches!(settled, erase::AtStart::Unfinished(_)),
+                "{lost}: {settled:?}"
+            );
+        }
+        *f.agora.lose.lock().unwrap() = None;
+        if done.is_err() && !erasing {
+            assert_eq!(f.files(), before, "{lost}: nothing was begun");
+        }
+        if erasing && start {
+            let settled = f.at_start().await;
+            assert!(matches!(settled, erase::AtStart::Settled), "{settled:?}");
+            let line = f.line().await;
+            assert_eq!(*f.agora.chain.lock().unwrap(), line, "{lost}");
+            let back = line.len() == 8;
+            f.starts(if back { 5 } else { 6 }, false).await;
+            assert_eq!(told::load(&f.dir).unwrap().len(), usize::from(back));
+        }
+        f.restore("5").await.unwrap();
+        let line = f.line().await;
+        assert_eq!((line.len(), line[7].entry.seq), (8, 7), "{lost}");
+        assert_eq!(*f.agora.chain.lock().unwrap(), line, "{lost}");
+        f.starts(5, false).await;
+        assert_eq!(told::load(&f.dir).unwrap().len(), 1, "{lost}");
+    };
+    std::thread::scope(|threads| {
+        for lost in calls {
+            for start in [false, true] {
+                threads.spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(one(lost, start))
+                });
+            }
+        }
+    });
 }
 
 /// An agent nothing was done to reads what it read before; after a search,

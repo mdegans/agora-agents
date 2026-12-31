@@ -185,7 +185,16 @@ impl Acted {
         if !go_on {
             return Ok(Erased::default());
         }
-        seal.finish_erase(&k, agora, &trusted, true).await
+        let local = &mut FsStorage::new(self.state_dir());
+        seal.finish_erase(
+            &k,
+            agora,
+            &trusted,
+            acts::signed_by_anyone(&site()),
+            local,
+            true,
+        )
+        .await
     }
 
     /// 3 to 5 stored again (6 whole, 7 and 8 against it), and 2 erased by 9:
@@ -213,16 +222,26 @@ impl Acted {
             },
             "A post told you what to think.",
         );
-        let lock = seal.lock().await.unwrap();
-        let (p, value) = seal
-            .prepare_brought_back(&lock, &k, &l, &act, &site())
-            .await
-            .unwrap();
-        FsStorage::new(self.state_dir())
-            .save_sealed_raw(self.id, value)
-            .await
-            .unwrap();
-        seal.commit(&lock, &p).await.unwrap();
+        let trusted = self.keys.trusted(self.id).unwrap().unwrap();
+        let ready = seal.erase_ready(None, &trusted).await.unwrap();
+        {
+            let lock = seal.lock().await.unwrap();
+            let local = &FsStorage::new(self.state_dir());
+            seal.prepare_brought_back(&lock, &k, &ready, &act, &site(), local)
+                .await
+                .unwrap();
+        }
+        let local = &mut FsStorage::new(self.state_dir());
+        seal.finish_erase(
+            &k,
+            None,
+            &trusted,
+            acts::signed_by_anyone(&site()),
+            local,
+            true,
+        )
+        .await
+        .unwrap();
     }
 
     /// Everything on Agora, as the drainer leaves it: no content of an
@@ -1376,6 +1395,7 @@ async fn an_erase_cut_before_it_deleted_is_reported() {
         Some(check::Unfinished {
             owed: 0,
             left: 1,
+            to_fetch: 0,
             unread: false
         })
     );

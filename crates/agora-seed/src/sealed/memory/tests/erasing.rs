@@ -83,7 +83,7 @@ impl Fleet {
         }
     }
 
-    async fn at_start(&self) -> AtStart {
+    pub(super) async fn at_start(&self) -> AtStart {
         self.at_start_with(false).await
     }
 
@@ -451,6 +451,246 @@ async fn an_erase_taken_in_part_is_said_as_that() {
     f.no_name();
 }
 
+/// An Agora that answers, and only to refuse the agent: what was begun is given
+/// up at the first start, said once, and the agent saves. What became of it is
+/// known, and done here, once Agora answers again; until then no copy goes and
+/// none is put back, and no other command begins.
+#[tokio::test]
+async fn an_agora_that_refuses_the_agent_locks_nobody_out() {
+    for taken in [false, true] {
+        let f = Fleet::new(true).await;
+        if taken {
+            // It has the whole erase, and its last answer didn't arrive
+            let calls = {
+                let f = Fleet::new(true).await;
+                f.erase(&["2", "3"], KEY).await.unwrap();
+                let calls = f.agora.calls.lock().unwrap();
+                calls.iter().rposition(|c| c.starts_with("POST ")).unwrap()
+            };
+            *f.agora.lose.lock().unwrap() = Some((calls, true));
+        } else {
+            crash::at("erase:files");
+        }
+        f.erase(&["2", "3"], KEY).await.unwrap_err();
+        *f.agora.lose.lock().unwrap() = None;
+        *f.agora.denies.lock().unwrap() = true;
+        assert!(f.seal().is_erasing().await.unwrap());
+        let AtStart::Dropped(why) = f.at_start().await else {
+            panic!("not given up")
+        };
+        for says in ["The erase of versions 2 (head ", "3 (head ", "isn't known"] {
+            assert!(why.contains(says), "{says}: {why}");
+        }
+        assert!(!why.contains(WHY) && !holds(why.as_bytes()), "{why}");
+        assert!(!f.seal().is_erasing().await.unwrap());
+        let copies = || {
+            let files = f.files();
+            let copies = files
+                .iter()
+                .filter(|(p, _)| p.extension().is_some_and(|x| x == "copy"));
+            copies.count()
+        };
+        assert_eq!(copies(), 2, "they wait");
+        assert!(matches!(f.at_start().await, AtStart::Nothing), "said once");
+        let e = format!("{:#}", f.erase(&["2", "3"], KEY).await.unwrap_err());
+        assert!(e.contains("what became of it has to be known first"), "{e}");
+        assert_eq!(copies(), 2);
+        *f.agora.denies.lock().unwrap() = false;
+        assert!(matches!(f.at_start().await, AtStart::Settled));
+        assert_eq!(copies(), 0);
+        assert_eq!(told::load(&f.dir).unwrap().len(), usize::from(taken));
+        if !taken {
+            assert_eq!(f.files().iter().filter(|(_, b)| holds(b)).count(), 2);
+            assert!(f.erase(&["2", "3"], KEY).await.unwrap().done);
+        }
+        f.erased().await;
+        f.starts(6, false).await;
+    }
+}
+
+/// Uploads stopped while an erase waits: the start asks Agora all the same,
+/// sends nothing, and settles it by what Agora has.
+#[tokio::test]
+async fn an_erase_of_an_agent_stopped_since_is_settled() {
+    let posts = {
+        let f = Fleet::new(true).await;
+        f.erase(&["2", "3"], KEY).await.unwrap();
+        let calls = f.agora.calls.lock().unwrap();
+        calls.iter().rposition(|c| c.starts_with("POST ")).unwrap()
+    };
+    for taken in [false, true] {
+        let f = Fleet::new(true).await;
+        match taken {
+            true => *f.agora.lose.lock().unwrap() = Some((posts, true)),
+            false => crash::at("erase:files"),
+        }
+        f.erase(&["2", "3"], KEY).await.unwrap_err();
+        *f.agora.lose.lock().unwrap() = None;
+        crate::sealed::stop::stop(&f.state_dir(), &f.keys, f.id, "It asked")
+            .await
+            .unwrap();
+        let there = f.agora.chain.lock().unwrap().len();
+        let before = f.agora.calls.lock().unwrap().len();
+        let settled = f.at_start().await;
+        assert!(matches!(settled, AtStart::Settled), "{taken}: {settled:?}");
+        assert_eq!(f.agora.chain.lock().unwrap().len(), there);
+        let calls = f.agora.calls.lock().unwrap()[before..].to_vec();
+        assert!(!calls.is_empty());
+        assert!(calls.iter().all(|c| c.starts_with("GET ")), "{calls:?}");
+        assert!(!f.seal().is_erasing().await.unwrap());
+        assert_eq!(told::load(&f.dir).unwrap().len(), usize::from(taken));
+        let line = f.line().await;
+        let versions = Versions::of(&line);
+        for n in [2, 3] {
+            assert_eq!(versions.is_erased(&line[n].entry_hash()), taken);
+        }
+        save(&f.root, f.id, state(7, false)).await;
+        assert!(f.seal().seal_failed().await.unwrap().is_none());
+    }
+}
+
+/// A record that doesn't verify, beside an erase another machine made: what is
+/// here of it stays, the operator is told which record, once, the command says
+/// so too, and the next erase that goes on without it takes the rest along.
+#[tokio::test]
+async fn a_record_that_holds_up_the_removal_is_told_once() {
+    let f = Fleet::new(true).await;
+    let backup = f.files();
+    f.erase(&["2"], KEY).await.unwrap();
+    for (path, _) in f.files() {
+        std::fs::remove_file(path).unwrap();
+    }
+    for (path, bytes) in &backup {
+        std::fs::write(path, bytes).unwrap();
+    }
+    let line = f.line().await;
+    let sent = std::fs::read_dir(f.dir.join("sealed/sent")).unwrap();
+    let last = sent.map(|f| f.unwrap().path()).max().unwrap();
+    let mut item: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(last).unwrap()).unwrap();
+    item["entry"]["entry"]["seq"] = json!(9);
+    item["entry"]["entry"]["prev_hash"] = json!(line[5].entry_hash());
+    let bad: SignedStateEntry = serde_json::from_value(item["entry"].clone())
+        .unwrap_or_else(|_| panic!("{:?}", item["entry"].as_object().unwrap().keys()));
+    std::fs::write(
+        f.dir.join("sealed/outbox/00000000000000000099-x.displaced"),
+        serde_json::to_vec(&item).unwrap(),
+    )
+    .unwrap();
+    let erased_here = |line: &[SignedStateEntry]| {
+        let blobs = Versions::of(line).erased_blobs().into_iter();
+        let blobs = blobs.filter(|b| f.dir.join("sealed/blobs").join(b.to_hex()).exists());
+        blobs.count()
+    };
+    let sent = crate::alerts::testing::Recorder::default();
+    let alerter = crate::alerts::testing::recording(&f.root, &sent);
+    for start in 0..2 {
+        let state_dir = f.state_dir();
+        let storage = agora_agentkit::reactor::FsStorage::new(&state_dir);
+        let loaded = crate::load_states(&storage, &state_dir).await.unwrap();
+        let mut pool = vec![(f.id, crate::agent_selection_tests::pooled("tarn").1)];
+        crate::sealed_start_check(
+            &mut pool,
+            &loaded.sealed,
+            &f.root,
+            &state_dir,
+            &f.keys,
+            &f.api,
+            &alerter,
+            false,
+            &mut Vec::new(),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(pool.len(), 1, "it runs");
+        assert!(erased_here(&f.line().await) > 0, "{start}");
+    }
+    alerter.flush(std::time::Duration::from_secs(5)).await;
+    let mails: Vec<String> = sent
+        .sent()
+        .iter()
+        .map(|m| m.replace("=\r\n", "").replace("=\n", ""))
+        .collect();
+    let head = bad.entry_hash().to_hex();
+    let named = mails.iter().filter(|m| m.contains(&head)).count();
+    assert_eq!(named, 1, "{mails:#?}");
+    assert!(
+        !mails.iter().any(|m| m.contains("cut short")),
+        "not in the summary too: {mails:#?}"
+    );
+    let e = format!("{:#}", f.erase(&["3"], KEY).await.unwrap_err());
+    assert!(e.contains("don't verify"), "{e}");
+    let report = f.erase_with(&["3"], KEY, &[&head[..12]]).await.unwrap();
+    assert_eq!(erased_here(&f.line().await), 0, "{report:?}");
+}
+
+/// What an erase needs and this machine lacks (a runner before this one swept
+/// it): the start finds that, and fetches it.
+#[tokio::test]
+async fn a_start_fetches_what_an_erase_needs() {
+    let f = Fleet::new(true).await;
+    f.erase(&["2", "3"], KEY).await.unwrap();
+    let line = f.line().await;
+    let marks = line
+        .iter()
+        .filter(|e| crate::sealed::acts::is_mark(e.entry.kind));
+    let blobs: Vec<_> = marks
+        .map(|e| {
+            f.dir
+                .join("sealed/blobs")
+                .join(e.entry.blob.as_ref().unwrap().sha256.to_hex())
+        })
+        .filter(|b| b.exists())
+        .collect();
+    assert!(blobs.len() >= 2, "{blobs:?}");
+    for b in &blobs {
+        std::fs::remove_file(b).unwrap();
+    }
+    let (_, found) = f.starts(6, false).await;
+    let u = found.unfinished.unwrap();
+    assert_eq!((u.owed, u.left, u.unread), (0, 0, false));
+    assert!(u.to_fetch > 0 && u.to_fetch <= blobs.len(), "{u:?}");
+    let settled = f.at_start_with(true).await;
+    assert!(matches!(settled, AtStart::Settled), "{settled:?}");
+    let (_, found) = f.starts(6, false).await;
+    assert_eq!((found.unfinished, found.unopenable), (None, None));
+    let k = f.keys.seal_keys(f.id).unwrap();
+    for e in line
+        .iter()
+        .filter(|e| e.entry.kind == StateEntryKind::Deleted)
+    {
+        f.seal().open_tombstone(&k, &e.entry).await.unwrap();
+    }
+}
+
+/// A state that is in no version would be lost: neither command begins, and it
+/// says what to do.
+#[tokio::test]
+async fn a_state_never_saved_comes_first() {
+    use agora_agentkit::reactor::FsStorage;
+    let f = Fleet::new(true).await;
+    let mut store = FsStorage::new(f.state_dir());
+    store.save_sealed_raw(f.id, state(7, false)).await.unwrap();
+    let refused = async |says: &str| {
+        for e in [
+            f.restore("5").await.err().unwrap(),
+            f.erase(&["2"], KEY).await.unwrap_err(),
+        ] {
+            let e = format!("{e:#}");
+            assert!(e.contains(says) && e.contains("Nothing was changed"), "{e}");
+        }
+    };
+    refused("Start the runner first").await;
+    let now = agora_agentkit::state::storage::plaintext_hash(&state(7, false));
+    f.seal()
+        .record_seal_failed(now, agora_agentkit::state::storage::SealFailureKind::Io)
+        .await
+        .unwrap();
+    refused("Let the runner load the agent first").await;
+    assert!(!f.seal().is_erasing().await.unwrap());
+}
+
 /// Agora that still serves what it said it erased is found out.
 #[tokio::test]
 async fn an_agora_that_keeps_the_content_is_not_done() {
@@ -632,6 +872,29 @@ async fn only_an_agent_that_is_free_and_known() {
     assert!(e.contains("Agora still holds part of its history"), "{e}");
     assert!(f.restore("4").await.is_err());
     assert_eq!(f.files(), before);
+}
+
+/// Beside a restore that was cut, an erase waits, and says what finishes it.
+#[tokio::test]
+async fn an_erase_waits_for_a_restore() {
+    for (cut, says) in [
+        ("bring-back:prepared", "`memory-restore` finishes it"),
+        ("bring-back:finished", "run `memory-restore` again"),
+    ] {
+        let f = Fleet::new(true).await;
+        crash::at(cut);
+        f.restore("5").await.err().unwrap();
+        for versions in [&["2", "3"][..], &[]] {
+            let e = format!("{:#}", f.erase(versions, KEY).await.unwrap_err());
+            let nothing = versions.is_empty() && cut == "bring-back:finished";
+            assert!(
+                e.contains(says) || (nothing && e.contains("no erase of agent")),
+                "{cut}: {e}"
+            );
+        }
+        f.restore("5").await.unwrap();
+        assert!(f.erase(&["2", "3"], KEY).await.unwrap().done);
+    }
 }
 
 /// The way out where the agent's own state has it: back to before, then every

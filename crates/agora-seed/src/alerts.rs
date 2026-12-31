@@ -219,6 +219,10 @@ pub enum AlertKind {
     /// An operator's erase of an agent's saved history was begun and couldn't
     /// be settled at the start: the agent has no session until it is.
     SealedStateErasing,
+    /// An erase or a restore stopped at something that doesn't end by itself:
+    /// given up at a start, or its removal held up by a record that doesn't
+    /// verify. Said once for each.
+    SealedStateEraseStopped,
     /// Agents with a record in `sealed/` that couldn't be read, so that what
     /// is on it (a version set aside, an erase) isn't known. One alert a run.
     SealedStateRecordUnread,
@@ -283,7 +287,7 @@ pub enum AlertKind {
 
 impl AlertKind {
     /// Every configurable kind: the default for `[alerts] events`.
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 48] = [
         Self::GovernanceLogRefused,
         Self::ConstitutionRefused,
         Self::ModelReviewNoAnswer,
@@ -318,6 +322,7 @@ impl AlertKind {
         Self::SealedStateBlobsMissing,
         Self::SealedStateEraseUnfinished,
         Self::SealedStateErasing,
+        Self::SealedStateEraseStopped,
         Self::SealedStateRecordUnread,
         Self::SealedStateAgoraBlobsUnhealable,
         Self::SealedStateRosterStale,
@@ -385,6 +390,7 @@ impl AlertKind {
             Self::SealedStateBlobsMissing => "sealed_state_unopenable",
             Self::SealedStateEraseUnfinished => "sealed_state_erase_unfinished",
             Self::SealedStateErasing => "sealed_state_erasing",
+            Self::SealedStateEraseStopped => "sealed_state_erase_stopped",
             Self::SealedStateRecordUnread => "sealed_state_record_unread",
             Self::SealedStateAgoraBlobsUnhealable => "sealed_state_agora_blobs_unhealable",
             Self::SealedStateRosterStale => "sealed_roster_stale",
@@ -664,15 +670,30 @@ impl AlertKind {
                  and if Agora refuses the key it was signed with, `memory-erase` \
                  erases that version anew. Sealed files still here: something on \
                  this machine still needs them or couldn't be read, as the run \
-                 log says."
+                 log says. Where another machine erased and a record here \
+                 doesn't verify, no start removes anything: the next \
+                 `memory-erase` does, once it goes on without that record \
+                 (`--go-on-without`)."
             }
             Self::SealedStateErasing => {
-                "An erase of this agent's saved history was begun and isn't \
-                 finished, and the start couldn't settle it (Agora wasn't \
-                 reached, as a rule). The agent is left out until it is: what it \
-                 saved meanwhile would not be sealed. The others run. The next \
-                 start tries again; `agora-seed memory-erase --agent <id>` \
-                 finishes the erase, with the runner stopped."
+                "An erase in this agent's saved history, or a restore of an \
+                 earlier version, was begun and isn't finished, and the start \
+                 couldn't settle it (Agora wasn't reached, as a rule). The \
+                 agent is left out until it is: what it saved meanwhile would \
+                 not be sealed. The others run. The next start tries again; \
+                 the command named above finishes it, with the runner stopped."
+            }
+            Self::SealedStateEraseStopped => {
+                "An erase in this agent's saved history, or a restore of an \
+                 earlier version, stopped at something that doesn't end by \
+                 itself. The agent runs and saves. Given up: what is said \
+                 above became of it. Held up by a record: the versions read \
+                 as erased, and their sealed content is still on this \
+                 machine, because one of the records named above may be of a \
+                 copy. Put them back from a backup of the agent's directory, \
+                 and the next start removes the content; or go on without \
+                 them at the next `memory-erase` (`--go-on-without`). This \
+                 is said once for each record."
             }
             Self::SealedStateBlobsMissing => {
                 "At their full check (every 7 to 14 days), chained agents were \

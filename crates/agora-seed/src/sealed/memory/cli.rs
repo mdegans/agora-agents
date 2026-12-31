@@ -315,13 +315,8 @@ pub async fn restore(env: &Env<'_>, args: RestoreArgs) -> anyhow::Result<()> {
     .await?;
     println!(
         "Agent {}: version {} brought back as version {}. The state before it is in its history, \
-         and archived beside state.json. The agent is told at its next session.{}",
-        args.agent,
-        done.from.seq,
-        done.head.seq,
-        done.waits
-            .map(|why| format!("\nIt isn't on Agora yet, and is sent with the next upload: {why}"))
-            .unwrap_or_default()
+         and archived beside state.json. The agent is told at its next session.",
+        args.agent, done.from.seq, done.head.seq
     );
     Ok(())
 }

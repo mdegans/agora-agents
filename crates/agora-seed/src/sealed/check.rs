@@ -1955,7 +1955,7 @@ async fn check_chain(
         if upload == Upload::Never {
             found.vouch = vouch_of(&seal, &line, found.unopenable).await;
         }
-        let unfinished = unfinished(&seal, &line).await;
+        let unfinished = unfinished(&seal, &line, keys).await;
         let mut summary = LineSummary::of(&line);
         // Read as erased, so counted as that
         summary.erased += unfinished.owed;
@@ -2404,6 +2404,9 @@ pub struct Unfinished {
     pub owed: usize,
     /// Sealed files of erased versions that are still here.
     pub left: usize,
+    /// Entries of an erase whose content the line needs and this machine
+    /// lacks: a version stored again, or a reason. A start fetches them.
+    pub to_fetch: usize,
     /// A record that has to be read to tell couldn't be. Alone, no sign of an
     /// erase at all ([`unread_summary`]).
     pub unread: bool,
@@ -2412,14 +2415,14 @@ pub struct Unfinished {
 impl Unfinished {
     /// Whether an erase was found to be unfinished.
     pub fn found(self) -> bool {
-        self.owed + self.left > 0
+        self.owed + self.left + self.to_fetch > 0
     }
 }
 
 /// What is [`Unfinished`] of the erases in `line`. Reads only names and
 /// entries, and nothing more than the set-aside ones where no version was
 /// ever erased.
-async fn unfinished(seal: &AgentSeal, line: &[SignedStateEntry]) -> Unfinished {
+async fn unfinished(seal: &AgentSeal, line: &[SignedStateEntry], keys: &KeyStore) -> Unfinished {
     let mut unread = false;
     let left = Versions::of(line)
         .erased_blobs()
@@ -2444,7 +2447,39 @@ async fn unfinished(seal: &AgentSeal, line: &[SignedStateEntry]) -> Unfinished {
             }
         },
     };
-    Unfinished { owed, left, unread }
+    let to_fetch = to_fetch(seal, line, keys).await;
+    Unfinished {
+        owed,
+        left,
+        to_fetch,
+        unread,
+    }
+}
+
+/// [`Unfinished::to_fetch`]. Asked only of a line with a mark on it.
+async fn to_fetch(seal: &AgentSeal, line: &[SignedStateEntry], keys: &KeyStore) -> usize {
+    let id = seal.agent_id();
+    if !line.iter().any(|e| super::acts::is_mark(e.entry.kind)) {
+        return 0;
+    }
+    let (Some(k), Ok(Some(trusted))) = (keys.seal_keys(id), keys.trusted(id)) else {
+        return 0;
+    };
+    // Whose acts they are doesn't matter to what is here
+    let site = super::acts::site_or_none(None);
+    let by = super::acts::signed_by_anyone(&site);
+    match seal.check_erase(&k, line, &trusted, by, &[], &[]).await {
+        Ok(check) => check.to_fetch.len(),
+        Err(e) => {
+            tracing::warn!(
+                event_type = "sealed_state_erase_unchecked",
+                agent_id = %id,
+                error = %e,
+                "whether everything an erase needs is on this machine couldn't be told"
+            );
+            0
+        }
+    }
 }
 
 /// The run's one alert for agents with a record of their sealed history that
@@ -2494,9 +2529,16 @@ pub fn unfinished_summary(agents: &[(AgentId, String, Unfinished)]) -> Option<Al
             "agent",
             format!(
                 "{name} ({id}): {} tombstone(s) to write again, {} sealed file(s) of erased \
-                 versions still here{}",
+                 versions still here{}{}",
                 u.owed,
                 u.left,
+                match u.to_fetch {
+                    0 => String::new(),
+                    n => format!(
+                        ", {n} version(s) stored again or reason(s) that aren't here and couldn't \
+                         be fetched from Agora"
+                    ),
+                },
                 if u.unread {
                     "; a record of its history couldn't be read, so there may be more (the \
                      run log names it)"

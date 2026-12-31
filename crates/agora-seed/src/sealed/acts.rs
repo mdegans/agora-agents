@@ -28,7 +28,7 @@ use agora_agentkit::reactor::seed::memory::OperatorReason;
 use agora_agentkit::state::SignedStateEntry;
 use agora_agentkit::state::acts::{ActError, PasskeySite, SealedStateAct};
 use agora_agentkit::state::storage::{
-    AgentSeal, Erase, EraseApi, OpenError, Said, SealKeys, SealLock, SetAside,
+    AgentSeal, Erase, EraseApi, OpenError, Operator, Said, SealKeys, SealLock, SetAside,
 };
 use agora_agentkit::state::verify::HeadRef;
 use agora_agentkit::state::versions::Versions;
@@ -257,13 +257,18 @@ pub async fn write_owed(
         ));
     }
     super::crash::point("owed:sent")?;
-    // Prepared by a run of this that was cut short; `memory-erase` has its own
+    let local = &mut agora_agentkit::reactor::FsStorage::new(state_dir);
+    let operator = signed_by_anyone(&site);
+    // Prepared by a run of this that was cut short; the commands have their own
     if cut {
         anyhow::ensure!(
-            !super::memory::erase::is_pending(&seal)?,
-            "an erase of agent {id} isn't finished: `memory-erase` finishes it first"
+            !super::memory::erase::is_pending(&seal)?
+                && !super::memory::bring_back::is_pending(&seal)?,
+            "an erase or a restore of agent {id} isn't finished: finish it first (`{}`)",
+            super::memory::under_way(&seal).await?.unwrap_or_default()
         );
-        seal.finish_erase(&k, agora, &trusted, true).await?;
+        seal.finish_erase(&k, agora, &trusted, operator, local, true)
+            .await?;
     }
     loop {
         let ready = seal.erase_ready(agora, &trusted).await?;
@@ -284,7 +289,9 @@ pub async fn write_owed(
                 .await?;
         }
         super::crash::point("owed:prepared")?;
-        let done = seal.finish_erase(&k, agora, &trusted, true).await?;
+        let done = seal
+            .finish_erase(&k, agora, &trusted, operator, local, true)
+            .await?;
         // One refused stays out, and the others are tried without it
         let Some(refused) = done.not_erased.first() else {
             break;
@@ -505,6 +512,14 @@ pub fn site_or_none(site: Option<PasskeySite>) -> PasskeySite {
         rp_id: String::new(),
         origins: Vec::new(),
     })
+}
+
+/// Whose acts count here: any that is signed. **The runner is told nowhere
+/// which keys its operator has** ([`reason`] has the same gap), so agentkit
+/// can't compare them: an act by another key passes here, and is Agora's to
+/// refuse. When the runner's configuration names them, this is where they go.
+pub fn signed_by_anyone(site: &PasskeySite) -> Operator<'_> {
+    Operator { site, keys: None }
 }
 
 /// Why an act is not this entry's, or not one, in the agent's words.

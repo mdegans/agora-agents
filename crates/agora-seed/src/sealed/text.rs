@@ -613,7 +613,15 @@ mod tests {
                 include_str!("memory/erase.rs"),
                 &[],
                 // The operator's
-                &["DIR", "PENDING", "STAYS", "OFF", "STOPPED", "CURRENT"],
+                &[
+                    "DIR",
+                    "PENDING",
+                    "STAYS",
+                    "OFF",
+                    "STOPPED",
+                    "CURRENT",
+                    "RECORDS_TOLD",
+                ],
             ),
             (
                 "consent/sealed_state/prompt.rs",

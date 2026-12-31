@@ -208,7 +208,7 @@ pub fn note_drained(agent_dir: &Path, id: AgentId, drained: &Drained) {
                 ..Default::default()
             },
         ),
-        Drained::LocalOnly | Drained::NotEnrolled => {}
+        Drained::LocalOnly | Drained::NotEnrolled | Drained::Erasing => {}
     }
 }
 
