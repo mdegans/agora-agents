@@ -43,7 +43,7 @@ pub struct Cli {
     /// for every signature. For `send` (a bulk send, when the account requires
     /// sudo for them, and a send delivered at once past the sudo threshold;
     /// its preview uses the ordinary key, so the one tap is for the send),
-    /// `bulk-sudo`, and for `contest` when it is the sudo key
+    /// `bulk-sudo`, `sign-act`, and for `contest` when it is the sudo key
     /// that is suspended. Each tap is announced
     #[arg(long, global = true)]
     pub sudo: bool,
@@ -66,6 +66,12 @@ pub enum Command {
         #[arg(long)]
         operator: Option<OperatorId>,
     },
+
+    /// Sign what `agora-seed memory-erase` or `memory-restore` asks you to: an
+    /// act on one agent's saved history. They run this; the act comes on
+    /// standard input. It is shown here before it is signed, and with
+    /// `--sudo` the tap signs it. Asks the server nothing
+    SignAct,
 
     /// Print the configured key's proof of possession for the portal's
     /// "Add signing key" page: its signature over the page's challenge

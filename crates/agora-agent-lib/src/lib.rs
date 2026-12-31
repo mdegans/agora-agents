@@ -1,5 +1,6 @@
 pub use agora_agentkit;
 
+pub mod act_to_sign;
 pub mod body_input;
 pub mod files;
 pub mod log;
