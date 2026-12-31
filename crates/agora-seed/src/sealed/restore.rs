@@ -747,6 +747,7 @@ pub async fn restore_with(
         "agent {id}'s sealed/ is gone, and nothing of it is on Agora: there is nothing to \
          restore it from here. Restore `state/{id}/` and `secrets/{id}/` from a backup"
     );
+    super::version::mend_elsewhere(&seal, keys, api, id).await;
     let state_path = agent_dir.join("state.json");
     // A restore cut between FsStorage's archive and its rename leaves the
     // new state as state.json.tmp and the found one archived: found

@@ -34,7 +34,7 @@ use agora_agentkit::govlog::Sha256Hex;
 use agora_agentkit::ids::AgentId;
 use agora_agentkit::reactor::{FsStorage, Storage as _};
 use agora_agentkit::state::SignedStateEntry;
-use agora_agentkit::state::acts::{ActReason, Deed, SealedStateAct};
+use agora_agentkit::state::acts::{ActReason, Deed};
 use agora_agentkit::state::storage::{
     AgentSeal, Erase, EraseApi, EraseCheck, EraseError, Erased, ReopenError, Said, SealError,
     SetAside, plaintext_hash,
@@ -48,11 +48,16 @@ use sha2::Digest as _;
 
 use super::look::{Kind, Looked, Place, everywhere};
 use super::plain::{self, States};
+use super::recovered::{Copy, Standing};
 use super::told::{Files, Told, What};
 use super::words::Words;
-use super::{Agent, Env, Hand, Here, Operator, VersionName, WORDS_IN_REASON, heads_of, listed};
+use super::{
+    Agent, Env, Hand, Here, Note, Operator, VersionName, WORDS_IN_REASON, heads_of, listed,
+};
 use crate::sealed::KeyStore;
-use crate::sealed::acts::{KEYS_NOT_LISTED, Signers, no_words};
+use crate::sealed::acts::{
+    Erasure, KEYS_NEEDED, KEYS_NOT_LISTED, Order, Signers, erasure_of, no_words,
+};
 use crate::sealed::api::SealedApi;
 use crate::sealed::records::Records;
 use crate::sealed::version::Reach;
@@ -68,6 +73,9 @@ pub const STAYS: &str = "What stays, out of this command's reach:
   - this runner's logs of prompts (logs/prompts) and its run logs
   - what the model's provider keeps of past sessions
   - other agents' states, and whatever the agent posted or sent
+  - any copy of a memory kept elsewhere. The one recovered from May 2026 is
+    looked into only where `[memory_restore]` is in the configuration given
+    with `--config`
 ";
 
 /// Agora doesn't take erases yet.
@@ -114,6 +122,14 @@ struct Pending {
     /// Written at a start, for erases it found and didn't begin.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     found: bool,
+    /// Only files go, of versions erased before: what the agent is told once
+    /// they are gone. Its reason is in the clear, as in that notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clears: Option<Told>,
+    /// What this erase says of the copy recovered from May 2026. `None`:
+    /// nobody looked into it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovered: Option<Standing>,
 }
 
 /// A plain file that goes with an erase.
@@ -145,6 +161,9 @@ enum Of {
     },
     /// An old notice of the runner's that quotes the words.
     Notice,
+    /// The copy recovered from May 2026, outside the agent's directory: as
+    /// [`Self::NeverSaved`], only by its name.
+    Recovered,
 }
 
 impl Plain {
@@ -154,6 +173,9 @@ impl Plain {
 
     /// Delete it, wherever it is by now, if it is still that file.
     fn delete(&self, seal: &AgentSeal, agent_dir: &Path) -> anyhow::Result<()> {
+        if self.of == Of::Recovered {
+            return self.delete_recovered();
+        }
         // Still in its place where it was cut before the move
         let was = (!self.stays_aside).then(|| agent_dir.join(&self.was));
         for path in std::iter::once(self.moved(seal)).chain(was) {
@@ -169,6 +191,23 @@ impl Plain {
     }
 }
 
+impl Plain {
+    /// It never was moved. Only the file that was shown, and no link's target.
+    fn delete_recovered(&self) -> anyhow::Result<()> {
+        let path = &self.was;
+        match std::fs::read(path) {
+            Ok(bytes) if sha256(&bytes) == self.sha256 => {
+                std::fs::remove_file(path)
+                    .with_context(|| format!("deleting {}", path.display()))?;
+                sync(&[path.parent().unwrap_or(path)])
+            }
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+}
+
 /// How many of each kind of `files` go.
 fn counted<'a>(files: impl IntoIterator<Item = &'a Plain>) -> Files {
     let mut out = Files::default();
@@ -176,6 +215,7 @@ fn counted<'a>(files: impl IntoIterator<Item = &'a Plain>) -> Files {
         match f.of {
             Of::Version(_) => out.copies += 1,
             Of::Notice => out.notices += 1,
+            Of::Recovered => out.recovered = true,
             Of::NeverSaved { written, unsure } => {
                 out.never_saved.push(written);
                 out.unsure |= unsure;
@@ -218,7 +258,7 @@ impl Pending {
     /// Move the plain copies to where no reader looks. One that changed since
     /// is left, and found again by the last look.
     fn move_away(&self, seal: &AgentSeal, agent_dir: &Path) -> anyhow::Result<()> {
-        for f in &self.files {
+        for f in self.files.iter().filter(|f| f.of != Of::Recovered) {
             let from = agent_dir.join(&f.was);
             match std::fs::read(&from) {
                 Ok(bytes) if sha256(&bytes) == f.sha256 => std::fs::rename(&from, f.moved(seal))
@@ -297,7 +337,13 @@ pub async fn run(
     } else {
         // Cut before it was sealed, or after it was finished
         agent.agora_says(env, agora).await?;
-        let before = settle(&agent.here(env)).await?;
+        let h = agent.here(env);
+        let before = settle(&h).await?;
+        let mut notes = Vec::new();
+        if let Some(back) = super::bring_back::settle(&h, &mut notes).await? {
+            notes.push(back.said().into());
+        }
+        agent.tell(&notes, hand)?;
         if request.versions.is_empty() {
             let Some(before) = before.filter(|b| !b.erased.is_empty()) else {
                 anyhow::bail!(
@@ -312,7 +358,7 @@ pub async fn run(
             env, &agent, agora, &request, words, reason, operator, &signers, hand,
         );
         match begun.await? {
-            Begun::Erase(pending) => pending,
+            Begun::Erase(pending) => *pending,
             Begun::Cleared(report) => return Ok(report),
         }
     };
@@ -392,7 +438,7 @@ const CURRENT: &str = "the state the agent has now, which can't be erased: it wo
 
 /// What [`begin`] came to.
 enum Begun {
-    Erase(Pending),
+    Erase(Box<Pending>),
     /// The versions were erased before: only files beside them were left.
     Cleared(Report),
 }
@@ -413,6 +459,7 @@ async fn begin(
 ) -> anyhow::Result<Begun> {
     let id = agent.id;
     anyhow::ensure!(!words.are_in(reason.as_str()), WORDS_IN_REASON);
+    anyhow::ensure!(agora.is_some() || signers.are_known(), KEYS_NEEDED);
     agent.settled(env).await?;
     if agora.is_some() {
         // Before anybody types or touches anything
@@ -471,10 +518,18 @@ async fn begin(
     if let Some(newest) = newest.filter(|n| hashes.contains(&n.entry_hash)) {
         anyhow::bail!("version {} is {}", newest.seq, CURRENT);
     }
-    let (before, not): (Vec<HeadRef>, Vec<HeadRef>) = pending
-        .versions
-        .iter()
-        .partition(|v| tombstone_of(line, aside, &v.entry_hash).is_some());
+    let (mut before, mut not) = (Vec::new(), Vec::new());
+    for v in &pending.versions {
+        match agent.erasure(signers, line, aside, v).await {
+            Erasure::Ordered(_) => before.push(*v),
+            Erasure::Not => not.push(*v),
+            Erasure::NotOrdered { why, .. } => anyhow::bail!(
+                "version {} has an erase on it already that doesn't count here as yours: {why}. \
+                 Nothing was changed",
+                listed(&[*v])
+            ),
+        }
+    }
     anyhow::ensure!(
         before.is_empty() || not.is_empty(),
         "{} erased before, and {} not. Name the ones to erase now; or only the others, to have \
@@ -513,14 +568,31 @@ async fn begin(
     }) {
         anyhow::bail!("the words are in {CURRENT}");
     }
-    let sorted = sort(agent, &pending, line, aside, &looked)?;
+    let sorted = sort(agent, &pending, signers, line, aside, &looked).await?;
     let clears = !before.is_empty();
-    anyhow::ensure!(
-        !clears || !sorted.goes.is_empty() || !sorted.only.is_empty(),
-        "{} erased before, and nothing beside the history has the words or is a copy of it. \
-         Nothing was changed",
-        listed(&before)
-    );
+    pending.recovered = sorted.standing(agent, &looked, reason, clears);
+    let withheld = super::recovered::withheld(&agent.dir);
+    // It hasn't these words, and waits for somebody to say so
+    let waits = match (&looked.recovered, &withheld) {
+        (
+            Copy::Read {
+                path, matches: 0, ..
+            },
+            Some(_),
+        ) if clears => Some(path.clone()),
+        _ => None,
+    };
+    if clears && sorted.goes.is_empty() && sorted.only.is_empty() && waits.is_none() {
+        if looked.recovered == Copy::None && withheld.is_some() {
+            // There is none to hold back
+            super::recovered::set(&agent.dir, &Standing::Free)?;
+        }
+        anyhow::bail!(
+            "{} erased before, and nothing beside the history has the words or is a copy of it. \
+             Nothing was changed",
+            listed(&before)
+        );
+    }
     pending.files = sorted.goes.clone();
     hand.say(&statement(
         agent, &pending, reason, &looked, &sorted, clears,
@@ -532,21 +604,42 @@ async fn begin(
         ));
         if hand.types(&phrase)? {
             pending.files.push(f.clone());
-        } else {
-            hand.say(&format!("{} stays.", f.was.display()));
+            continue;
+        }
+        hand.say(&format!("{} stays.", f.was.display()));
+        if f.of == Of::Recovered {
+            let phrase = format!("show {}", f.was.display());
+            hand.say(&format!(
+                "It is held back from the agent, who may have asked to see it, and is told why. \
+                 Type `{phrase}` to have it shown all the same, with the words in it, anything \
+                 else to hold it back:"
+            ));
+            if hand.types(&phrase)? {
+                pending.recovered = Some(Standing::Free);
+            }
         }
     }
+    if let Some(path) = waits {
+        let phrase = format!("show {}", path.display());
+        hand.say(&format!(
+            "The agent's memory of 3 May 2026, recovered since, hasn't these words, and is held \
+             back since an erase. Were they the words of that erase? Then type `{phrase}` to have \
+             it offered and shown to the agent again, anything else to hold it back:"
+        ));
+        if hand.types(&phrase)? {
+            pending.recovered = Some(Standing::Free);
+        }
+    }
+    let before = super::recovered::standing(&agent.dir);
+    let stands = pending.recovered.is_some() && pending.recovered != before;
     anyhow::ensure!(
-        !clears || !pending.files.is_empty(),
+        !clears || !pending.files.is_empty() || stands,
         "nothing is to be deleted. Nothing was changed"
     );
     typed(hand, &pending.versions)?;
     let deed = Deed::Erase { versions: hashes };
     let act = operator.sign(id, deed, reason, signers).await?;
-    if clears {
-        let report = clear(env, agent, &pending, &act, words, hand).await?;
-        return Ok(Begun::Cleared(report));
-    }
+    let by = signers.accept(act.signed()).map_err(anyhow::Error::msg)?;
     if let Some(agora) = agora {
         match agora.ask(act.signed()).await {
             Ok(Said::Yes) => {}
@@ -559,6 +652,23 @@ async fn begin(
                  its yes. Nothing was changed"
             ),
         }
+    }
+    if clears {
+        pending.clears = Some(Told {
+            at: pending.at,
+            reason: act.reason().clone(),
+            by,
+            what: What::Cleared {
+                act: act.act().reason_sha256,
+                versions: pending.versions.clone(),
+                files: counted(&pending.files),
+            },
+        });
+        pending.save(&agent.seal)?;
+        crate::sealed::crash::point("clear:pending")?;
+        settle_cleared(&agent.here(env)).await?;
+        let report = cleared(env, agent, &pending, words, hand).await?;
+        return Ok(Begun::Cleared(report));
     }
     pending.save(&agent.seal)?;
     crate::sealed::crash::point("erase:pending")?;
@@ -589,42 +699,76 @@ async fn begin(
         "an operator erases versions of an agent's saved history"
     );
     crate::sealed::crash::point("erase:prepared")?;
-    Ok(Begun::Erase(pending))
+    Ok(Begun::Erase(Box::new(pending)))
 }
 
-/// Delete what is left beside the history of versions erased before: files
-/// only, so nothing of it goes to Agora or into the history. The act is signed
-/// all the same, and the agent is told, before the first file goes: cut in
-/// between, the same command deletes the rest.
-async fn clear(
+/// Finish what deletes only files, of versions erased before: nothing of it
+/// goes to Agora or into the history. It was signed, and checked, before it was
+/// written down, so whoever comes next finishes it, a start too: **the agent
+/// is told once the files are gone**. What the operator is to know.
+pub(super) async fn settle_cleared(h: &Here<'_>) -> anyhow::Result<Option<Note>> {
+    let Ok(Some(pending)) = Pending::load(h.seal) else {
+        return Ok(None);
+    };
+    let Some(told) = pending.clears.clone() else {
+        return Ok(None);
+    };
+    let _lock = h.seal.lock().await?;
+    for f in &pending.files {
+        f.delete(h.seal, h.agent_dir)?;
+    }
+    sync(&[&dir(h.seal), h.agent_dir])?;
+    crate::sealed::history_index::remove(h.agent_dir)?;
+    crate::sealed::crash::point("clear:deleted")?;
+    keep_standing(h.agent_dir, &pending, true)?;
+    if !pending.files.is_empty() {
+        super::told::add(h.agent_dir, told)?;
+    }
+    crate::sealed::crash::point("clear:told")?;
+    std::fs::remove_file(dir(h.seal).join(PENDING))?;
+    sync(&[&dir(h.seal)])?;
+    Ok(Some(
+        format!(
+            "What was left beside the history of versions erased before ({}) is deleted: {} \
+             file(s)",
+            listed(&pending.versions),
+            pending.files.len()
+        )
+        .into(),
+    ))
+}
+
+/// Write down what an erase says of the copy recovered from May 2026. `gone`:
+/// what the operator typed to have deleted is.
+fn keep_standing(agent_dir: &Path, pending: &Pending, gone: bool) -> anyhow::Result<()> {
+    let typed = pending.files.iter().any(|f| f.of == Of::Recovered);
+    let standing = match &pending.recovered {
+        _ if typed && gone => Standing::Free,
+        Some(standing) => standing.clone(),
+        // Not looked into. What an earlier erase said of it stands
+        None => match super::recovered::standing(agent_dir) {
+            Some(held @ Standing::Held { .. }) => held,
+            _ => Standing::NotLooked {
+                at: pending.at,
+                told: false,
+            },
+        },
+    };
+    super::recovered::set(agent_dir, &standing)
+}
+
+/// What [`settle_cleared`] came to, for whoever gave the command.
+async fn cleared(
     env: &Env<'_>,
     agent: &Agent,
     pending: &Pending,
-    act: &SealedStateAct,
     words: &Words,
     hand: &dyn Hand,
 ) -> anyhow::Result<Report> {
-    super::told::add(
-        &agent.dir,
-        Told {
-            at: pending.at,
-            reason: act.reason().clone(),
-            what: What::Cleared {
-                act: act.act().reason_sha256,
-                versions: pending.versions.clone(),
-                files: counted(&pending.files),
-            },
-        },
-    )?;
-    crate::sealed::crash::point("clear:told")?;
-    for f in &pending.files {
-        f.delete(&agent.seal, &agent.dir)?;
-    }
-    sync(&[&dir(&agent.seal), &agent.dir])?;
-    crate::sealed::history_index::remove(&agent.dir)?;
     let settled = Settled {
         pending: pending.clone(),
         erased: Vec::new(),
+        strange: Vec::new(),
         known: false,
         notes: Vec::new(),
     };
@@ -659,33 +803,17 @@ async fn clear(
     Ok(report)
 }
 
-/// The tombstone that stands for `version`: on the main line where that has
-/// it, else on any other.
-fn tombstone_of(
-    line: &[SignedStateEntry],
-    aside: &SetAside,
-    version: &Sha256Hex,
-) -> Option<SignedStateEntry> {
-    let on = |line: &[SignedStateEntry]| {
-        line.iter()
-            .find(|e| e.entry.kind == StateEntryKind::Deleted && e.entry.target == Some(*version))
-            .cloned()
-    };
-    if line.iter().any(|e| e.entry_hash() == *version) {
-        return on(line);
-    }
-    aside.lines().iter().find_map(|l| on(l))
-}
-
 /// What came of the versions of a [`Pending`].
 struct Settled {
     pending: Pending,
     erased: Vec<HeadRef>,
+    /// Those with a tombstone that isn't the operator's, as far as known here.
+    strange: Vec<HeadRef>,
     /// The agent was told of every one before, and no file was left of them:
     /// written again on another line, say.
     known: bool,
     /// What the operator is to know of it.
-    notes: Vec<String>,
+    notes: Vec<Note>,
 }
 
 /// After agentkit's part, or a cut before it: do with the plain files as
@@ -699,27 +827,56 @@ async fn settle(h: &Here<'_>) -> anyhow::Result<Option<Settled>> {
     let line = h.line().await?;
     let _lock = seal.lock().await?;
     let aside = seal.set_aside(&line, h.trusted).await?;
-    let tombstones: Vec<(HeadRef, SignedStateEntry)> = pending
-        .versions
-        .iter()
-        .filter_map(|v| Some((*v, tombstone_of(&line, &aside, &v.entry_hash)?)))
-        .collect();
-    let erased: Vec<HeadRef> = tombstones.iter().map(|(v, _)| *v).collect();
+    let signers = Signers::of(h.api);
+    let mut notes: Vec<Note> = Vec::new();
+    let mut orders: Vec<(HeadRef, Order)> = Vec::new();
+    let mut strange = Vec::new();
+    for v in &pending.versions {
+        match erasure_of(seal, h.k, &signers, &line, &aside, &v.entry_hash).await {
+            Erasure::Ordered(order) => orders.push((*v, *order)),
+            Erasure::Not => {}
+            Erasure::NotOrdered {
+                tombstone,
+                unread,
+                why,
+            } => {
+                strange.push(*v);
+                // Each said once: the second may follow the first
+                notes.push(Note::about(
+                    if unread { "unread" } else { "not-ordered" },
+                    &tombstone.entry_hash,
+                    format!(
+                        "The history says that version {} was erased, but that doesn't count here \
+                         as an order of yours: {why}. So its files on this machine stay, and the \
+                         agent isn't told that it was you",
+                        listed(&[*v])
+                    ),
+                ));
+            }
+        }
+    }
+    let erased: Vec<HeadRef> = orders.iter().map(|(v, _)| *v).collect();
     let all = !erased.is_empty() && erased.len() == pending.versions.len();
     // Whatever names a version as erased, believed or not
     let named = named_as_erased(seal).await?;
-    let mut notes = Vec::new();
     let mut gone: Vec<&Plain> = Vec::new();
     for f in &pending.files {
         let goes = match &f.of {
-            Of::Version(v) => tombstone_of(&line, &aside, v).is_some(),
-            Of::NeverSaved { .. } | Of::Notice => all,
+            // One erased before may be another than those of this erase
+            Of::Version(v) => {
+                erased.iter().any(|e| e.entry_hash == *v)
+                    || matches!(
+                        erasure_of(seal, h.k, &signers, &line, &aside, v).await,
+                        Erasure::Ordered(_)
+                    )
+            }
+            Of::NeverSaved { .. } | Of::Notice | Of::Recovered => all,
         };
         let (moved, was) = (f.moved(seal), agent_dir.join(&f.was));
         if goes {
             f.delete(seal, agent_dir)?;
             gone.push(f);
-        } else if !f.stays_aside && std::fs::exists(&moved)? {
+        } else if !f.stays_aside && f.of != Of::Recovered && std::fs::exists(&moved)? {
             // **Never a copy of what was erased,** however sure the line is
             let why = if matches!(&f.of, Of::Version(v) if named.contains(v)) {
                 Some("a record here says that its version was erased")
@@ -731,50 +888,45 @@ async fn settle(h: &Here<'_>) -> anyhow::Result<Option<Settled>> {
             match why {
                 None => std::fs::rename(&moved, &was)
                     .with_context(|| format!("putting {} back", was.display()))?,
-                Some(why) => notes.push(format!(
-                    "{} stays in {}: {why}. A `memory-erase` that names its version shows it, and \
-                     can delete it",
-                    f.was.display(),
-                    moved.display()
-                )),
+                Some(why) => notes.push(
+                    format!(
+                        "{} stays in {}: {why}. A `memory-erase` that names its version shows it, \
+                         and can delete it",
+                        f.was.display(),
+                        moved.display()
+                    )
+                    .into(),
+                ),
             }
         }
     }
     sync(&[&dir(seal), agent_dir])?;
     crate::sealed::crash::point("erase:files-settled")?;
-    if !tombstones.is_empty() {
+    if !erased.is_empty() {
         crate::sealed::history_index::remove(agent_dir)?;
     }
     // One act may have erased several, and a start may find several acts
     let told = super::told::acts(agent_dir)?;
-    let mut acts: Vec<(SealedStateAct, Vec<HeadRef>)> = Vec::new();
+    let mut acts: Vec<(Order, Vec<HeadRef>)> = Vec::new();
     let mut dealt = Vec::new();
-    for (v, tombstone) in &tombstones {
-        let act = match seal.open_tombstone(h.k, &tombstone.entry).await {
-            Ok(act) => act,
-            Err(e) => {
-                notes.push(format!(
-                    "the agent isn't told yet that version {} was erased, because the reason with \
-                     it can't be read here: {e}",
-                    listed(&[*v])
-                ));
-                continue;
-            }
-        };
-        dealt.push(tombstone.entry_hash());
-        let hash = act.act().reason_sha256;
-        match acts.iter_mut().find(|(a, _)| a.act().reason_sha256 == hash) {
-            Some((_, versions)) => versions.push(*v),
-            None => acts.push((act, vec![*v])),
+    for (v, order) in orders {
+        dealt.push(order.tombstone.entry_hash);
+        let hash = order.act.act().reason_sha256;
+        match acts
+            .iter_mut()
+            .find(|(o, _)| o.act.act().reason_sha256 == hash)
+        {
+            Some((_, versions)) => versions.push(v),
+            None => acts.push((order, vec![v])),
         }
     }
     let mut others = true;
     let mut known = gone.is_empty();
-    for (act, versions) in acts {
+    for (Order { act, by, .. }, versions) in acts {
         let of_these = |f: &&&Plain| match f.of {
             Of::Version(of) => versions.iter().any(|v| v.entry_hash == of),
             // Said once, with the first
-            Of::NeverSaved { .. } | Of::Notice => others,
+            Of::NeverSaved { .. } | Of::Notice | Of::Recovered => others,
         };
         let files = counted(gone.iter().filter(of_these).copied());
         others = false;
@@ -788,6 +940,7 @@ async fn settle(h: &Here<'_>) -> anyhow::Result<Option<Settled>> {
             Told {
                 at: DateTime::from_timestamp(act.act().signed_at, 0).unwrap_or(pending.at),
                 reason: act.reason().clone(),
+                by,
                 what: What::Erased {
                     act: hash,
                     versions,
@@ -796,6 +949,10 @@ async fn settle(h: &Here<'_>) -> anyhow::Result<Option<Settled>> {
             },
         )?;
     }
+    if !erased.is_empty() && !(pending.found && known) {
+        let typed = gone.iter().any(|f| f.of == Of::Recovered);
+        keep_standing(agent_dir, &pending, typed)?;
+    }
     crate::sealed::crash::point("erase:told")?;
     mark_settled(seal, &dealt)?;
     std::fs::remove_file(dir(seal).join(PENDING))?;
@@ -803,9 +960,16 @@ async fn settle(h: &Here<'_>) -> anyhow::Result<Option<Settled>> {
     Ok(Some(Settled {
         pending,
         erased,
+        strange,
         known,
         notes,
     }))
+}
+
+/// The last steps of an erase that another command finds undone: what the
+/// operator is to know of it.
+pub(super) async fn settle_before(h: &Here<'_>) -> anyhow::Result<Option<Vec<Note>>> {
+    Ok(settle(h).await?.map(|s| said_at_start(&s, None)))
 }
 
 /// Every version that a tombstone recorded here names, whether or not that
@@ -860,28 +1024,28 @@ pub fn has_unsettled(seal: &AgentSeal, line: &[SignedStateEntry]) -> bool {
 }
 
 /// A damaged list, or notice for the agent, is set aside, and what the history
-/// says is gone on from. What the operator is to know, each once.
-pub(super) async fn mend(h: &Here<'_>) -> anyhow::Result<Vec<String>> {
-    let mut notes = Vec::new();
+/// says is gone on from. `notes`: what the operator is to know, each once, also
+/// where a later step fails.
+pub(super) async fn mend(h: &Here<'_>, notes: &mut Vec<Note>) -> anyhow::Result<()> {
     if let Some(name) = super::told::set_aside_damaged(h.agent_dir)? {
         // Every erase is looked at again, for those the agent wasn't told of
         match std::fs::remove_file(dir(h.seal).join(SETTLED)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
-        notes.push(format!(
+        let note = format!(
             "What agent {} was still to be told of yours couldn't be read. It is kept as \
-             sealed/{name}. An erase or a restore is told from the history; a search it wasn't \
-             told of yet is not: tell it yourself",
+             sealed/{name}. An erase or a restore is told from the history. A search, or files \
+             deleted beside the history, that it wasn't told of yet are not: tell it yourself",
             h.id
-        ));
+        );
+        notes.push(note.into());
     }
     let prepared = prepared(h.seal);
-    notes.extend(super::bring_back::mend(h, &prepared).await?);
+    notes.extend(super::bring_back::mend(h, &prepared).await?.map(Note::from));
     if !is_pending(h.seal)? || Pending::load(h.seal).is_ok() {
-        return Ok(notes);
+        return Ok(());
     }
-    let name = super::set_aside(&dir(h.seal).join(PENDING))?;
     let targets: Vec<Sha256Hex> = prepared
         .iter()
         .filter(|e| e.entry.kind == StateEntryKind::Deleted)
@@ -890,6 +1054,8 @@ pub(super) async fn mend(h: &Here<'_>) -> anyhow::Result<Vec<String>> {
     let found = find(h, &[], &targets).await?;
     let (mut pending, waits) = (found.pending, found.unmatched_aside);
     pending.found = targets.is_empty();
+    // Only once there is another to put in its place
+    let name = super::set_aside(&dir(h.seal).join(PENDING))?;
     pending.save(h.seal)?;
     let mut note = format!(
         "The list of plain files that go with an erase of agent {} couldn't be read. It is kept \
@@ -904,8 +1070,8 @@ pub(super) async fn mend(h: &Here<'_>) -> anyhow::Result<Vec<String>> {
             waits.join(", ")
         ));
     }
-    notes.push(note);
-    Ok(notes)
+    notes.push(note.into());
+    Ok(())
 }
 
 /// The entries of an erase or a restore that is prepared, from agentkit's
@@ -1044,17 +1210,13 @@ pub enum AtStart {
     /// Nothing was to do.
     Nothing,
     /// Something was: what is known of the agent's history is out of date.
-    /// With what the operator is to know of it, each said once.
-    Settled(Vec<String>),
-    /// The removal of erased content stops at these records, which don't
-    /// verify; the operator has to be told of each once
-    /// ([`records_not_told`]). `changed` and `notes`: as for
-    /// [`Self::Settled`].
-    Blocked {
-        records: Vec<HeadRef>,
-        changed: bool,
-        notes: Vec<String>,
-    },
+    /// With what the operator is to know of it and wasn't told yet: each is
+    /// said once ([`super::mark_said`]).
+    Settled(Vec<Note>),
+    /// The same, and erased content stays here all the same, for what the notes
+    /// say: a record that doesn't verify, or an erase that isn't the
+    /// operator's. `changed`: something was done besides.
+    HeldUp { changed: bool, notes: Vec<Note> },
     /// What was begun met an error that doesn't end by itself, and is given
     /// up: what it was, and why. Said once, for it is no longer begun.
     Dropped(String),
@@ -1074,7 +1236,9 @@ pub enum AtStart {
 /// `evidence` false only what a command left here is looked for, which asks
 /// nobody: the caller sets it where the start check found Agora ahead, content
 /// that should be gone, or an erase nobody saw to ([`has_unsettled`]). `held`:
-/// the caller has the agent's session lock.
+/// the caller has the agent's session lock. `besides`: what the operator is to
+/// know although nothing else came of it (a damaged file set aside, and then an
+/// error): it can't be found again.
 pub async fn at_start(
     state_dir: &Path,
     keys: &KeyStore,
@@ -1082,6 +1246,7 @@ pub async fn at_start(
     id: AgentId,
     evidence: bool,
     held: bool,
+    besides: &mut Vec<Note>,
 ) -> AtStart {
     let agent_dir = state_dir.join(id.to_string());
     let seal = AgentSeal::new(&agent_dir, id);
@@ -1091,12 +1256,14 @@ pub async fn at_start(
         return AtStart::Nothing;
     }
     let what = begun_here(&seal);
-    let mut notes = Vec::new();
-    let mut work = async || -> anyhow::Result<(bool, Vec<HeadRef>)> {
+    let mut notes: Vec<Note> = Vec::new();
+    let mut work = async || -> anyhow::Result<(bool, bool)> {
         let _session = match held {
             true => None,
             false => Some(crate::sealed::session::agent_lock(state_dir, id)?),
         };
+        // Whatever command was at work on it isn't any more
+        super::end_work(&agent_dir);
         let k = keys
             .seal_keys(id)
             .context("no sealing keys for the agent")?;
@@ -1123,9 +1290,14 @@ pub async fn at_start(
         let state = local.load_raw(id).await.ok();
         let state = state.map(|s| plaintext_hash(&s.value));
         seal.recover(state.as_ref()).await?;
-        let mended = mend(&h).await?;
-        let looks = evidence || !mended.is_empty();
-        notes.extend(mended);
+        mend(&h, &mut notes).await?;
+        let looks = evidence || !notes.is_empty();
+        let cleared = settle_cleared(&h).await?;
+        let did = cleared.is_some();
+        notes.extend(cleared);
+        if !begun && !looks && !super::left_something(&seal).await {
+            return Ok((did, false));
+        }
         let before = seal.head().await?.map(|h| h.head);
         // The plain copies of what is erased elsewhere are known only while
         // those versions open
@@ -1146,7 +1318,7 @@ pub async fn at_start(
         let done = seal
             .finish_erase(&k, agora, &trusted, signers.operator(), &mut local, false)
             .await;
-        let mut records = Vec::new();
+        let mut held_up = false;
         let done = match done {
             Ok(done) => done,
             Err(EraseError::Reopen(ReopenError::Seal(SealError::NotBelieved(heads))))
@@ -1159,7 +1331,22 @@ pub async fn at_start(
                     "records that don't verify: what is still here of erased versions stays until \
                      a `memory-erase` goes on without them"
                 );
-                records = heads;
+                held_up = true;
+                for r in heads {
+                    notes.push(Note::about(
+                        "record",
+                        &r.entry_hash,
+                        format!(
+                            "Record {} (head {}) doesn't verify, and may be of a copy of an \
+                             erased version, so the sealed content of erased versions is still on \
+                             this machine. Put it back from a backup of the agent's directory, \
+                             and the next start removes the content; or go on without it at the \
+                             next `memory-erase` (`--go-on-without`)",
+                            r.seq,
+                            r.entry_hash.to_hex()
+                        ),
+                    ));
+                }
                 Erased::default()
             }
             // Recorded as far as Agora took it, and no longer in the way
@@ -1187,24 +1374,13 @@ pub async fn at_start(
             crate::sealed::roster::replace_for(state_dir, id, Some(head)).await?;
         }
         let settled = settle(&h).await?;
-        let back = super::bring_back::settle(&h).await?;
+        let back = super::bring_back::settle(&h, &mut notes).await?;
         if let Some(s) = &settled {
+            held_up |= !s.strange.is_empty();
             notes.extend(said_at_start(s, found.as_ref()));
         }
         if let Some(b) = &back {
-            notes.push(format!(
-                "Bringing back version {}, which was cut short, is finished: it is version {} \
-                 now.{}",
-                listed(&[b.from]),
-                b.head.seq,
-                match b.another {
-                    false => "",
-                    true => {
-                        " But the agent runs on another state, saved since, and that one was \
-                         kept: to have it run on that version, run `memory-restore` again"
-                    }
-                }
-            ));
+            notes.push(b.said().into());
         }
         if !done.removed.not_ordered.is_empty() {
             tracing::error!(
@@ -1215,18 +1391,21 @@ pub async fn at_start(
                  here of those versions stays"
             );
         }
+        let erased = settled.as_ref().map_or(0, |s| s.erased.len());
+        notes.retain(|n| !super::was_said(&agent_dir, n));
         let changed = begun
+            || did
             || head != before
             || done.removed.blobs > 0
             || done.fetched > 0
-            || settled.is_some()
+            || settled.is_some_and(|s| !s.erased.is_empty())
             || back.is_some()
             || !notes.is_empty();
         if changed {
             tracing::warn!(
                 event_type = "operator_memory_erase_settled",
                 agent_id = %id,
-                erased = settled.as_ref().map_or(0, |s| s.erased.len()),
+                erased,
                 not_erased = done.not_erased.len(),
                 taken_over = done.taken_over,
                 blobs = done.removed.blobs,
@@ -1235,18 +1414,23 @@ pub async fn at_start(
                  took stands"
             );
         }
-        Ok((changed, records))
+        Ok((changed, held_up))
     };
     let worked = work().await;
+    if worked.is_err() {
+        besides.extend(notes.drain(..).filter(|n| !super::was_said(&agent_dir, n)));
+    }
     match worked {
-        Ok((changed, records)) if !records.is_empty() => AtStart::Blocked {
-            records,
-            changed,
-            notes,
-        },
-        Ok((true, _)) => AtStart::Settled(notes),
-        Ok((false, _)) => AtStart::Nothing,
-        Err(e) if e.is::<crate::sealed::session::Busy>() => AtStart::Busy,
+        Ok((changed, true)) => AtStart::HeldUp { changed, notes },
+        Ok((true, false)) => AtStart::Settled(notes),
+        Ok((false, false)) => AtStart::Nothing,
+        // Nothing was begun here: whoever has the agent is the claim's to find
+        Err(e) if e.is::<crate::sealed::session::Busy>() => {
+            match super::left_something(&seal).await {
+                true => AtStart::Busy,
+                false => AtStart::Nothing,
+            }
+        }
         Err(e) if seal.is_erasing().await.unwrap_or(true) => AtStart::Unfinished(format!("{e:#}")),
         Err(e) => {
             if let Some(e @ EraseError::NotOrdered { .. }) = e.downcast_ref() {
@@ -1275,9 +1459,10 @@ pub async fn at_start(
                 error = %format!("{e:#}"),
                 "what an erase left couldn't be settled at the start; the next start tries again"
             );
-            match notes.is_empty() {
+            match besides.is_empty() {
                 true => AtStart::Nothing,
-                false => AtStart::Settled(notes),
+                // A file was set aside: what is known of it is out of date
+                false => AtStart::Settled(Vec::new()),
             }
         }
     }
@@ -1285,7 +1470,7 @@ pub async fn at_start(
 
 /// What the operator is to know of an erase that a start finished, which no
 /// command reports.
-fn said_at_start(s: &Settled, found: Option<&FoundErases>) -> Vec<String> {
+fn said_at_start(s: &Settled, found: Option<&FoundErases>) -> Vec<Note> {
     let mut out = s.notes.clone();
     if s.pending.versions.is_empty() || (s.pending.found && s.known) {
         return out;
@@ -1294,12 +1479,15 @@ fn said_at_start(s: &Settled, found: Option<&FoundErases>) -> Vec<String> {
         .pending
         .versions
         .iter()
-        .filter(|v| !s.erased.contains(v))
+        .filter(|v| !s.erased.contains(v) && !s.strange.contains(v))
         .copied()
         .collect();
+    if s.erased.is_empty() && not.is_empty() {
+        return out;
+    }
     let mut note = match s.pending.found {
         false => "An erase that was cut short is settled.".to_string(),
-        true => "An erase that wasn't made here was found, and is done here too.".to_string(),
+        true => "An erase that nobody had seen to here was found, and is done here too.".into(),
     };
     if !s.erased.is_empty() {
         note.push_str(&format!(" Erased: {}.", listed(&s.erased)));
@@ -1331,7 +1519,7 @@ fn said_at_start(s: &Settled, found: Option<&FoundErases>) -> Vec<String> {
             );
         }
     }
-    out.push(note);
+    out.push(note.into());
     out
 }
 
@@ -1355,40 +1543,6 @@ fn dropped(what: String, e: &anyhow::Error) -> String {
          tools don't look). Once Agora answers this agent again, look with `memory-find`, and give \
          the command again if it is still needed"
     )
-}
-
-const RECORDS_TOLD: &str = "records_told.json";
-
-/// Of `records`, those the operator wasn't told of yet. One that can't be told
-/// apart counts as not told.
-pub fn records_not_told(agent_dir: &Path, records: &[HeadRef]) -> Vec<HeadRef> {
-    let told = records_told(agent_dir);
-    let new = records.iter().filter(|r| !told.contains(&r.entry_hash));
-    new.copied().collect()
-}
-
-fn records_told_path(agent_dir: &Path) -> PathBuf {
-    let sealed = agent_dir.join(agora_agentkit::state::storage::SEALED_DIR);
-    sealed.join(DIR).join(RECORDS_TOLD)
-}
-
-fn records_told(agent_dir: &Path) -> Vec<Sha256Hex> {
-    // Unreadable: told once more, which is the harmless side
-    std::fs::read(records_told_path(agent_dir))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
-}
-
-/// The operator was told of `records`.
-pub fn mark_records_told(agent_dir: &Path, records: &[HeadRef]) -> anyhow::Result<()> {
-    let mut told = records_told(agent_dir);
-    told.extend(records.iter().map(|r| r.entry_hash));
-    crate::sealed::write_private(
-        &records_told_path(agent_dir),
-        &serde_json::to_vec_pretty(&told)?,
-    )
-    .context("writing down which records the operator was told of")
 }
 
 /// Check everything, look again, and say how it ended.
@@ -1441,7 +1595,10 @@ async fn report(
     let before = report.left.len();
     still_there(env, agent, &line, words, &mut report).await?;
     report.done = closed && report.left.len() == before;
-    report.besides.extend(settled.notes.iter().cloned());
+    for note in &settled.notes {
+        report.besides.push(note.text.clone());
+        super::mark_said(&agent.dir, note)?;
+    }
     keep_record(agent, &settled, &report)?;
     tracing::warn!(
         event_type = "operator_memory_erase",
@@ -1486,6 +1643,10 @@ async fn still_there(
                     of => format!(", a copy of version {}", listed(of)),
                 }
             }
+            Place::Recovered(_) => match super::recovered::withheld(&agent.dir) {
+                Some(_) => ". It stays, and is held back from the agent".into(),
+                None => ". It stays, and may be shown to the agent".into(),
+            },
             Place::File(_, Kind::Aside) => {
                 ", moved there by an erase before this one: the next `memory-erase` shows it".into()
             }
@@ -1537,9 +1698,41 @@ struct Sorted {
     unsure: String,
 }
 
-fn sort(
+impl Sorted {
+    /// What this erase says of the copy recovered from May 2026, before the
+    /// operator says anything of it.
+    fn standing(
+        &self,
+        agent: &Agent,
+        looked: &Looked,
+        reason: &ActReason,
+        clears: bool,
+    ) -> Option<Standing> {
+        let before = super::recovered::standing(&agent.dir);
+        let held = || Standing::Held {
+            at: Utc::now(),
+            reason: reason.clone(),
+            told: false,
+        };
+        match &looked.recovered {
+            Copy::NotConfigured | Copy::Unread { .. } => None,
+            Copy::None => Some(Standing::Free),
+            Copy::Read { matches: 1.., .. } => Some(match before {
+                // The same erase's, named again: the agent knows
+                Some(was @ Standing::Held { .. }) if clears => was,
+                _ => held(),
+            }),
+            // Not these words. What an earlier erase said of others stands
+            // until the operator says otherwise: these may be other words
+            Copy::Read { .. } => Some(before.unwrap_or(Standing::Free)),
+        }
+    }
+}
+
+async fn sort(
     agent: &Agent,
     pending: &Pending,
+    signers: &Signers,
     line: &[SignedStateEntry],
     aside: &SetAside,
     looked: &Looked,
@@ -1554,14 +1747,23 @@ fn sort(
         unsure,
     };
     let new = |f: &plain::File, of| Plain::new(&agent.seal, &agent.dir, f, of);
-    let goes = |v: &HeadRef| {
-        pending.versions.contains(v) || tombstone_of(line, aside, &v.entry_hash).is_some()
-    };
     let files = plain::beside(&agent.dir)?;
     for f in files.iter().chain(&plain::aside(&agent.dir)?) {
         let of = states.of(f);
         let has = with.contains(&&*f.at);
-        if let Some(v) = of.iter().find(|v| goes(v)) {
+        let mut goes = None;
+        for v in &of {
+            if pending.versions.contains(v)
+                || matches!(
+                    agent.erasure(signers, line, aside, v).await,
+                    Erasure::Ordered(_)
+                )
+            {
+                goes = Some(v);
+                break;
+            }
+        }
+        if let Some(v) = goes {
             out.goes.push(new(f, Of::Version(v.entry_hash))?);
         } else if !of.is_empty() {
             if has {
@@ -1593,6 +1795,22 @@ fn sort(
             sha256: sha256(&bytes),
             of: Of::Notice,
             stays_aside: false,
+        });
+    }
+    if let Copy::Read {
+        path,
+        matches: 1..,
+        its_own: true,
+        ..
+    } = &looked.recovered
+    {
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        out.only.push(Plain {
+            was: path.clone(),
+            to: String::new(),
+            sha256: sha256(&bytes),
+            of: Of::Recovered,
+            stays_aside: true,
         });
     }
     Ok(out)
@@ -1669,13 +1887,18 @@ fn statement(
             sorted.unsure
         ));
         for f in &sorted.only {
-            if let Of::NeverSaved { written, .. } = f.of {
-                out.push_str(&format!(
+            out.push_str(&match f.of {
+                Of::NeverSaved { written, .. } => format!(
                     "  {}, written {}\n",
                     f.was.display(),
                     written.format("%Y-%m-%d %H:%M UTC")
-                ));
-            }
+                ),
+                _ => format!(
+                    "  {}, the agent's memory of 3 May 2026, recovered since. Kept, it is held \
+                     back from the agent unless you say otherwise\n",
+                    f.was.display()
+                ),
+            });
         }
     }
     out.push_str(&format!(
@@ -1691,6 +1914,23 @@ fn statement(
             "NOT NAMED, SO THEY STAY, and the words are in them too: versions {}\n",
             listed(&not_named)
         ));
+    }
+    match &looked.recovered {
+        Copy::Read {
+            path,
+            matches: 1..,
+            its_own: false,
+            ..
+        } => out.push_str(&format!(
+            "The words are in {}, recovered from May 2026, which isn't this agent's alone or \
+             isn't an ordinary file: it stays, and is held back from the agent\n",
+            path.display()
+        )),
+        Copy::NotConfigured => out.push_str(
+            "Not looked into: whether a memory of the agent recovered from May 2026 is kept \
+             elsewhere. If one is, it is held back from the agent until somebody looks\n",
+        ),
+        _ => {}
     }
     for (path, of) in &sorted.stay {
         out.push_str(&format!(

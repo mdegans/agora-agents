@@ -29,6 +29,7 @@ use crate::sealed::props::save;
 use crate::sealed::sizes::Sizes;
 use crate::sealed::{KeyStore, SealedEnrolment, TestDir, crash};
 
+mod eighth;
 mod erasing;
 mod seventh;
 
@@ -343,6 +344,8 @@ struct Typist {
     does: bool,
     /// The files it has deleted, of those in no version.
     deletes: Vec<&'static str>,
+    /// Those it has shown to the agent all the same.
+    shows: Vec<&'static str>,
     shown: Mutex<String>,
 }
 
@@ -351,6 +354,7 @@ impl Typist {
         Self {
             does,
             deletes: Vec::new(),
+            shows: Vec::new(),
             shown: Mutex::default(),
         }
     }
@@ -363,7 +367,10 @@ impl Hand for Typist {
     fn types(&self, phrase: &str) -> anyhow::Result<bool> {
         Ok(match phrase.strip_prefix("delete ") {
             Some(file) => self.deletes.contains(&file),
-            None => self.does,
+            None => match phrase.strip_prefix("show ") {
+                Some(file) => self.shows.contains(&file),
+                None => self.does,
+            },
         })
     }
 }
@@ -377,6 +384,7 @@ struct Fleet {
     api: crate::sealed::api::GuardedClient,
     outbox: AgoraOutbox<SealedEnrolment>,
     hand: Typist,
+    recovered: Option<crate::consent::memory_restore::RestoreOffer>,
 }
 
 impl Fleet {
@@ -388,6 +396,15 @@ impl Fleet {
             this.send().await;
         }
         this
+    }
+
+    /// With nobody's keys in the runner's configuration.
+    async fn unlisted(uploads: bool) -> Self {
+        let this = Self::new(uploads).await;
+        Self {
+            api: this.api.knowing(None),
+            ..this
+        }
     }
 
     async fn with(uploads: bool, name: impl Fn(usize) -> bool) -> Self {
@@ -403,9 +420,11 @@ impl Fleet {
             root.join("secrets"),
         ));
         let this = Self {
-            api: crate::sealed::api::guarded(client.clone(), enrolment.clone()),
+            api: crate::sealed::api::guarded(client.clone(), enrolment.clone())
+                .knowing(Some(vec![public(KEY)].into())),
             outbox: AgoraOutbox::new(client, root.join("state"), enrolment),
             hand: Typist::new(true),
+            recovered: None,
             root,
             id,
             keys,
@@ -424,6 +443,7 @@ impl Fleet {
             keys: &self.keys,
             api: &self.api,
             outbox: &self.outbox,
+            recovered: self.recovered.as_ref(),
         }
     }
 

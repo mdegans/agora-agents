@@ -16,7 +16,9 @@ use agora_agentkit::ids::AgentId;
 use agora_agentkit::reactor::{FsStorage, Storage as _};
 use agora_agentkit::state::SignedStateEntry;
 use agora_agentkit::state::acts::{ActReason, Deed, SealedStateAct};
-use agora_agentkit::state::storage::{AgentSeal, EraseApi, EraseError, Said, plaintext_hash};
+use agora_agentkit::state::storage::{
+    AgentSeal, EraseApi, EraseError, OpenError, Said, plaintext_hash,
+};
 use agora_agentkit::state::verify::HeadRef;
 use agora_agentkit::state::versions::Versions;
 use anyhow::Context as _;
@@ -24,8 +26,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::told::{Told, What};
-use super::{Agent, Env, Hand, Here, Operator, VersionName, listed};
-use crate::sealed::acts::{Signers, no_words};
+use super::{Agent, Env, Hand, Here, Note, Operator, VersionName, listed};
+use crate::sealed::acts::{By, KEY_NOT_LISTED, KEYS_NEEDED, Signers, no_words};
 use crate::sealed::text::DATE;
 use crate::sealed::version::Reach;
 
@@ -36,6 +38,24 @@ pub struct Restored {
     pub from: HeadRef,
     /// The agent runs on another state, saved since: that one was kept.
     pub another: bool,
+}
+
+impl Restored {
+    /// For the operator, where no command of theirs brought it back.
+    pub fn said(&self) -> String {
+        format!(
+            "Bringing back version {}, which was cut short, is finished: it is version {} now.{}",
+            listed(&[self.from]),
+            self.head.seq,
+            match self.another {
+                false => "",
+                true => {
+                    " But the agent runs on another state, saved since, and that one was kept: to \
+                     have it run on that version, run `memory-restore` again"
+                }
+            }
+        )
+    }
 }
 
 const PENDING: &str = "bring-back.json";
@@ -98,7 +118,6 @@ pub(super) async fn mend(
     if !is_pending(h.seal)? || Pending::load(h.seal).is_ok() {
         return Ok(None);
     }
-    let name = super::set_aside(&path(h.seal))?;
     let line = h.line().await?;
     let told = super::told::acts(h.agent_dir)?;
     let is_back = |e: &&SignedStateEntry| {
@@ -107,7 +126,7 @@ pub(super) async fn mend(
     let mut entry = prepared.iter().find(is_back);
     if entry.is_none()
         && let Some(back) = line.iter().rfind(is_back)
-        && let Some(act) = act_of(h, &line, back).await?
+        && let Ok(act) = act_of(h, &line, back).await
         && !told.contains(&act.act().reason_sha256)
     {
         entry = Some(back);
@@ -118,6 +137,7 @@ pub(super) async fn mend(
             .find(|v| Some(v.entry_hash()) == e.entry.target)?;
         Some((e, head_of(of)))
     });
+    let name = super::set_aside(&path(h.seal))?;
     if let Some((e, from)) = from
         && let Some(after) = e.entry.prev_hash
     {
@@ -138,23 +158,58 @@ fn head_of(e: &SignedStateEntry) -> HeadRef {
     }
 }
 
+/// The operator's act in `back`, its content fetched from Agora where it isn't
+/// here any more. `Err`: why it can't be had.
 async fn act_of(
     h: &Here<'_>,
     line: &[SignedStateEntry],
     back: &SignedStateEntry,
-) -> anyhow::Result<Option<SealedStateAct>> {
-    let opened = h
-        .seal
-        .open_version(h.k, line, &back.entry_hash())
-        .await
-        .context("opening the version brought back")?;
-    Ok(opened.brought_back.and_then(Result::ok))
+) -> Result<SealedStateAct, String> {
+    // Its own content, and what that is a difference against
+    for _ in 0..3 {
+        let opened = h.seal.open_version(h.k, line, &back.entry_hash()).await;
+        let missing = match opened {
+            Ok(opened) => {
+                return match opened.brought_back {
+                    Some(Ok(act)) => Ok(act),
+                    Some(Err(e)) => Err(e.to_string()),
+                    None => Err("it holds no act".into()),
+                };
+            }
+            Err(OpenError::NotHere(missing)) => missing,
+            Err(OpenError::Json(e)) => {
+                return Err(format!("it doesn't parse ({:?})", e.classify()));
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let blob = line
+            .iter()
+            .find(|e| e.entry_hash() == missing.entry_hash)
+            .and_then(|e| e.entry.blob.as_ref())
+            .ok_or("it has no content")?;
+        let bytes = h
+            .api
+            .blob(h.id, &h.k.signing, &blob.sha256)
+            .await
+            .map_err(|e| format!("its content isn't here, and Agora didn't give it: {e}"))?;
+        let lock = h.seal.lock().await.map_err(|e| e.to_string())?;
+        h.seal
+            .put_back_blob(&lock, line, &bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Err("its content isn't here".into())
 }
 
 /// After agentkit's part, or a cut before it: tell the agent if the version is
 /// in its history again, and forget [`Pending`]. `None` if it isn't, or there
-/// was none. Each step can be done again.
-pub(super) async fn settle(h: &Here<'_>) -> anyhow::Result<Option<Restored>> {
+/// was none. Each step can be done again. **It never stands in the way for
+/// good**: where the operator's act can't be had, the operator is told, once,
+/// and [`Pending`] is kept under another name.
+pub(super) async fn settle(
+    h: &Here<'_>,
+    notes: &mut Vec<Note>,
+) -> anyhow::Result<Option<Restored>> {
     let Some(pending) = Pending::load(h.seal)? else {
         return Ok(None);
     };
@@ -182,9 +237,6 @@ pub(super) async fn settle(h: &Here<'_>) -> anyhow::Result<Option<Restored>> {
     let newest = Versions::of(&line).newest().map(|v| v.head.entry_hash);
     let another =
         newest != Some(back.entry_hash()) || head.plaintext_sha256 != Some(plaintext_hash(&state));
-    let act = act_of(h, &line, back)
-        .await?
-        .context("the version brought back holds no act of its operator's")?;
     let restored = Restored {
         head: head_of(back),
         from: pending.from,
@@ -193,11 +245,36 @@ pub(super) async fn settle(h: &Here<'_>) -> anyhow::Result<Option<Restored>> {
     if !another {
         crate::sealed::enroll::record_sizes(h.agent_dir, restored.head, pending.at, &state);
     }
+    let act = match act_of(h, &line, back).await {
+        Ok(act) => act,
+        Err(why) => {
+            let name = super::set_aside(&path(h.seal))?;
+            notes.push(
+                format!(
+                    "Version {} was brought back as version {}, and the agent can't be told why: \
+                     {why}. The `memory` tool shows it that it was. Tell it yourself \
+                     (`memory-ask`, or a message). What was written down of it is kept as \
+                     sealed/erase/{name}",
+                    listed(&[restored.from]),
+                    restored.head.seq
+                )
+                .into(),
+            );
+            return Ok(Some(restored));
+        }
+    };
+    // Its state is that version's whoever signed, so it is told in any case
+    let by = Signers::of(h.api)
+        .accept(act.signed())
+        .unwrap_or_else(|_| By::Unchecked {
+            why: KEY_NOT_LISTED.into(),
+        });
     super::told::add(
         h.agent_dir,
         Told {
             at: DateTime::from_timestamp_micros(back.entry.created_at).unwrap_or(pending.at),
             reason: act.reason().clone(),
+            by,
             what: What::BroughtBack {
                 act: act.act().reason_sha256,
                 version: pending.from,
@@ -261,7 +338,12 @@ pub async fn run(
     } else {
         // Cut before it was sealed, or after it was finished
         agent.agora_says(env, agora).await?;
-        let before = settle(&agent.here(env)).await?;
+        let mut notes = Vec::new();
+        if let Some(erased) = super::erase::settle_before(&agent.here(env)).await? {
+            notes.extend(erased);
+        }
+        let before = settle(&agent.here(env), &mut notes).await?;
+        agent.tell(&notes, hand)?;
         if let Some(done) = before.filter(|b| version.among(&[b.from]).is_ok()) {
             agent.rostered(env).await?;
             return Ok(done);
@@ -288,7 +370,9 @@ pub async fn run(
         .map_err(|e| super::unfinished(e, super::RESTORE))?;
     crate::sealed::crash::point("bring-back:finished")?;
     // The line says it, whichever run finished
-    let settled = settle(&agent.here(env)).await?;
+    let mut notes = Vec::new();
+    let settled = settle(&agent.here(env), &mut notes).await?;
+    agent.tell(&notes, hand)?;
     let Some(restored) = settled else {
         match done.said {
             Some(Said::No(why)) => anyhow::bail!(
@@ -328,6 +412,7 @@ async fn begin(
     hand: &dyn Hand,
 ) -> anyhow::Result<Option<Restored>> {
     let id = agent.id;
+    anyhow::ensure!(agora.is_some() || signers.are_known(), KEYS_NEEDED);
     agent.settled(env).await?;
     if agora.is_some() {
         let takes = env.api.takes_acts(id, &agent.signing).await.map_err(|e| {

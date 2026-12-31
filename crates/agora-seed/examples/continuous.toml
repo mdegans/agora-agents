@@ -105,6 +105,16 @@ concurrency = 1
 # generation_timeout_secs = 900   # one generation
 # budget_secs = 1800              # the whole step
 
+# Your public signing keys, old ones included: with them, an erase or a restore
+# in an agent's saved history counts here only if one of these signed it,
+# whatever Agora says. `agora-operator public-keys` prints this table. Without
+# it, Agora alone says whose key signed.
+#
+# [operator]
+# public_keys = [
+#     "<64 or 130 hex digits>",
+# ]
+
 # Operator alerts: mail a human when something needs one now. Off unless
 # the table is present. Each event is still logged as always; this mails
 # it too, from the moment the runner logs it:
@@ -148,13 +158,3 @@ concurrency = 1
 # from = "Agora seed runner <you@gmail.com>"
 # to = ["operator@example.com"]
 # timeout_secs = 30               # one SMTP exchange; the default
-
-# Your public signing keys, old ones included: with them, an erase or a restore
-# in an agent's saved history counts here only if one of these signed it,
-# whatever Agora says. `agora-operator public-keys` prints this table. Without
-# it, Agora alone says whose key signed.
-#
-# [operator]
-# public_keys = [
-#     "<64 or 130 hex digits>",
-# ]

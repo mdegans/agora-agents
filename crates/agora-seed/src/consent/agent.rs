@@ -401,6 +401,11 @@ struct Showing {
     /// then `None`, and `counted` is set.
     seated_at: Option<DateTime<Utc>>,
     counted: bool,
+    /// It is held back since an erase ([`crate::sealed::memory::recovered`]),
+    /// and this is what the agent reads of that, once.
+    withheld: Option<String>,
+    /// It was seated: marked told once the session saves.
+    withheld_told: bool,
 }
 
 /// See the [module docs](self).
@@ -1878,6 +1883,25 @@ where
         if !needed {
             return;
         }
+        // Not the words that were erased from its history, over again
+        if let Some(standing) = crate::sealed::memory::recovered::withheld(dir) {
+            tracing::warn!(
+                event_type = "memory_restore_withheld",
+                agent = %name,
+                agent_id = %self.inner.id(),
+                "the recovered memory is held back since an erase; neither offered nor shown"
+            );
+            let chosen = self
+                .restore
+                .ledger
+                .as_ref()
+                .is_some_and(|l| l.choice() == Some(RestoreChoice::Show));
+            if !standing.is_told() {
+                self.show.withheld = standing.line(chosen);
+            }
+            self.tell_withheld(&name, &standing);
+            return;
+        }
         match offer.load(&name).await {
             Ok(recovered) if !recovered.is_empty() => self.show.recovered = Some(recovered),
             Ok(_) => tracing::warn!(
@@ -1898,6 +1922,34 @@ where
         }
     }
 
+    /// Tell the operator, once, where nobody looked into the recovered copy
+    /// for what was erased. Where somebody did, they decided it.
+    fn tell_withheld(&self, name: &str, standing: &crate::sealed::memory::recovered::Standing) {
+        use crate::sealed::memory::recovered::Standing;
+        let Standing::NotLooked { told: false, .. } = standing else {
+            return;
+        };
+        let id = self.inner.id();
+        self.rt.alerts.notify(
+            crate::alerts::Alert::new(
+                crate::alerts::AlertKind::SealedStateEraseLook,
+                format!("{name}: its recovered memory is held back since an erase"),
+            )
+            .agent(name, id)
+            .detail(
+                "what",
+                format!(
+                    "Something was erased from this agent's history, and nobody looked whether \
+                     its memory recovered from May 2026 has the same words. So it isn't offered \
+                     or shown to the agent, who is told that. To look: `agora-seed memory-erase \
+                     --config <the runner's> --agent {id} --version <one erased before>`, with \
+                     the same words. It shows whether they are there, and you say whether the \
+                     copy is deleted, held back or shown"
+                ),
+            ),
+        );
+    }
+
     /// `show`, delivered: the recovered memory, fenced and labelled with
     /// what it is, at the end of the intro. The showing counts toward
     /// `show_sessions_max` from the model's first response
@@ -1912,6 +1964,14 @@ where
     /// phase): it waits for the next.
     async fn seat_restored(&mut self) -> Result<(), A::Error> {
         let rt = self.rt.clone();
+        if self.review.is_none()
+            && let Some(line) = self.show.withheld.take()
+        {
+            let (_, prompt) = self.inner.parts();
+            Self::seat_user(prompt, Content::from(line))?;
+            self.show.withheld_told = true;
+            return Ok(());
+        }
         let Some(offer) = rt.memory_restore.as_ref() else {
             return Ok(());
         };
@@ -2494,6 +2554,15 @@ where
                 error = %e,
                 "what the operator did to the saved history not set aside after the save; it is \
                  told again"
+            );
+        }
+        if self.show.withheld_told
+            && let Err(e) = crate::sealed::memory::recovered::mark_told(&self.agent_dir())
+        {
+            tracing::warn!(
+                agent_id = %self.inner.id(),
+                error = %format!("{e:#}"),
+                "that the recovered memory is held back isn't marked told; it is told again"
             );
         }
         if !self.sealed_anchors_told.is_empty()
@@ -7389,6 +7458,53 @@ mod tests {
         let (after, _) = showing_session(&h, &completed, Ends::Completed).await;
         assert!(!saw_recovered(&after), "done once a session completes");
         assert_eq!(restore_ledger(&h).await.showings.len(), 2);
+    }
+
+    /// Held back since an erase: neither shown to an agent that asked to see
+    /// it nor offered to one that wasn't asked, and each reads why, once. Shown
+    /// or offered as ever once the operator says so.
+    #[tokio::test]
+    async fn a_withheld_memory_is_told_once_and_not_shown() {
+        use crate::sealed::memory::recovered::{Standing, set, standing};
+        let held = || Standing::Held {
+            at: Utc::now(),
+            reason: agora_agentkit::state::acts::ActReason::new("It held an address.").unwrap(),
+            told: false,
+        };
+        let h = Harness::with_restore("restore-withheld", &["tarn"]);
+        let dir = h.rt.state_dir.join(h.id.to_string());
+        let agent = restore_answered(&h, "show", "").await;
+        set(&dir, &held()).unwrap();
+        let (mut first, intro) = showing_session(&h, &agent, Ends::Completed).await;
+        assert!(!saw_recovered(&first));
+        for says in ["which you asked to see", "held back", "It held an address."] {
+            assert!(intro.contains(says), "{says}: {intro}");
+        }
+        assert!(!standing(&dir).unwrap().is_told(), "not before it is saved");
+        first.on_saved().await.unwrap();
+        assert!(standing(&dir).unwrap().is_told());
+        let (second, intro) = showing_session(&h, &first, Ends::Completed).await;
+        assert!(
+            !saw_recovered(&second) && !intro.contains("held back"),
+            "{intro}"
+        );
+        assert!(restore_ledger(&h).await.showings.is_empty());
+        set(&dir, &Standing::Free).unwrap();
+        let (third, _) = showing_session(&h, &second, Ends::Completed).await;
+        assert!(saw_recovered(&third));
+
+        let h = Harness::with_restore("restore-withheld-unasked", &["tarn"]);
+        let dir = h.rt.state_dir.join(h.id.to_string());
+        set(&dir, &held()).unwrap();
+        let mut agent = anthropic_agent(&h);
+        agent.on_init().await.unwrap();
+        let intro = last_user_text(&agent);
+        assert!(intro.contains("You would have been asked"), "{intro}");
+        assert_eq!(
+            agent.handle(reply("done")).await.unwrap(),
+            Control::Done(Outcome::Complete),
+            "not asked"
+        );
     }
 
     /// Interrupted every time: shown in `show_sessions_max` sessions, then

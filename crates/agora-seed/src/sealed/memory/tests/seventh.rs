@@ -4,7 +4,7 @@ use super::*;
 use crate::sealed::memory::erase::AtStart;
 
 /// The files of the agent's that have the name, by their names.
-fn named(f: &Fleet) -> Vec<String> {
+pub(super) fn named(f: &Fleet) -> Vec<String> {
     f.files()
         .into_iter()
         .filter(|(_, b)| holds(b))
@@ -12,7 +12,7 @@ fn named(f: &Fleet) -> Vec<String> {
         .collect()
 }
 
-fn put_back(f: &Fleet, backup: &[(PathBuf, Vec<u8>)]) {
+pub(super) fn put_back(f: &Fleet, backup: &[(PathBuf, Vec<u8>)]) {
     for (p, _) in f.files() {
         std::fs::remove_file(p).unwrap();
     }
@@ -22,12 +22,12 @@ fn put_back(f: &Fleet, backup: &[(PathBuf, Vec<u8>)]) {
     }
 }
 
-fn plain(f: &Fleet, name: &str, state: serde_json::Value) {
+pub(super) fn plain(f: &Fleet, name: &str, state: serde_json::Value) {
     let text = json!({ "format": 1, "state": state }).to_string();
     std::fs::write(f.dir.join(name), text).unwrap();
 }
 
-fn told_line(f: &Fleet) -> String {
+pub(super) fn told_line(f: &Fleet) -> String {
     told::line(&told::load(&f.dir).unwrap()).unwrap_or_default()
 }
 
@@ -35,7 +35,7 @@ const ELSEWHERE: &str = "state.20260101T000000Z.json";
 
 /// Version 7 was saved by another machine and has the name; this one was
 /// rebased onto it, and has a plain copy of it. The start of 7's head.
-async fn rebased() -> (Fleet, String) {
+pub(super) async fn rebased() -> (Fleet, String) {
     let f = Fleet::new(true).await;
     let backup = f.files();
     save(&f.root, f.id, state(7, true)).await;
@@ -96,7 +96,7 @@ async fn a_version_of_another_machine_is_brought_back_and_told() {
         let told = told_line(&f);
         assert!(told.contains("brought back version 7"), "{cut:?}: {told}");
         assert!(
-            told.contains("your state is that version's again"),
+            told.contains("Your state is that version's again"),
             "{told}"
         );
     }
@@ -215,7 +215,7 @@ async fn a_state_it_does_not_have_is_not_claimed() {
         let (seat, _) = f.starts(8, false).await;
         let seat = seat.join("\n");
         assert!(
-            !seat.contains("your state is that version's again"),
+            !seat.contains("Your state is that version's again"),
             "{seat}"
         );
         assert!(seat.contains("brought back version 5"), "{seat}");
@@ -259,7 +259,7 @@ async fn a_state_in_no_version_goes_only_by_its_name() {
     let told = told_line(&f);
     for says in [
         "2 copies",
-        "a state of yours from 2026-01-01 that was never saved",
+        "state of yours from 2026-01-01 that was never saved",
         WHY,
     ] {
         assert!(told.contains(says), "{says}: {told}");
@@ -319,10 +319,14 @@ async fn a_copy_of_what_a_record_calls_erased_is_never_put_back() {
         serde_json::to_vec(&item).unwrap(),
     )
     .unwrap();
-    let AtStart::Blocked { notes, .. } = f.at_start().await else {
+    let AtStart::HeldUp { notes, .. } = f.at_start().await else {
         panic!("the record isn't said")
     };
-    let notes = notes.join("\n");
+    let notes = notes
+        .iter()
+        .map(|n| n.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
         notes.contains("stays in ") && notes.contains("was erased"),
         "{notes}"
@@ -353,7 +357,11 @@ async fn a_file_left_aside_is_named_and_can_go() {
     let AtStart::Settled(notes) = f.at_start().await else {
         panic!("nothing said")
     };
-    let notes = notes.join("\n");
+    let notes = notes
+        .iter()
+        .map(|n| n.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
     let aside = format!("sealed/erase/{only}.copy");
     assert!(
         notes.contains(&aside) && notes.contains("pending.damaged."),
@@ -398,7 +406,7 @@ async fn a_key_that_is_not_listed_is_refused_here() {
     let calls = f.agora.calls.lock().unwrap().join("\n");
     assert!(!calls.contains("erase_check"), "{calls}");
     assert!(f.erase(&["2", "3"], OTHER_KEY).await.unwrap().done);
-    let f = Fleet::new(true).await;
+    let f = Fleet::unlisted(true).await;
     f.erase(&["2"], KEY).await.unwrap();
     assert_eq!(shown(&f), 1, "said once in a command");
 }
@@ -452,7 +460,16 @@ async fn a_runner_beside_a_command() {
     let alerter = crate::alerts::Alerter::off();
     assert!(!f.start_check(&alerter).await, "left out");
     assert!(!f.seal().is_refused().await.unwrap());
-    let settled = erase::at_start(&f.state_dir(), &f.keys, &f.api, f.id, false, true).await;
+    let settled = erase::at_start(
+        &f.state_dir(),
+        &f.keys,
+        &f.api,
+        f.id,
+        false,
+        true,
+        &mut Vec::new(),
+    )
+    .await;
     assert!(matches!(settled, AtStart::Settled(_)), "{settled:?}");
     drop(held);
     assert!(f.start_check(&alerter).await);

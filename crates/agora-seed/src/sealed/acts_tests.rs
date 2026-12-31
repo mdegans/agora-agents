@@ -957,9 +957,16 @@ async fn a_rebase_writes_the_tombstone_again_and_a_cut_one_is_finished() {
             } else {
                 // The start lets go of what Agora hasn't seen
                 let state_dir = a.state_dir();
-                let start =
-                    super::memory::erase::at_start(&state_dir, &a.keys, &a.api, a.id, false, false)
-                        .await;
+                let start = super::memory::erase::at_start(
+                    &state_dir,
+                    &a.keys,
+                    &a.api,
+                    a.id,
+                    false,
+                    false,
+                    &mut Vec::new(),
+                )
+                .await;
                 assert!(matches!(start, super::memory::erase::AtStart::Settled(_)));
             }
         }

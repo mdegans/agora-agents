@@ -13,6 +13,7 @@ use agora_agentkit::state::versions::Versions;
 use chrono::{DateTime, Utc};
 use zeroize::Zeroizing;
 
+use super::recovered::Copy;
 use super::words::{Words, texts};
 use super::{Agent, Env, for_terminal};
 use crate::sealed::records::Records;
@@ -64,6 +65,8 @@ pub enum Place {
     Unfinished(HeadRef),
     /// By its path in the agent's directory.
     File(PathBuf, Kind),
+    /// The agent's memory of 3 May 2026, recovered since: by its whole path.
+    Recovered(PathBuf),
 }
 
 impl std::fmt::Display for Place {
@@ -81,6 +84,11 @@ impl std::fmt::Display for Place {
                 }
                 f.write_str(if *main { "" } else { ", on a line set aside" })
             }
+            Self::Recovered(path) => write!(
+                f,
+                "{}, the agent's memory of 3 May 2026, recovered since",
+                path.display()
+            ),
             Self::Unfinished(head) => write!(f, "a save never finished, numbered {}", head.seq),
             Self::File(path, kind) => write!(
                 f,
@@ -104,7 +112,6 @@ pub struct Found {
     pub lines: Vec<Zeroizing<String>>,
 }
 
-#[derive(Default)]
 pub struct Looked {
     pub found: Vec<Found>,
     pub versions: usize,
@@ -112,6 +119,8 @@ pub struct Looked {
     pub erased: usize,
     /// Which version holds which state, of those that opened.
     pub states: super::plain::States,
+    /// The copy recovered from May 2026.
+    pub recovered: Copy,
     /// Versions that didn't open.
     pub unopened: Vec<HeadRef>,
     /// What couldn't be looked into, and why: never with content.
@@ -119,6 +128,39 @@ pub struct Looked {
 }
 
 impl Looked {
+    /// Begun with the copy recovered from May 2026, and its lines.
+    fn with(recovered: Copy, lines: Vec<Zeroizing<String>>) -> Self {
+        let mut out = Self {
+            found: Vec::new(),
+            versions: 0,
+            files: 0,
+            erased: 0,
+            states: Default::default(),
+            unopened: Vec::new(),
+            unread: Vec::new(),
+            recovered: Copy::NotConfigured,
+        };
+        match &recovered {
+            Copy::Read { path, matches, .. } => {
+                out.files += 1;
+                if *matches > 0 {
+                    out.found.push(Found {
+                        place: Place::Recovered(path.clone()),
+                        matches: *matches,
+                        parts: BTreeMap::from([("memory".to_string(), *matches)]),
+                        lines,
+                    });
+                }
+            }
+            Copy::Unread { path, error } => out
+                .unread
+                .push((Place::Recovered(path.clone()).to_string(), error.clone())),
+            Copy::NotConfigured | Copy::None => {}
+        }
+        out.recovered = recovered;
+        out
+    }
+
     /// The versions that have the words.
     pub fn heads(&self) -> Vec<HeadRef> {
         self.found
@@ -215,6 +257,7 @@ pub async fn find(
         super::told::Told {
             at: Utc::now(),
             reason: reason.clone(),
+            by: crate::sealed::acts::By::Here,
             what: super::told::What::Searched { lines },
         },
     )?;
@@ -242,7 +285,15 @@ pub(super) async fn everywhere(
     aside: &SetAside,
     words: &Words,
 ) -> anyhow::Result<Looked> {
-    let mut out = Looked::default();
+    let mut lines = Vec::new();
+    let recovered = super::recovered::look(
+        env.recovered,
+        &agent.state(env).await?,
+        agent.id,
+        words,
+        |line| lines.push(Zeroizing::new(line.to_string())),
+    );
+    let mut out = Looked::with(recovered, lines);
     let seal = &agent.seal;
     let mut opener = crate::sealed::version::Opener::new(vec![seal], env.api, &agent.keys)
         .fetching(agent.reach.on_agora());

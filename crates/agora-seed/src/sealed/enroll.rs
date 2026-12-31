@@ -173,7 +173,10 @@ pub async fn origin(
             prior_copy_held: held,
             verified_at,
         },
-        prior: (chose_show && held).then_some(path),
+        // Nor sealed while an erase holds it back: it would be the same words
+        // in the history again
+        prior: (chose_show && held && super::memory::recovered::withheld(agent_dir).is_none())
+            .then_some(path),
     })
 }
 
@@ -2044,6 +2047,7 @@ impl Enroller {
         api: &dyn SealedApi,
     ) -> anyhow::Result<Report> {
         let seal = AgentSeal::new(&self.state_dir.join(id.to_string()), id);
+        super::version::mend_elsewhere(&seal, &self.keys, api, id).await;
         let report = self
             .resume_in(id, note)
             .await

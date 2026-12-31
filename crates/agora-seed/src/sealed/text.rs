@@ -336,6 +336,7 @@ mod tests {
         all.extend(crate::sealed::acts::agent_texts());
         all.extend(crate::sealed::lost::agent_texts());
         all.extend(crate::sealed::memory::told::agent_texts());
+        all.extend(crate::sealed::memory::recovered::agent_texts());
         all.push(Text::new(
             "memory::ask::message",
             To::Any,
@@ -566,6 +567,7 @@ mod tests {
             "version::UNREACHABLE",
             "lost::kept_text",
             "told::line",
+            "recovered::line",
             "memory::ask::message",
             "Stopped::line",
             "sizes::drop_lines",
@@ -599,7 +601,7 @@ mod tests {
             (
                 "sealed/memory/told.rs",
                 include_str!("memory/told.rs"),
-                &["OBJECT", "OBJECT_TO_ERASE"],
+                &["OBJECT", "OBJECT_TO_ERASE", "REST_STAYS"],
                 &["FILE"],
             ),
             (
@@ -614,14 +616,7 @@ mod tests {
                 &[],
                 // The operator's
                 &[
-                    "DIR",
-                    "PENDING",
-                    "STAYS",
-                    "OFF",
-                    "STOPPED",
-                    "CURRENT",
-                    "RECORDS_TOLD",
-                    "SETTLED",
+                    "DIR", "PENDING", "STAYS", "OFF", "STOPPED", "CURRENT", "SETTLED",
                 ],
             ),
             (
@@ -677,7 +672,7 @@ mod tests {
                     // Named in every verdict: the file and commit
                     "VERIFIER",
                 ],
-                &[],
+                &["FROM_AGORA"],
             ),
             (
                 "sealed/notice.rs",
@@ -744,7 +739,7 @@ mod tests {
                     "THIS_UNOPENED",
                 ],
                 // The operator's
-                &["KEYS_NOT_LISTED"],
+                &["KEYS_NOT_LISTED", "KEYS_NEEDED"],
             ),
             (
                 "sealed/lost.rs",

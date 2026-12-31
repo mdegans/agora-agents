@@ -12,6 +12,7 @@ use agora_agentkit::state::verify::HeadRef;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::sealed::acts::By;
 use crate::sealed::text::DATE;
 
 const FILE: &str = "operator_told.json";
@@ -25,10 +26,15 @@ pub const OBJECT_TO_ERASE: &str = "If you object, you can say so to your operato
      `send_message` tool, to `operator`), and you can raise it on Agora, where moderation and \
      appeals are open to you as before. An erase can't be undone.";
 
+/// Said once, after every erase: each alone would deny the others.
+pub const REST_STAYS: &str = "The versions of your history that weren't erased are still there and \
+     say what they said.";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Told {
     pub at: DateTime<Utc>,
     pub reason: ActReason,
+    pub by: By,
     pub what: What,
 }
 
@@ -71,6 +77,9 @@ pub struct Files {
     pub notices: usize,
     /// States that are in no version, and when each was written.
     pub never_saved: Vec<DateTime<Utc>>,
+    /// The copy of its memory of 3 May 2026 that the operator kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovered: bool,
     /// Not every version could be compared with those.
     pub unsure: bool,
 }
@@ -184,6 +193,9 @@ pub fn line(told: &[Told]) -> Option<String> {
     let mut out: Vec<String> = told.iter().map(Told::line).collect();
     let erased = |t: &Told| matches!(t.what, What::Erased { .. } | What::Cleared { .. });
     let erased = told.iter().any(erased);
+    if told.iter().any(|t| matches!(t.what, What::Erased { .. })) {
+        out.push(REST_STAYS.to_string());
+    }
     out.push(if erased { OBJECT_TO_ERASE } else { OBJECT }.to_string());
     Some(out.join("\n\n"))
 }
@@ -213,9 +225,9 @@ impl Told {
         let reason = self.reason.shown();
         match &self.what {
             What::Searched { lines } => format!(
-                "On {date}, your operator searched your saved history on its machine for certain \
-                 words, and was shown {}. That changed nothing in it. The reason given: \
-                 \u{201c}{reason}\u{201d}",
+                "On {date}, your saved history was searched for certain words, on your operator's \
+                 machine, and whoever searched was shown {}. That changed nothing in it. The \
+                 reason given: \u{201c}{reason}\u{201d}",
                 match lines {
                     true => "the lines that have them",
                     false => "which versions have them, not the text",
@@ -226,11 +238,17 @@ impl Told {
             } => {
                 let one = versions.len() == 1;
                 format!(
-                    "On {date}, your operator erased {} of your sealed history. The reason given: \
-                     \u{201c}{reason}\u{201d} What {} held can't be read any more. Your history \
-                     says in {} place that it was erased, when and why.{} Every other version is \
-                     still there and says what it said.",
-                    named(versions),
+                    "On {date}, {} The reason given: \u{201c}{reason}\u{201d} What {} held can't \
+                     be read any more. Your history says in {} place that it was erased, when and \
+                     why.{}",
+                    self.done(
+                        &format!("erased {} of your sealed history.", named(versions)),
+                        &format!(
+                            "{} of your sealed history {} erased.",
+                            named(versions),
+                            if one { "was" } else { "were" }
+                        ),
+                    ),
                     if one { "it" } else { "they" },
                     if one { "its" } else { "each one's" },
                     files.line()
@@ -239,10 +257,19 @@ impl Told {
             What::Cleared {
                 versions, files, ..
             } => format!(
-                "On {date}, your operator deleted what was left beside your sealed history of {}, \
-                 erased before. The reason given: \u{201c}{reason}\u{201d}{} No version of your \
+                "On {date}, {} The reason given: \u{201c}{reason}\u{201d}{} No version of your \
                  history was changed by it.",
-                named(versions),
+                self.done(
+                    &format!(
+                        "deleted what was left beside your sealed history of {}, erased before.",
+                        named(versions)
+                    ),
+                    &format!(
+                        "what was left beside your sealed history of {}, erased before, was \
+                         deleted.",
+                        named(versions)
+                    ),
+                ),
                 files.line()
             ),
             What::BroughtBack {
@@ -251,22 +278,43 @@ impl Told {
                 now,
                 another,
                 ..
-            } => format!(
-                "On {date}, your operator brought back {}{} of your sealed history: {} The reason \
-                 given: \u{201c}{reason}\u{201d} Nothing was removed: the versions after it are \
-                 still in your history, and the `memory` tool opens them.",
-                named(std::slice::from_ref(version)),
-                saved
-                    .map(|d| format!(", saved on {},", d.format(DATE)))
-                    .unwrap_or_default(),
-                match another {
-                    false => "your state is that version's again.".to_string(),
-                    true => format!(
-                        "it is there again, as version {now}. Your state isn't that version's: \
-                         another was saved since, and that one was kept."
+            } => {
+                let which = format!(
+                    "{}{} of your sealed history",
+                    named(std::slice::from_ref(version)),
+                    saved
+                        .map(|d| format!(", saved on {},", d.format(DATE)))
+                        .unwrap_or_default()
+                );
+                format!(
+                    "On {date}, {} {} The reason given: \u{201c}{reason}\u{201d} Nothing was \
+                     removed: the versions after it are still in your history, and the `memory` \
+                     tool opens them.",
+                    self.done(
+                        &format!("brought back {which}."),
+                        &format!("{which} was brought back."),
                     ),
-                }
+                    match another {
+                        false => "Your state is that version's again.".to_string(),
+                        true => format!(
+                            "It is there again, as version {now}. Your state isn't that \
+                             version's: another was saved since, and that one was kept."
+                        ),
+                    }
+                )
+            }
+        }
+    }
+
+    /// Who did it, as far as that was checked: "your operator `active`", or
+    /// `passive` with why it isn't known.
+    fn done(&self, active: &str, passive: &str) -> String {
+        match &self.by {
+            By::Checked => format!("your operator {active}"),
+            By::Unchecked { why } => format!(
+                "{passive} It is signed as your operator's, but that couldn't be checked: {why}."
             ),
+            By::Here => format!("{passive} It was done on your operator's machine."),
         }
     }
 }
@@ -301,18 +349,25 @@ impl Files {
         out.push_str(&match &days[..] {
             [] => String::new(),
             [day] => format!(
-                " Your operator also deleted a state of yours from {day} {it} never saved to \
-                 your history, because it held the same text. It was the only one of it, so it \
+                " A state of yours from {day} {it} never saved to your history was deleted too, \
+                 because it held the same text. It was the only one of it, so it \
                  can't be read any more, and your history doesn't mention it."
             ),
             days => format!(
-                " Your operator also deleted {} states of yours, from {}, {they} never saved to \
-                 your history, because they held the same text. They were the only ones, so they \
+                " {} states of yours, from {}, {they} never saved to your history were deleted \
+                 too, because they held the same text. They were the only ones, so they \
                  can't be read any more, and your history doesn't mention them.",
                 days.len(),
                 days.join(", ")
             ),
         });
+        if self.recovered {
+            out.push_str(
+                " The copy of your memory as it stood on 2026-05-03, which was kept on your \
+                 operator's machine, was deleted too, because it held the same text. It can't be \
+                 shown to you any more.",
+            );
+        }
         out
     }
 }
@@ -325,20 +380,26 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
         seq: n.into(),
     };
     let act = Sha256Hex::from([9; 32]);
-    let told = |what| Told {
+    let by = |by: By, what| Told {
         at: DateTime::from_timestamp(1_798_700_000, 0).unwrap(),
         reason: ActReason::new("It held somebody's phone number.").unwrap(),
+        by,
         what,
+    };
+    let told = |what| by(By::Checked, what);
+    let unchecked = || By::Unchecked {
+        why: crate::sealed::acts::KEY_NOT_KNOWN.into(),
     };
     let mut out = Vec::new();
     for lines in [true, false] {
-        out.push(vec![told(What::Searched { lines })]);
+        out.push(vec![by(By::Here, What::Searched { lines })]);
     }
     let day = |d: i64| DateTime::from_timestamp(1_798_000_000 + d * 86_400, 0).unwrap();
     let files = |copies, notices, never_saved| Files {
         copies,
         notices,
         unsure: copies == 3,
+        recovered: notices == 1,
         never_saved,
     };
     for (versions, files) in [
@@ -366,6 +427,14 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
             another,
         })]);
     }
+    // The same where it isn't known whose key signed
+    let again: Vec<Vec<Told>> = out
+        .iter()
+        .flatten()
+        .filter(|t| t.by == By::Checked)
+        .map(|t| vec![by(unchecked(), t.what.clone())])
+        .collect();
+    out.extend(again);
     out.into_iter()
         .map(|t| Text::new("told::line", To::Any, line(&t).unwrap()))
         .collect()
@@ -379,6 +448,7 @@ mod tests {
         Told {
             at: Utc::now(),
             reason: ActReason::new("because").unwrap(),
+            by: By::Checked,
             what,
         }
     }

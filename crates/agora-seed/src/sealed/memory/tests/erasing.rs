@@ -95,6 +95,7 @@ impl Fleet {
             self.id,
             evidence,
             false,
+            &mut Vec::new(),
         )
         .await
     }
@@ -397,7 +398,7 @@ async fn a_start_takes_over_an_erase_only_agora_has() {
 /// Whatever Agora says no to, or doesn't answer: nothing is written.
 #[tokio::test]
 async fn nothing_is_written_without_agoras_yes() {
-    let f = Fleet::new(true).await;
+    let f = Fleet::unlisted(true).await;
     let before = f.files();
     let refused = async |key: u8, says: &str| {
         let e = format!("{:#}", f.erase(&["2", "3"], key).await.unwrap_err());
@@ -424,7 +425,7 @@ async fn nothing_is_written_without_agoras_yes() {
 /// is as it was, and it can be erased again with another key.
 #[tokio::test]
 async fn an_erase_refused_after_all_leaves_no_trace_of_the_rest() {
-    let f = Fleet::new(true).await;
+    let f = Fleet::unlisted(true).await;
     let line = f.line().await;
     crash::at("erase:files");
     f.erase(&["2", "3"], KEY).await.unwrap_err();
@@ -896,27 +897,25 @@ async fn only_an_agent_that_is_free_and_known() {
     assert_eq!(f.files(), before);
 }
 
-/// Beside a restore that was cut, an erase waits, and says what finishes it.
+/// Beside a restore that is under way, an erase waits, and says what finishes
+/// it; the last steps of one that is done, it does itself.
 #[tokio::test]
 async fn an_erase_waits_for_a_restore() {
-    for (cut, says) in [
-        ("bring-back:prepared", "`memory-restore` finishes it"),
-        ("bring-back:finished", "run `memory-restore` again"),
-    ] {
-        let f = Fleet::new(true).await;
-        crash::at(cut);
-        f.restore("5").await.err().unwrap();
-        for versions in [&["2", "3"][..], &[]] {
-            let e = format!("{:#}", f.erase(versions, KEY).await.unwrap_err());
-            let nothing = versions.is_empty() && cut == "bring-back:finished";
-            assert!(
-                e.contains(says) || (nothing && e.contains("no erase of agent")),
-                "{cut}: {e}"
-            );
-        }
-        f.restore("5").await.unwrap();
-        assert!(f.erase(&["2", "3"], KEY).await.unwrap().done);
+    let f = Fleet::new(true).await;
+    crash::at("bring-back:prepared");
+    f.restore("5").await.err().unwrap();
+    for versions in [&["2", "3"][..], &[]] {
+        let e = format!("{:#}", f.erase(versions, KEY).await.unwrap_err());
+        assert!(e.contains("`memory-restore` finishes it"), "{e}");
     }
+    f.restore("5").await.unwrap();
+    assert!(f.erase(&["2", "3"], KEY).await.unwrap().done);
+    let f = Fleet::new(true).await;
+    crash::at("bring-back:finished");
+    f.restore("5").await.err().unwrap();
+    assert!(f.erase(&["2", "3"], KEY).await.unwrap().done);
+    let told = told::line(&told::load(&f.dir).unwrap()).unwrap();
+    assert!(told.contains("brought back version 5"), "{told}");
 }
 
 /// The way out where the agent's own state has it: back to before, then every

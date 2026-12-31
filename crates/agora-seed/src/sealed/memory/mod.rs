@@ -17,6 +17,7 @@ pub mod cli;
 pub mod erase;
 pub mod look;
 pub mod plain;
+pub mod recovered;
 pub mod told;
 pub mod words;
 
@@ -142,6 +143,141 @@ pub struct Env<'a> {
     pub keys: &'a KeyStore,
     pub api: &'a dyn SealedApi,
     pub outbox: &'a AgoraOutbox<SealedEnrolment>,
+    /// Where the memories recovered from May 2026 are, if the configuration
+    /// given says so ([`recovered`]).
+    pub recovered: Option<&'a crate::consent::memory_restore::RestoreOffer>,
+}
+
+/// Something the operator has to know, said once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    /// What it is about, where it would be found again at the next start: kept
+    /// once it was said ([`mark_said`]). `None`: it can't come again.
+    pub key: Option<String>,
+    pub text: String,
+}
+
+impl std::fmt::Display for Note {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl From<String> for Note {
+    fn from(text: String) -> Self {
+        Self { key: None, text }
+    }
+}
+
+impl Note {
+    fn about(what: &str, hash: &Sha256Hex, text: String) -> Self {
+        Self {
+            key: Some(format!("{what}:{}", hash.to_hex())),
+            text,
+        }
+    }
+}
+
+/// `sealed/erase/said.json`: the keys of [`Note`]s the operator was told.
+const SAID: &str = "said.json";
+
+fn said(agent_dir: &Path) -> std::collections::BTreeSet<String> {
+    let sealed = agent_dir.join(agora_agentkit::state::storage::SEALED_DIR);
+    // Unreadable: said once more, which is the harmless side
+    std::fs::read(sealed.join(erase::DIR).join(SAID))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Whether the operator was told of it before.
+fn was_said(agent_dir: &Path, note: &Note) -> bool {
+    note.key
+        .as_ref()
+        .is_some_and(|key| said(agent_dir).contains(key))
+}
+
+/// The operator was told: a mail went out, or it was printed for them.
+pub fn mark_said(agent_dir: &Path, note: &Note) -> anyhow::Result<()> {
+    let Some(key) = &note.key else {
+        return Ok(());
+    };
+    let mut all = said(agent_dir);
+    if !all.insert(key.clone()) {
+        return Ok(());
+    }
+    let sealed = agent_dir.join(agora_agentkit::state::storage::SEALED_DIR);
+    crate::sealed::write_private(
+        &sealed.join(erase::DIR).join(SAID),
+        &serde_json::to_vec_pretty(&all)?,
+    )
+    .context("writing down what the operator was told")
+}
+
+/// `sealed/erase/at_work.json`, while a command holds the agent: left behind
+/// by one that was killed, and taken away by whoever has the agent next.
+const AT_WORK: &str = "at_work.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AtWork {
+    since: chrono::DateTime<chrono::Utc>,
+    /// The runner's starts that found the agent held by it, each by a number
+    /// of its own.
+    #[serde(default)]
+    starts: std::collections::BTreeSet<i64>,
+}
+
+fn at_work_path(agent_dir: &Path) -> PathBuf {
+    let sealed = agent_dir.join(agora_agentkit::state::storage::SEALED_DIR);
+    sealed.join(erase::DIR).join(AT_WORK)
+}
+
+fn begin_work(agent_dir: &Path) -> anyhow::Result<()> {
+    let at_work = AtWork {
+        since: chrono::Utc::now(),
+        starts: Default::default(),
+    };
+    crate::sealed::write_private(&at_work_path(agent_dir), &serde_json::to_vec(&at_work)?)
+        .context("writing down that a command holds the agent")
+}
+
+/// Whoever holds the agent's session lock now is no command: what a killed one
+/// left behind goes.
+pub fn end_work(agent_dir: &Path) {
+    match std::fs::remove_file(at_work_path(agent_dir)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => tracing::warn!(
+            agent_dir = %agent_dir.display(),
+            error = %e,
+            "what says that a command holds the agent couldn't be removed"
+        ),
+        _ => {}
+    }
+}
+
+/// A runner's `start` found the agent held by another process. `Some`, once,
+/// at the second start that finds the same command there: a command left at
+/// its prompt keeps the agent out of every run, and nothing else would say so.
+/// `None` where a session holds it.
+pub fn kept_out(agent_dir: &Path, start: i64) -> Option<String> {
+    let path = at_work_path(agent_dir);
+    let mut at_work: AtWork = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    if !at_work.starts.insert(start) {
+        return None;
+    }
+    if let Err(e) = serde_json::to_vec(&at_work)
+        .map_err(anyhow::Error::from)
+        .and_then(|b| Ok(crate::sealed::write_private(&path, &b)?))
+    {
+        tracing::warn!(error = %format!("{e:#}"), "counting the starts a command keeps an agent out of");
+    }
+    (at_work.starts.len() == 2).then(|| {
+        format!(
+            "An operator's command (`memory-find`, `memory-erase` or `memory-restore`) has held \
+             this agent since {}, so it has no session until that ends. If it waits at its \
+             prompt, answer it or stop it: stopped there, nothing was changed",
+            at_work.since.format("%Y-%m-%d %H:%M UTC")
+        )
+    })
 }
 
 /// The person at the terminal.
@@ -282,6 +418,13 @@ struct Agent {
     _session: super::session::SessionLock,
 }
 
+impl Drop for Agent {
+    /// Before the session lock goes, which is a field.
+    fn drop(&mut self) {
+        end_work(&self.dir);
+    }
+}
+
 impl Agent {
     /// Refused for whatever isn't a chained agent's directory with its keys.
     async fn take(env: &Env<'_>, id: AgentId) -> anyhow::Result<Self> {
@@ -299,6 +442,7 @@ impl Agent {
         super::session::no_session(env.state_dir, id, true)?;
         let session = super::session::agent_lock(env.state_dir, id)?;
         super::session::no_session(env.state_dir, id, true)?;
+        begin_work(&dir)?;
         Ok(Self {
             keys: env
                 .keys
@@ -336,8 +480,24 @@ impl Agent {
     /// Set aside what an earlier command left damaged, and go on from the
     /// history: before anything else a command does.
     async fn mended(&self, env: &Env<'_>, hand: &dyn Hand) -> anyhow::Result<()> {
-        for note in erase::mend(&self.here(env)).await? {
-            hand.say(&note);
+        super::version::mend_elsewhere(&self.seal, env.keys, env.api, self.id).await;
+        let h = self.here(env);
+        let mut notes = Vec::new();
+        let mended = erase::mend(&h, &mut notes).await;
+        self.tell(&notes, hand)?;
+        mended?;
+        // Nothing of it is asked of anybody
+        if let Some(cleared) = erase::settle_cleared(&h).await? {
+            self.tell(&[cleared], hand)?;
+        }
+        Ok(())
+    }
+
+    /// Print what the operator has to know, each once.
+    fn tell(&self, notes: &[Note], hand: &dyn Hand) -> anyhow::Result<()> {
+        for note in notes.iter().filter(|n| !was_said(&self.dir, n)) {
+            hand.say(&note.text);
+            mark_said(&self.dir, note)?;
         }
         Ok(())
     }
@@ -448,6 +608,26 @@ impl Agent {
                 )
             }
         }
+    }
+
+    /// Whether `version` is erased by the operator's order
+    /// ([`super::acts::erasure_of`]).
+    async fn erasure(
+        &self,
+        signers: &super::acts::Signers,
+        line: &[SignedStateEntry],
+        aside: &agora_agentkit::state::storage::SetAside,
+        version: &HeadRef,
+    ) -> super::acts::Erasure {
+        super::acts::erasure_of(
+            &self.seal,
+            &self.keys,
+            signers,
+            line,
+            aside,
+            &version.entry_hash,
+        )
+        .await
     }
 
     /// Agora, for an agent that uploads.

@@ -606,9 +606,17 @@ pub async fn verified_line_cached(
     let entries = local_entries(seal).await.map_err(anyhow::Error::msg)?;
     let mut line = main_line(&entries, &head.head.entry_hash);
     if line.is_none() {
-        // Through what another machine wrote, kept here since a rebase
-        let known = super::check::known_entries(seal).await;
-        line = main_line(&known.map_err(anyhow::Error::msg)?, &head.head.entry_hash);
+        // Through what another machine wrote, kept here since a rebase. A
+        // damaged copy of that stops nothing: Agora has those entries
+        match super::check::known_entries(seal).await {
+            Ok(known) => line = main_line(&known, &head.head.entry_hash),
+            Err(e) => tracing::warn!(
+                event_type = "sealed_elsewhere_unread",
+                agent_id = %id,
+                error = %e,
+                "the entries another machine wrote couldn't be read here; asking Agora"
+            ),
+        }
     }
     let line = match line {
         Some(line) => line,
@@ -648,6 +656,60 @@ pub async fn verified_line_cached(
         report.problems
     );
     Ok(line)
+}
+
+/// `sealed/from_agora.json`, which agentkit keeps after a rebase or an erase,
+/// and which every one of its readers stops at if it is damaged: the damaged
+/// one is kept beside, and it is written again from the verified line. Where
+/// that can't be had now, it is left for the next time, and logged. `true`: it
+/// was written again. Takes the agent's `sealed/lock`.
+pub async fn mend_elsewhere(
+    seal: &AgentSeal,
+    keys: &KeyStore,
+    api: &dyn SealedApi,
+    id: AgentId,
+) -> bool {
+    let path = seal.dir().join(super::check::FROM_AGORA);
+    let damaged = |bytes: &[u8]| serde_json::from_slice::<super::check::FromAgora>(bytes).is_err();
+    if !std::fs::read(&path).is_ok_and(|b| damaged(&b)) {
+        return false;
+    }
+    let work = async || -> anyhow::Result<std::path::PathBuf> {
+        let head = seal.head().await?.context("sealed/head.json is missing")?;
+        let line = verified_line(seal, keys, api, id, &head).await?;
+        let here = local_entries(seal).await.map_err(anyhow::Error::msg)?;
+        let entries = line.into_iter().filter(|e| !here.contains(e)).collect();
+        let _lock = seal.lock().await?;
+        let bytes = std::fs::read(&path)?;
+        anyhow::ensure!(damaged(&bytes), "another process wrote it again");
+        let at = chrono::Utc::now().format(super::STAMP_FORMAT);
+        let beside = path.with_file_name(format!("from_agora.damaged.{at}.json"));
+        super::write_private(&beside, &bytes)?;
+        let again = super::check::FromAgora { entries };
+        super::write_private(&path, &serde_json::to_vec_pretty(&again)?)?;
+        Ok(beside)
+    };
+    match work().await {
+        Ok(beside) => {
+            tracing::warn!(
+                event_type = "sealed_elsewhere_written_again",
+                agent_id = %id,
+                damaged = %beside.display(),
+                "sealed/from_agora.json was damaged; written again from the verified line"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::error!(
+                event_type = "sealed_elsewhere_damaged",
+                agent_id = %id,
+                error = %format!("{e:#}"),
+                "sealed/from_agora.json is damaged and couldn't be written again; the next start \
+                 tries again"
+            );
+            false
+        }
+    }
 }
 
 /// The main line to `head.json`'s head, verified, and its newest snapshot

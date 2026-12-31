@@ -204,7 +204,8 @@ pub enum Command {
     },
     /// Look for given words in everything this machine has of one agent's
     /// saved history: every version, lines set aside, saves never finished,
-    /// and the plain copies beside them. Prints which places have them, and
+    /// the plain copies beside them, and, with the runner's `--config`, its
+    /// memory recovered from May 2026. Prints which places have them, and
     /// with --lines the lines. A reason is required, and the agent is told at
     /// its next session that you looked, when, and why.
     ///
@@ -229,12 +230,18 @@ pub enum Command {
     /// Shows what goes, what stays (backups, logs of prompts, the model's
     /// provider, other agents) and has you type it. Cut short, run it again:
     /// it goes on with the same signature. Says "Done" only when nothing it
-    /// can look into has the words. Only while no runner runs.
+    /// can look into has the words.
+    ///
+    /// May run beside a runner: it holds this one agent, which has no session
+    /// until the command ends, and is refused while the agent has one. Name
+    /// versions erased before to have what is left beside the history deleted.
+    /// Give the runner's `--config`, for your keys and for the memories
+    /// recovered from May 2026.
     MemoryErase(super::memory::cli::EraseArgs),
     /// Go back to an earlier version of one agent's state, as a new version
     /// with your reason in it. Nothing is removed: the versions since stay in
-    /// its history. The agent is told at its next session. Only while no
-    /// runner runs.
+    /// its history. The agent is told at its next session. May run beside a
+    /// runner, as `memory-erase` may.
     MemoryRestore(super::memory::cli::RestoreArgs),
     /// The keys of agents' friends: those that wait for your decision, and the
     /// decisions. Works while a runner runs
@@ -281,14 +288,34 @@ pub fn as_runner_needs_data_dir(command: &Command, data_dir: Option<&Path>) -> a
     Ok(())
 }
 
+/// What only the operator's own commands need of the runner's configuration.
+#[derive(Default)]
+pub struct Given {
+    /// `[operator] public_keys`.
+    pub operator_keys: Option<super::acts::OperatorKeys>,
+    /// `[memory_restore]`, on or off.
+    pub recovered: Option<crate::consent::memory_restore::RestoreOffer>,
+}
+
+impl Command {
+    /// Whether it looks for words in what is kept of an agent's memory.
+    pub fn looks_into_memories(&self) -> bool {
+        matches!(self, Self::MemoryFind(_) | Self::MemoryErase(_))
+    }
+}
+
 /// Run `command` against `data_dir`'s `state/` and `secrets/`.
 pub async fn run(
     command: Command,
     data_dir: &Path,
     server_url: url::Url,
     restore: Option<crate::consent::memory_restore::RestoreOffer>,
-    operator_keys: Option<super::acts::OperatorKeys>,
+    given: Given,
 ) -> anyhow::Result<()> {
+    let Given {
+        operator_keys,
+        recovered,
+    } = given;
     // Before anything of an agent's is opened: it needs none of it
     let command = match command {
         Command::FriendKeys { what } => {
@@ -370,6 +397,7 @@ pub async fn run(
                 keys: &keys,
                 api: api.as_ref(),
                 outbox: &outbox,
+                recovered: recovered.as_ref(),
             };
             match command {
                 Command::MemoryFind(args) => super::memory::cli::find(&env, args).await?,
@@ -1451,14 +1479,16 @@ mod tests {
         .unwrap();
         let other_dir = root.join("state").join(other.to_string());
         let runner = super::super::session::runner_shared(&root).unwrap();
-        let e = run(enroll(vec![]), &root, url(), None, None)
+        let e = run(enroll(vec![]), &root, url(), None, Default::default())
             .await
             .unwrap_err()
             .to_string();
         assert!(e.contains("stop the runner"), "{e}");
         assert!(!super::super::is_enrolled(&other_dir), "nothing written");
         drop(runner);
-        run(enroll(vec![]), &root, url(), None, None).await.unwrap();
+        run(enroll(vec![]), &root, url(), None, Default::default())
+            .await
+            .unwrap();
         assert!(super::super::is_enrolled(&other_dir));
         assert!(super::super::is_enrolled(&dir));
         let _ = id;
@@ -1477,7 +1507,7 @@ mod tests {
             note: "asked".into(),
             against_answer,
         };
-        let e = run(stop(false), &root, url(), None, None)
+        let e = run(stop(false), &root, url(), None, Default::default())
             .await
             .unwrap_err()
             .to_string();
@@ -1491,13 +1521,13 @@ mod tests {
         let never = AgentId::new();
         std::fs::create_dir_all(root.join("state").join(never.to_string())).unwrap();
         assert!(
-            run(reoffer(vec![never]), &root, url(), None, None)
+            run(reoffer(vec![never]), &root, url(), None, Default::default())
                 .await
                 .is_err()
         );
         std::fs::write(SealLedger::path(&dir), b"{ not json").unwrap();
         assert!(
-            run(reoffer(vec![id]), &root, url(), None, None)
+            run(reoffer(vec![id]), &root, url(), None, Default::default())
                 .await
                 .is_err()
         );
@@ -1508,14 +1538,14 @@ mod tests {
         crate::sealed::uploading::tests::ledger(&dir, true);
         // Beside a runner: refused before anything is read or written
         let runner = super::super::session::runner_shared(&root).unwrap();
-        let e = run(reoffer(vec![id]), &root, url(), None, None)
+        let e = run(reoffer(vec![id]), &root, url(), None, Default::default())
             .await
             .unwrap_err()
             .to_string();
         assert!(e.contains("stop the runner"), "{e}");
         assert!(SealLedger::load_blocking(&dir).unwrap().reoffer.is_none());
         drop(runner);
-        run(reoffer(vec![id]), &root, url(), None, None)
+        run(reoffer(vec![id]), &root, url(), None, Default::default())
             .await
             .unwrap();
         let l = SealLedger::load_blocking(&dir).unwrap();
@@ -1527,7 +1557,7 @@ mod tests {
         let mut l = SealLedger::load_blocking(&dir).unwrap();
         l.reopen("n", chrono::Utc::now()).unwrap();
         std::fs::write(SealLedger::path(&dir), serde_json::to_vec(&l).unwrap()).unwrap();
-        let e = run(stop(false), &root, url(), None, None)
+        let e = run(stop(false), &root, url(), None, Default::default())
             .await
             .unwrap_err()
             .to_string();
@@ -1544,16 +1574,20 @@ mod tests {
         std::fs::write(SealLedger::path(&dir), b"{ not json").unwrap();
         let e = format!(
             "{:#}",
-            run(stop(false), &root, url(), None, None)
+            run(stop(false), &root, url(), None, Default::default())
                 .await
                 .unwrap_err()
         );
         assert!(e.contains("unreadable"), "{e}");
-        run(stop(true), &root, url(), None, None).await.unwrap();
+        run(stop(true), &root, url(), None, Default::default())
+            .await
+            .unwrap();
         assert!(super::super::stop::is_stopped(&dir));
         assert_eq!(seal.outbox().await.unwrap().len(), waiting, "nothing sent");
         // Again: the same stop
-        run(stop(true), &root, url(), None, None).await.unwrap();
+        run(stop(true), &root, url(), None, Default::default())
+            .await
+            .unwrap();
     }
 
     /// `rotate-keys --help` says what Agora is told, and that an agent that
@@ -1635,7 +1669,7 @@ mod tests {
                 &root,
                 server.clone(),
                 None,
-                None,
+                Default::default(),
             )
             .await
             .unwrap();
@@ -1644,7 +1678,7 @@ mod tests {
                 &root,
                 server.clone(),
                 None,
-                None,
+                Default::default(),
             )
             .await
             .unwrap();
@@ -1655,7 +1689,7 @@ mod tests {
                 &root,
                 server.clone(),
                 None,
-                None,
+                Default::default(),
             )
             .await
             .unwrap_err()
@@ -1668,7 +1702,7 @@ mod tests {
             &root,
             server.clone(),
             None,
-            None,
+            Default::default(),
         )
         .await
         .unwrap_err()
@@ -1679,7 +1713,7 @@ mod tests {
             &root,
             server.clone(),
             None,
-            None,
+            Default::default(),
         )
         .await
         .unwrap_err()
@@ -1693,7 +1727,7 @@ mod tests {
                 &root,
                 server.clone(),
                 None,
-                None,
+                Default::default(),
             )
             .await
             .unwrap_err()
@@ -1709,7 +1743,7 @@ mod tests {
             &root,
             server.clone(),
             None,
-            None,
+            Default::default(),
         )
         .await
         .unwrap_err()
@@ -1756,15 +1790,23 @@ mod tests {
             if let Command::SealedEnroll { as_runner, .. } = &mut dry {
                 *as_runner = true;
             }
-            run(dry, &root, server.clone(), None, None).await.unwrap();
+            run(dry, &root, server.clone(), None, Default::default())
+                .await
+                .unwrap();
             assert!(seen.lock().unwrap().is_empty());
         }
         {
             let _runner = super::super::session::runner_shared(&root).unwrap();
-            let e = run(command(vec![], Some(1)), &root, server.clone(), None, None)
-                .await
-                .unwrap_err()
-                .to_string();
+            let e = run(
+                command(vec![], Some(1)),
+                &root,
+                server.clone(),
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
             assert!(e.contains("stop the runner"), "{e}");
         }
         let e = run(
@@ -1772,17 +1814,23 @@ mod tests {
             &root,
             server.clone(),
             None,
-            None,
+            Default::default(),
         )
         .await
         .unwrap_err()
         .to_string();
         assert!(e.contains("1 not opted in"), "{e}");
         assert!(seen.lock().unwrap().is_empty(), "nothing asked of a no");
-        let e = run(command(vec![], Some(1)), &root, server.clone(), None, None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let e = run(
+            command(vec![], Some(1)),
+            &root,
+            server.clone(),
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("1 agent(s) failed, 0 not opted in"), "{e}");
         assert!(!seen.lock().unwrap().is_empty(), "it asked Agora");
         for (id, dir) in [(yes_id, &yes_dir), (no_id, &no_dir)] {
@@ -1817,7 +1865,7 @@ mod tests {
             &root,
             server,
             None,
-            None,
+            Default::default(),
         )
         .await
         .unwrap_err()

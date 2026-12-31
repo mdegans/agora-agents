@@ -452,6 +452,7 @@ pub async fn rebase_locked(
 ) -> anyhow::Result<Rebased> {
     let seal = AgentSeal::new(&state_dir.join(id.to_string()), id);
     let remedy = |e| super::records::with_remedy(&seal, e);
+    super::version::mend_elsewhere(&seal, keys, api, id).await;
     let mut done = rebase_in(state_dir, keys, api, id, note)
         .await
         .map_err(remedy)?;
@@ -792,6 +793,7 @@ pub async fn keep_line(
     note: &str,
 ) -> anyhow::Result<Kept> {
     let seal = AgentSeal::new(&state_dir.join(id.to_string()), id);
+    super::version::mend_elsewhere(&seal, keys, api, id).await;
     keep_in(state_dir, keys, api, id, keep, note)
         .await
         .map_err(|e| super::records::with_remedy(&seal, e))

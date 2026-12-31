@@ -2256,6 +2256,9 @@ struct SealedRun {
     /// bases and what it saw, so the runner's own write isn't read as
     /// another process's save and reloaded.
     carried: BTreeMap<AgentId, sealed::enroll::PriorDone>,
+    /// Agents left out because an operator's command is at work on them: busy,
+    /// as those the claim finds held.
+    at_work: usize,
 }
 
 /// One agent the start check refused.
@@ -3047,9 +3050,8 @@ struct StartFound {
     unopenable: Vec<(AgentId, String, sealed::check::Unopenable)>,
     /// Erases cut short, for one alert.
     unfinished: Vec<(AgentId, String, sealed::check::Unfinished)>,
-    /// Records that don't verify and hold up the removal of erased content,
-    /// not told of yet.
-    blocked: Vec<(AgentId, String, Vec<agora_agentkit::state::verify::HeadRef>)>,
+    /// What operators are to know of an erase or a restore, each once.
+    to_tell: Vec<(AgentId, String, sealed::memory::Note)>,
     /// Records that couldn't be read, with no erase found unfinished.
     unread: Vec<(AgentId, String)>,
     /// The agents held, with their hold and its alert, sent at
@@ -3061,6 +3063,17 @@ struct StartFound {
 }
 
 impl StartFound {
+    /// Keep `notes` for the operator, at once: whatever comes of the agent's
+    /// check, some of them can't be found again. Each once.
+    fn keep_notes(&mut self, id: AgentId, name: &str, notes: Vec<sealed::memory::Note>) {
+        for note in notes {
+            let note = (id, name.to_string(), note);
+            if !self.to_tell.contains(&note) {
+                self.to_tell.push(note);
+            }
+        }
+    }
+
     /// `run`'s seats get the unopenable alert's outcome: each agent named
     /// in it is told whether its operator was sent it.
     async fn settle(self, ctx: &StartCheck<'_>, run: &mut SealedRun) {
@@ -3133,30 +3146,25 @@ impl StartFound {
         if let Some(alert) = sealed::check::unread_summary(&self.unread) {
             ctx.alerts.notify(alert);
         }
-        for (id, name, records) in &self.blocked {
-            let mut alert = alerts::Alert::new(
+        for (id, name, note) in &self.to_tell {
+            let alert = alerts::Alert::new(
                 alerts::AlertKind::SealedStateEraseLook,
-                format!(
-                    "{name}: what was erased of its history is still on this machine: {} \
-                     record(s) don't verify",
-                    records.len()
-                ),
+                format!("{name}: something of an erase or a restore of yours to know"),
             )
-            .agent(name, *id);
-            for r in records {
-                alert = alert.detail(
-                    "record",
-                    format!("{} (head {})", r.seq, r.entry_hash.to_hex()),
-                );
-            }
-            // Awaited: only a mail that went out counts as told
+            .agent(name, *id)
+            .detail("what", note);
+            tracing::warn!(
+                event_type = "operator_memory_note",
+                agent_id = %id,
+                agent = %name,
+                what = %note,
+                "something of an erase or a restore for the operator"
+            );
+            // Awaited: only a mail that went out counts as said
             if ctx.alerts.dispatch(alert, alerts::TELL_TIMEOUT).await
-                && let Err(e) = sealed::memory::erase::mark_records_told(
-                    &ctx.state_dir.join(id.to_string()),
-                    records,
-                )
+                && let Err(e) = sealed::memory::mark_said(&ctx.state_dir.join(id.to_string()), note)
             {
-                tracing::warn!(agent_id = %id, error = %format!("{e:#}"), "told again at the next start");
+                tracing::warn!(agent_id = %id, error = %format!("{e:#}"), "said again at the next start");
             }
         }
         if let Some(alert) = sealed::check::unfinished_summary(&self.unfinished) {
@@ -3276,8 +3284,20 @@ async fn check_agent(
     };
     // An erase cut short is settled first. One that can't be keeps the agent
     // out: while it is there nothing the agent saved would be sealed
-    let settle = async |evidence| {
-        sealed::memory::erase::at_start(ctx.state_dir, ctx.keys, ctx.api, id, evidence, held).await
+    let settle = async |evidence, found: &mut StartFound| {
+        let mut besides = Vec::new();
+        let done = sealed::memory::erase::at_start(
+            ctx.state_dir,
+            ctx.keys,
+            ctx.api,
+            id,
+            evidence,
+            held,
+            &mut besides,
+        )
+        .await;
+        found.keep_notes(id, &name, besides);
+        done
     };
     let command =
         sealed::memory::under_way(&agora_agentkit::state::storage::AgentSeal::new(&dir, id))
@@ -3313,38 +3333,30 @@ async fn check_agent(
             .detail("what became of it", why),
         );
     };
-    let tell = |notes: Vec<String>| {
-        for note in notes {
-            ctx.alerts.notify(
-                alerts::Alert::new(
-                    alerts::AlertKind::SealedStateEraseLook,
-                    format!("{name}: something of an erase or a restore of yours to know"),
-                )
-                .agent(&name, id)
-                .detail("what", note),
-            );
-        }
-    };
-    let at_work = || {
+    // Counted with those the claim finds busy
+    let at_work = |run: &mut SealedRun| {
         tracing::warn!(
             event_type = "agent_busy",
             agent_id = %id,
             agent = %name,
             "an operator's command is at work on the agent; left for this run, still due"
         );
+        run.at_work += 1;
+        alert_kept_out(ctx.alerts, &dir, id, &name);
         false
     };
     let seal = agora_agentkit::state::storage::AgentSeal::new(&dir, id);
-    let mut blocked = Vec::new();
-    match settle(false).await {
+    let mut held_up = false;
+    sealed::version::mend_elsewhere(&seal, ctx.keys, ctx.api, id).await;
+    match settle(false, found).await {
         sealed::memory::erase::AtStart::Unfinished(why) => return unfinished(why, skipped),
         sealed::memory::erase::AtStart::Dropped(why) => gave_up(why),
-        sealed::memory::erase::AtStart::Blocked { records, notes, .. } => {
-            blocked = records;
-            tell(notes);
+        sealed::memory::erase::AtStart::HeldUp { notes, .. } => {
+            held_up = true;
+            found.keep_notes(id, &name, notes);
         }
-        sealed::memory::erase::AtStart::Settled(notes) => tell(notes),
-        sealed::memory::erase::AtStart::Busy => return at_work(),
+        sealed::memory::erase::AtStart::Settled(notes) => found.keep_notes(id, &name, notes),
+        sealed::memory::erase::AtStart::Busy => return at_work(run),
         _ => {}
     }
     let (mut outcome, mut checked) = check(hash, sizes).await;
@@ -3360,25 +3372,21 @@ async fn check_agent(
         || checked.unsettled;
     let mut not_ordered = None;
     if evidence {
-        match settle(true).await {
+        match settle(true, found).await {
             sealed::memory::erase::AtStart::Nothing => {}
             sealed::memory::erase::AtStart::NotOrdered(why) => not_ordered = Some(why),
             // Only what was begun is given up, and that was settled above
             sealed::memory::erase::AtStart::Dropped(why) => gave_up(why),
-            sealed::memory::erase::AtStart::Busy => return at_work(),
-            sealed::memory::erase::AtStart::Blocked {
-                records,
-                changed,
-                notes,
-            } => {
-                tell(notes);
+            sealed::memory::erase::AtStart::Busy => return at_work(run),
+            sealed::memory::erase::AtStart::HeldUp { changed, notes } => {
+                held_up = true;
+                found.keep_notes(id, &name, notes);
                 if changed {
                     (outcome, checked) = check(hash, sizes).await;
                 }
-                blocked.extend(records);
             }
             sealed::memory::erase::AtStart::Settled(notes) => {
-                tell(notes);
+                found.keep_notes(id, &name, notes);
                 (outcome, checked) = check(hash, sizes).await;
             }
             sealed::memory::erase::AtStart::Unfinished(why) => return unfinished(why, skipped),
@@ -3408,13 +3416,6 @@ async fn check_agent(
     if checked.unfinished.is_some_and(|u| u.unread && !u.found()) {
         found.unread.push((id, name.clone()));
     }
-    blocked.sort_by_key(|r| (r.seq, r.entry_hash.to_hex()));
-    blocked.dedup();
-    let held_up = !blocked.is_empty();
-    let new = sealed::memory::erase::records_not_told(&dir, &blocked);
-    if !new.is_empty() {
-        found.blocked.push((id, name.clone(), new));
-    }
     if let Some(u) = checked.unfinished.filter(|u| u.found()) {
         tracing::error!(
             event_type = "sealed_state_erase_unfinished",
@@ -3425,7 +3426,7 @@ async fn check_agent(
             unread = u.unread,
             "an erase of the agent's saved history was cut short"
         );
-        // Its records were named once: not again at every start
+        // What holds it up was said once: not again at every start
         if !held_up || u.owed > 0 {
             found.unfinished.push((id, name.clone(), u));
         }
@@ -3462,7 +3463,7 @@ async fn check_agent(
                 && sealed::session::agent_lock(ctx.state_dir, id)
                     .is_err_and(|e| e.is::<sealed::session::Busy>()) =>
         {
-            at_work()
+            at_work(run)
         }
         sealed::check::Outcome::Refuse { reason, detail } => {
             let reason = sealed::check::rejudged(&dir, reason);
@@ -3621,6 +3622,25 @@ async fn check_agent(
     }
 }
 
+/// This process's start, to tell a runner's starts apart.
+static STARTED: std::sync::LazyLock<i64> =
+    std::sync::LazyLock::new(|| chrono::Utc::now().timestamp_micros());
+
+/// Alert, once, where a command of the operator's keeps an agent out of a
+/// second start ([`sealed::memory::kept_out`]).
+fn alert_kept_out(alerts: &alerts::Alerter, dir: &std::path::Path, id: AgentId, name: &str) {
+    if let Some(what) = sealed::memory::kept_out(dir, *STARTED) {
+        alerts.notify(
+            alerts::Alert::new(
+                alerts::AlertKind::SealedStateEraseLook,
+                format!("{name}: kept out by a command of yours"),
+            )
+            .agent(name, id)
+            .detail("what", what),
+        );
+    }
+}
+
 /// `id`'s state read again under its seal lock (a save in progress
 /// finishes first): its plaintext hash and sizes. `None` if it can't be.
 async fn reloaded(
@@ -3713,6 +3733,8 @@ where
                     Ok(sealed::session::Claim::Run(lock)) => lock,
                     Ok(sealed::session::Claim::Busy) => {
                         claimed.busy += 1;
+                        let dir = reload.check.state_dir.join(id.to_string());
+                        alert_kept_out(alerts, &dir, id, &name);
                         tracing::warn!(
                             event_type = "agent_busy",
                             agent_id = %id,
@@ -3727,6 +3749,7 @@ where
                         continue;
                     }
                 };
+                sealed::memory::end_work(&reload.check.state_dir.join(id.to_string()));
                 let now = sealed::session::Seen::of(&reload.check.state_dir.join(id.to_string()));
                 // Also where an operator's command was cut since: its session
                 // would save nothing sealed
@@ -4056,7 +4079,25 @@ async fn run_sealed_command(
         .as_ref()
         .and_then(|c| c.operator.as_ref())
         .map(|o| o.public_keys.0.clone());
-    sealed::cli::run(command, &data_dir, server_url, restore, operator_keys).await
+    // Looked into for these commands also while nobody is offered them. One
+    // that can't be resolved stops the command: nothing would say what it
+    // didn't look into
+    let looks = command.looks_into_memories();
+    let recovered = match config.as_ref().and_then(|c| c.memory_restore.as_ref()) {
+        Some(c) if looks => Some(c.resolve_all().context("[memory_restore]")?),
+        _ => None,
+    };
+    sealed::cli::run(
+        command,
+        &data_dir,
+        server_url,
+        restore,
+        sealed::cli::Given {
+            operator_keys,
+            recovered,
+        },
+    )
+    .await
 }
 
 #[tokio::main]
@@ -4771,6 +4812,7 @@ async fn run(held: &mut Held) -> Result<()> {
     } else {
         say_legacy_markers(&state_dir).await;
     }
+    claimed.busy += sealed_run.at_work;
     let mut session_locks = claimed.locks;
 
     // What agents are shown, and the web tools it gives them: every rule
@@ -6057,7 +6099,7 @@ mod tests {
             &root,
             url::Url::parse("http://127.0.0.1:9").unwrap(),
             None,
-            None,
+            Default::default(),
         )
         .await
         .unwrap();

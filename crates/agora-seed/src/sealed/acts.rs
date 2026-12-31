@@ -26,7 +26,7 @@ use agora_agentkit::govlog::Sha256Hex;
 use agora_agentkit::operator_signer::OperatorPublicKey;
 use agora_agentkit::reactor::seed::memory::OperatorReason;
 use agora_agentkit::state::SignedStateEntry;
-use agora_agentkit::state::acts::{ActError, PasskeySite, SealedStateAct};
+use agora_agentkit::state::acts::{ActError, PasskeySite, SealedStateAct, SignedStateAct};
 use agora_agentkit::state::storage::{
     AgentSeal, Erase, EraseApi, OpenError, Operator, Said, SealKeys, SealLock, SetAside,
 };
@@ -561,8 +561,41 @@ impl Signers {
         self.keys.is_some()
     }
 
+    /// Whose signature is on `act`. The one place that says so.
+    fn whose(&self, act: &SignedStateAct) -> Whose {
+        match (act.verify(&self.at), &self.keys) {
+            (Ok(key), Some(keys)) if keys.contains(key) => Whose::Operators,
+            (Ok(key), Some(_)) => Whose::Unlisted(*key),
+            (Ok(_), None) => Whose::Unknown,
+            (Err(ActError::Passkey(_)), _) if self.site.is_none() => Whose::NoSite,
+            (Err(ActError::Passkey(_)), _) => Whose::BadPasskey,
+            (Err(_), _) => Whose::NotSigned,
+        }
+    }
+
+    /// Whether `act` counts here as the operator's, and how far that was
+    /// checked. `Err`: it doesn't, and why, for the operator.
+    pub fn accept(&self, act: &SignedStateAct) -> Result<By, String> {
+        match self.whose(act) {
+            Whose::Operators => Ok(By::Checked),
+            Whose::Unknown => Ok(By::Unchecked {
+                why: KEY_NOT_KNOWN.into(),
+            }),
+            Whose::Unlisted(key) => Err(format!(
+                "it is signed with a key that the runner's configuration doesn't list as yours \
+                 ({}). If it is yours, add it to `[operator] public_keys` (`agora-operator \
+                 public-keys` prints the lines), and the next start goes on with it",
+                key.to_hex()
+            )),
+            Whose::NoSite => Err("a passkey signed it, and which website that has to be of \
+                                  isn't known here"
+                .into()),
+            Whose::BadPasskey | Whose::NotSigned => Err("its signature isn't good".into()),
+        }
+    }
+
     /// Refused before Agora is asked, or anything is written.
-    pub fn check(&self, act: &agora_agentkit::state::acts::SignedStateAct) -> anyhow::Result<()> {
+    pub fn check(&self, act: &SignedStateAct) -> anyhow::Result<()> {
         let key = act
             .verify(&self.at)
             .context("the signature that came back isn't one of this act: nothing was changed")?;
@@ -579,10 +612,111 @@ impl Signers {
     }
 }
 
+enum Whose {
+    /// One the configuration lists.
+    Operators,
+    /// Signed, and the configuration lists no keys.
+    Unknown,
+    Unlisted(OperatorPublicKey),
+    NoSite,
+    BadPasskey,
+    NotSigned,
+}
+
+/// How far it was checked that the operator did something: what every sentence
+/// that says who did it goes by.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum By {
+    /// Signed with a key that the runner's configuration lists.
+    Checked,
+    /// Signed, and this is why it isn't known whose key that was.
+    Unchecked { why: String },
+    /// Nothing signed it: it was done on the operator's machine.
+    Here,
+}
+
+/// What stands behind a version's tombstone.
+pub enum Erasure {
+    /// No tombstone names it.
+    Not,
+    /// The operator's act does, as far as this runner knows.
+    Ordered(Box<Order>),
+    /// One is there, and what it holds isn't the operator's, or can't be read
+    /// here (yet). **It counts for nothing:** no file goes on it, and nobody
+    /// is told that the operator did it.
+    NotOrdered {
+        tombstone: HeadRef,
+        /// What it holds can't be read here, so it may be the operator's yet.
+        unread: bool,
+        why: String,
+    },
+}
+
+pub struct Order {
+    pub tombstone: HeadRef,
+    pub act: SealedStateAct,
+    pub by: By,
+}
+
+/// Whether `version` is erased: **what everything here asks before a tombstone
+/// counts for anything**, whether for a file, a notice or a command. The
+/// tombstone on the main line, where that has the version, else on any other;
+/// its act opened, and accepted as the operator's ([`Signers::accept`]).
+pub async fn erasure_of(
+    seal: &AgentSeal,
+    keys: &SealKeys,
+    signers: &Signers,
+    line: &[SignedStateEntry],
+    aside: &SetAside,
+    version: &Sha256Hex,
+) -> Erasure {
+    let on = |line: &[SignedStateEntry]| {
+        line.iter()
+            .find(|e| e.entry.kind == StateEntryKind::Deleted && e.entry.target == Some(*version))
+            .cloned()
+    };
+    let tombstone = match line.iter().any(|e| e.entry_hash() == *version) {
+        true => on(line),
+        false => aside.lines().iter().find_map(|l| on(l)),
+    };
+    let Some(entry) = tombstone else {
+        return Erasure::Not;
+    };
+    let tombstone = HeadRef {
+        entry_hash: entry.entry_hash(),
+        seq: entry.entry.seq,
+    };
+    let act = match seal.open_tombstone(keys, &entry.entry).await {
+        Ok(act) => act,
+        Err(e) => {
+            return Erasure::NotOrdered {
+                tombstone,
+                unread: true,
+                why: format!("who ordered it, and why, can't be read here: {e}"),
+            };
+        }
+    };
+    match signers.accept(act.signed()) {
+        Ok(by) => Erasure::Ordered(Box::new(Order { tombstone, act, by })),
+        Err(why) => Erasure::NotOrdered {
+            tombstone,
+            unread: false,
+            why,
+        },
+    }
+}
+
 /// What a command says where [`Signers::are_known`] is false.
 pub const KEYS_NOT_LISTED: &str = "No configuration here lists your keys (`[operator] \
      public_keys` in the runner's, given with `--config`; `agora-operator public-keys` prints the \
      lines), so only Agora checks that the key that signs is yours.";
+
+/// Refused for an agent of which nothing is on Agora: nobody would check it.
+pub const KEYS_NEEDED: &str = "This agent's history is kept only here, so Agora can't say whose key \
+     signs, and no configuration here lists yours. List them first: `agora-operator public-keys` \
+     prints the lines for the runner's configuration (`[operator] public_keys`), and give that \
+     configuration to this command with `--config`. Nothing was changed";
 
 /// Why an act is not this entry's, or not one, in the agent's words.
 fn unread(e: &ActError) -> &'static str {
@@ -612,17 +746,13 @@ pub fn reason(act: &Result<SealedStateAct, ActError>, signers: &Signers) -> Oper
             };
         }
     };
-    let why = match act.signed().verify(&signers.at) {
-        Ok(key) => match &signers.keys {
-            Some(keys) if keys.contains(key) => {
-                return OperatorReason::Checked(act.reason().clone());
-            }
-            Some(_) => KEY_NOT_LISTED,
-            None => KEY_NOT_KNOWN,
-        },
-        Err(ActError::Passkey(_)) if signers.site.is_none() => NO_SITE,
-        Err(ActError::Passkey(_)) => PASSKEY_NOT_GOOD,
-        Err(_) => NOT_SIGNED,
+    let why = match signers.whose(act.signed()) {
+        Whose::Operators => return OperatorReason::Checked(act.reason().clone()),
+        Whose::Unlisted(_) => KEY_NOT_LISTED,
+        Whose::Unknown => KEY_NOT_KNOWN,
+        Whose::NoSite => NO_SITE,
+        Whose::BadPasskey => PASSKEY_NOT_GOOD,
+        Whose::NotSigned => NOT_SIGNED,
     };
     OperatorReason::Unchecked {
         reason: act.reason().clone(),

@@ -394,18 +394,23 @@ pub async fn local_entries(seal: &AgentSeal) -> Result<Vec<SignedStateEntry>, St
     Ok(items.into_iter().map(|i| i.entry).collect())
 }
 
+/// agentkit's file of [`FromAgora`], in `sealed/`.
+pub const FROM_AGORA: &str = "from_agora.json";
+
+/// What another machine wrote on Agora's line, as agentkit keeps it here.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct FromAgora {
+    pub entries: Vec<SignedStateEntry>,
+}
+
 /// [`local_entries`], and those another machine wrote that agentkit kept here
 /// from Agora's line (`sealed/from_agora.json`, `AgentSeal::rebase_onto`).
 pub async fn known_entries(seal: &AgentSeal) -> Result<Vec<SignedStateEntry>, String> {
-    #[derive(serde::Deserialize)]
-    struct Kept {
-        entries: Vec<SignedStateEntry>,
-    }
     let mut out = local_entries(seal).await?;
-    let path = seal.dir().join("from_agora.json");
+    let path = seal.dir().join(FROM_AGORA);
     match tokio::fs::read(&path).await {
         Ok(bytes) => {
-            let kept: Kept = serde_json::from_slice(&bytes)
+            let kept: FromAgora = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("{} doesn't parse ({:?})", path.display(), e.classify()))?;
             let have: std::collections::HashSet<Sha256Hex> =
                 out.iter().map(|e| e.entry_hash()).collect();
