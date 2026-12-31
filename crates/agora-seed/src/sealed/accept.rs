@@ -410,6 +410,8 @@ pub struct Rebased {
     pub head: HeadRef,
     /// Outbox items set aside (kept, with their blobs).
     pub set_aside: usize,
+    /// Erases the new line lacked, written again.
+    pub owed: super::acts::OwedDone,
 }
 
 /// Tests: [`rebase_locked`] as `sealed-accept --rebase` runs it, under
@@ -449,9 +451,22 @@ pub async fn rebase_locked(
     note: &str,
 ) -> anyhow::Result<Rebased> {
     let seal = AgentSeal::new(&state_dir.join(id.to_string()), id);
-    rebase_in(state_dir, keys, api, id, note)
+    let remedy = |e| super::records::with_remedy(&seal, e);
+    let mut done = rebase_in(state_dir, keys, api, id, note)
         .await
-        .map_err(|e| super::records::with_remedy(&seal, e))
+        .map_err(remedy)?;
+    // The rebase stands. What it left to write goes on Agora's line first, so
+    // the new state is sent; cut short, this command does the rest
+    done.owed = super::acts::write_owed(state_dir, keys, api, id)
+        .await
+        .map_err(remedy)
+        .context(
+            "the rebase is done; erases it left to be written again aren't (run this again)",
+        )?;
+    if let Some(head) = seal.head().await? {
+        done.head = head.head;
+    }
+    Ok(done)
 }
 
 async fn rebase_in(
@@ -501,6 +516,9 @@ async fn rebase_in(
         "Agora's chain does not verify ({:?}): not rebasing onto it",
         report.problems
     );
+    // A record that can't be read could be of an erase the new line would lack:
+    // it stops this before anything is changed
+    seal.owed_tombstones(&chain).await?;
     let current = FsStorage::new(state_dir)
         .load_raw(id)
         .await
@@ -516,31 +534,9 @@ async fn rebase_in(
         );
         let lock = super::session::take(state_dir, id, true).await?;
         return finish_lost(
-            &seal,
-            &lock,
-            &k,
-            &agent_dir,
-            &dir,
-            &intent,
-            &current,
-            &chain,
-            note,
-            &super::acts::site_or_none(api.passkey_site()),
+            &seal, &lock, &k, &agent_dir, &dir, &intent, &current, &chain, note,
         )
         .await;
-    }
-    // A rebase cut after it fetched something of an erased version: deleted
-    // first, whatever is to resolve now
-    let mut cleaned = 0;
-    if !super::acts::fetched(&seal)?.is_empty() {
-        let lock = super::session::take(state_dir, id, true).await?;
-        cleaned = super::acts::drop_fetched(&seal, &lock, &chain)?;
-        tracing::warn!(
-            event_type = "sealed_state_erased_refetch_deleted",
-            agent_id = %id,
-            blobs = cleaned,
-            "what a rebase cut short had fetched of an erased version was deleted"
-        );
     }
     let local_head = seal.head().await?.map(|h| h.head);
     let outbox: Vec<_> = seal
@@ -560,7 +556,7 @@ async fn rebase_in(
         .collect();
     let agora_lost = status == HeadStatus::LocalMissing || !lost.is_empty();
     // A rebase cut before it wrote every tombstone again
-    // ([`super::check::Unfinished`]): done over, on the same line
+    // ([`super::check::Unfinished`]): only that is left to do
     // The line to the head here, not Agora's: that has no tombstone until it
     // is uploaded
     let fork = matches!(status, HeadStatus::ServerAhead | HeadStatus::Diverged);
@@ -574,15 +570,17 @@ async fn rebase_in(
     anyhow::ensure!(
         agora_lost || owed || fork,
         "no fork to resolve and nothing lost on Agora: the local head stands {status:?} to \
-         Agora's{}",
-        match cleaned {
-            0 => String::new(),
-            n => format!(
-                ". An earlier rebase that was cut short is finished: {n} sealed file(s) of an \
-                 erased version that it had fetched were deleted"
-            ),
-        }
+         Agora's"
     );
+    if owed {
+        let head = local_head.context("sealed/head.json is missing")?;
+        return Ok(Rebased {
+            onto: Some(head),
+            head,
+            set_aside: 0,
+            owed: Default::default(),
+        });
+    }
     if agora_lost {
         // Never on a cold run: the start check must hold (or have refused)
         // the agent for it, now
@@ -628,16 +626,7 @@ async fn rebase_in(
         let lock = super::session::take(state_dir, id, true).await?;
         let (dir, intent) = super::lost::begin(&seal, onto, &lost, note).await?;
         return finish_lost(
-            &seal,
-            &lock,
-            &k,
-            &agent_dir,
-            &dir,
-            &intent,
-            &current,
-            &chain,
-            note,
-            &super::acts::site_or_none(api.passkey_site()),
+            &seal, &lock, &k, &agent_dir, &dir, &intent, &current, &chain, note,
         )
         .await;
     }
@@ -654,37 +643,21 @@ async fn rebase_in(
         .context("Agora holds no chain: nothing to rebase onto")?;
     let set_aside = outbox.len();
     let back = super::acts::BackAside::among(seal.outbox().await?.iter().map(|i| &i.entry));
-    let site = super::acts::site_or_none(api.passkey_site());
-    let head = match super::acts::fetch_for_rebase(&seal, &lock, api, &signing, &chain).await {
-        Ok(()) => seal
-            .rebase_onto(&lock, &k, &chain, &current, &site)
-            .await
-            .map_err(anyhow::Error::new),
-        Err(e) => Err(e),
-    };
-    // Whatever came of it: what was fetched of an erased version goes again
-    let drop_fetched = || {
-        super::acts::drop_fetched(&seal, &lock, &chain)
-            .context("deleting what was fetched of an erased version")
-    };
-    let head = match head {
-        Ok(head) => head,
+    let head = match seal.rebase_onto(&lock, &k, &chain, &current).await {
+        Ok(done) => done.head,
         Err(e) => {
-            // It did nothing: nor does this command
             if let Some(why) = refused {
                 seal.refuse(&why)
                     .await
                     .context("putting the refusal back")?;
             }
-            drop_fetched()?;
-            return Err(e.context(REBASE_FAILED));
+            return Err(anyhow::Error::new(e).context(REBASE_FAILED));
         }
     };
     super::enroll::record_sizes(&agent_dir, head, Utc::now(), &current);
     Notice::joined(&agent_dir, note, back).context("writing the notice")?;
     super::roster::replace_for(state_dir, id, Some(head)).await?;
     super::crash::point("rebase:sealed")?;
-    drop_fetched()?;
     drop(lock);
     let onto = HeadRef {
         entry_hash: server_head.entry_hash(),
@@ -702,6 +675,7 @@ async fn rebase_in(
         onto: Some(onto),
         head,
         set_aside,
+        owed: Default::default(),
     })
 }
 
@@ -716,10 +690,9 @@ async fn finish_lost(
     current: &serde_json::Value,
     chain: &[agora_agentkit::state::SignedStateEntry],
     note: &str,
-    site: &agora_agentkit::state::acts::PasskeySite,
 ) -> anyhow::Result<Rebased> {
     let id = seal.agent_id();
-    let head = super::lost::finish(seal, lock, k, dir, intent, current, chain, site).await?;
+    let head = super::lost::finish(seal, lock, k, dir, intent, current, chain).await?;
     if seal.is_refused().await? {
         seal.clear_refusal().await.context("clearing the refusal")?;
     }
@@ -750,6 +723,7 @@ async fn finish_lost(
         onto: intent.onto,
         head,
         set_aside: intent.items.len(),
+        owed: Default::default(),
     })
 }
 
@@ -787,6 +761,8 @@ pub struct Kept {
     pub state_changed: bool,
     /// Where the copies are.
     pub kept: std::path::PathBuf,
+    /// Erases of the other line written on this one.
+    pub owed: super::acts::OwedDone,
 }
 
 /// Resolve a fork in a chain kept here (an agent that doesn't upload): two
@@ -802,7 +778,26 @@ pub struct Kept {
 /// FsStorage. The agent is told, with `note`. A cut run is finished by the
 /// next, as it began; one that moved nothing and can't go on is abandoned
 /// (its `INTENT` kept as `ABANDONED.<utc>`). No call to Agora.
+///
+/// **An erase on the other line is kept**: its tombstone is written on the
+/// kept line, after its tip, once `head.json` names that
+/// ([`super::acts::write_owed`]). Whether it can be is asked before anything
+/// moves ([`super::acts::ensure_owed_can_follow`]).
 pub async fn keep_line(
+    state_dir: &Path,
+    keys: &KeyStore,
+    api: &dyn SealedApi,
+    id: AgentId,
+    keep: Keep,
+    note: &str,
+) -> anyhow::Result<Kept> {
+    let seal = AgentSeal::new(&state_dir.join(id.to_string()), id);
+    keep_in(state_dir, keys, api, id, keep, note)
+        .await
+        .map_err(|e| super::records::with_remedy(&seal, e))
+}
+
+async fn keep_in(
     state_dir: &Path,
     keys: &KeyStore,
     api: &dyn SealedApi,
@@ -832,6 +827,7 @@ pub async fn keep_line(
     let trusted = keys
         .trusted(id)?
         .context("no signing key to verify the chain kept here with")?;
+    let site = super::acts::site_or_none(api.passkey_site());
     // Every entry here: sent, committed, and set aside as `.displaced`
     let all_items = async || -> anyhow::Result<Vec<OutboxItem>> {
         let mut all = seal.sent().await?;
@@ -858,6 +854,14 @@ pub async fn keep_line(
             "the kept line doesn't verify ({:?}): nothing was changed",
             report.problems
         );
+        super::acts::ensure_owed_can_follow(
+            &seal,
+            &k,
+            &line,
+            &site,
+            reach == super::version::Reach::Local,
+        )
+        .await?;
         let snapshot = line
             .iter()
             .rev()
@@ -960,7 +964,10 @@ pub async fn keep_line(
             let (tip, tip_item) = match keep {
                 Keep::Head => (head.head, None),
                 Keep::Ord(o) => {
-                    let item = items.iter().find(|i| i.ord == o).with_context(|| {
+                    // What an erase wrote beside a line has a number of the main
+                    // line's
+                    let item = items.iter().find(|i| i.ord == o && !i.beside);
+                    let item = item.with_context(|| {
                         format!("no outbox item {o} here. The choices: {}", choices())
                     })?;
                     let hash = item.entry.entry_hash();
@@ -994,7 +1001,6 @@ pub async fn keep_line(
                 .into_iter()
                 .filter(|i| !on_line.contains(&i.entry.entry_hash()))
                 .collect();
-            super::acts::refuse_losing(&aside, &line)?;
             let back: Vec<OutboxItem> = super::lost::displaced_items(&seal)?
                 .into_iter()
                 .filter(|i| on_line.contains(&i.entry.entry_hash()))
@@ -1058,15 +1064,22 @@ pub async fn keep_line(
     .context("writing the notice")?;
     // The roster before the resolution is marked done: cut in between, the
     // rerun finds it unfinished and comes here again
-    super::roster::replace_for(state_dir, id, Some(fork.keep)).await?;
+    let head = seal.head().await?.context("head.json is missing")?.head;
+    super::roster::replace_for(state_dir, id, Some(head)).await?;
     super::crash::point("fork:rostered")?;
-    super::lost::done(&dir)?;
     drop(lock);
+    // What was erased on the other line: erased on this one too
+    let owed = super::acts::write_owed(state_dir, keys, api, id)
+        .await
+        .context("writing on the kept line what was erased on the other")?;
+    let head = seal.head().await?.context("head.json is missing")?.head;
+    super::crash::point("fork:owed")?;
+    super::lost::done(&dir)?;
     tracing::warn!(
         event_type = "sealed_state_fork_kept",
         agent_id = %id,
-        head = %fork.keep.entry_hash,
-        seq = fork.keep.seq,
+        head = %head.entry_hash,
+        seq = head.seq,
         set_aside = intent.items.len(),
         put_back = fork.back.len(),
         state_changed,
@@ -1074,10 +1087,11 @@ pub async fn keep_line(
         "the operator resolved a fork in a chain kept here; the other line is kept"
     );
     Ok(Kept {
-        head: fork.keep,
+        head,
         set_aside: intent.items.len(),
         state_changed,
         kept: dir,
+        owed,
     })
 }
 

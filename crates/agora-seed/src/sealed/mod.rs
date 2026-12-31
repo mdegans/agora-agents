@@ -53,6 +53,9 @@ pub mod api;
 pub mod auto;
 pub mod check;
 pub mod cli;
+// `memory-erase` will be its only caller
+#[cfg_attr(not(test), expect(dead_code, reason = "for the erase command"))]
+pub mod copies;
 pub mod crash;
 #[cfg(test)]
 mod crash_tests;

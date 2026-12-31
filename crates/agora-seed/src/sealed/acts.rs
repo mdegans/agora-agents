@@ -1,11 +1,9 @@
 //! What an operator did to an agent's saved history, as the runner reads it
 //! (agora `docs/design-memory-tombstones.md`): whole versions erased, each
 //! with a tombstone in its place, and an earlier version brought back as a
-//! new one. **Readers only**: nothing here, or anywhere in the runner yet,
-//! erases a version, brings one back or writes an entry that says so. The one
-//! exception keeps an erase: a rebase writes a tombstone the line would lose
-//! again (agentkit's `rebase_onto`), and deletes what it fetched for that
-//! ([`fetch_for_rebase`], [`drop_fetched`]).
+//! new one. Here is
+//! what reads them, and what keeps an erase when a history goes on from
+//! another line: [`write_owed`].
 //!
 //! | Entry | In the runner's words | What reads it does |
 //! |---|---|---|
@@ -22,15 +20,18 @@
 
 use std::collections::HashMap;
 
+use agora_agentkit::client::ActWaits;
 use agora_agentkit::crypto::VerifyingKey;
 use agora_agentkit::enums::StateEntryKind;
 use agora_agentkit::govlog::Sha256Hex;
 use agora_agentkit::reactor::seed::memory::OperatorReason;
+use agora_agentkit::state::SignedStateEntry;
 use agora_agentkit::state::acts::{ActError, PasskeySite, SealedStateAct};
-use agora_agentkit::state::storage::{AgentSeal, OutboxItem, SealError, SealLock};
+use agora_agentkit::state::storage::{
+    AgentSeal, Erase, EraseApi, OpenError, Said, SealKeys, SealLock, SetAside,
+};
 use agora_agentkit::state::verify::HeadRef;
 use agora_agentkit::state::versions::Versions;
-use agora_agentkit::state::{SignedStateEntry, StateEntry};
 use anyhow::Context as _;
 
 /// Whether an entry of `kind` is a mark about another version and holds no
@@ -60,44 +61,102 @@ pub fn erasures<'a>(
         .collect()
 }
 
-/// Refuse to set `aside` a tombstone whose version `line`, the one that goes
-/// on, holds without it: the erase would be undone without a word. For a
-/// fork in a chain kept here (`sealed-accept --keep`); onto Agora's line,
-/// agentkit's `rebase_onto` writes such a tombstone again itself.
-pub fn refuse_losing<'a>(
-    aside: impl IntoIterator<Item = &'a OutboxItem>,
+/// Before a fork in a chain kept here is resolved for `line`
+/// (`sealed-accept --keep`) and anything moves: that the agent can go on from
+/// its state, and, with `here_only` (nothing of the agent is on Agora), that
+/// the tombstones it lacks can be written on it afterwards ([`write_owed`]).
+/// Writes nothing.
+pub async fn ensure_owed_can_follow(
+    seal: &AgentSeal,
+    keys: &SealKeys,
     line: &[SignedStateEntry],
+    site: &PasskeySite,
+    here_only: bool,
 ) -> anyhow::Result<()> {
+    let owed = seal.owed_tombstones(line).await?;
+    if owed.is_empty() {
+        return Ok(());
+    }
     let versions = Versions::of(line);
-    let n = aside
-        .into_iter()
-        .map(|i| &i.entry.entry)
-        .filter(|e| e.kind == StateEntryKind::Deleted)
-        .filter_map(|e| e.target)
-        .filter(|t| versions.get(t).is_some() && !versions.is_erased(t))
-        .count();
-    anyhow::ensure!(
-        n == 0,
-        "this would set aside the record that {n} version(s) of the agent's history were \
-         erased: the line kept would hold them again with no mark. This runner can't erase them \
-         there again yet, so nothing was changed. Keeping the other line keeps the record"
+    let targets: Vec<Sha256Hex> = owed.iter().filter_map(|t| t.entry.target).collect();
+    if let Some(newest) = versions.newest()
+        && targets.contains(&newest.head.entry_hash)
+    {
+        anyhow::bail!(
+            "the state this line ends with (version {}) was erased on the other line, so the \
+             agent can't go on from it: keep the other line. Nothing was changed",
+            newest.head.seq
+        );
+    }
+    if !here_only {
+        return Ok(());
+    }
+    let mut among = line.to_vec();
+    among.extend(
+        super::records::Records::all(seal)
+            .items
+            .into_iter()
+            .map(|i| i.entry),
     );
+    for tombstone in &owed {
+        let Some(target) = tombstone.entry.target else {
+            continue;
+        };
+        let seq = versions.get(&target).map_or(0, |v| v.head.seq);
+        seal.open_tombstone(keys, &tombstone.entry)
+            .await
+            .map_err(anyhow::Error::new)
+            .and_then(|act| Ok(act.signed().verify(site).map(drop)?))
+            .with_context(|| {
+                format!(
+                    "version {seq} was erased on the other line, and the operator's act that says \
+                     so can't be written on this one: nothing was changed"
+                )
+            })?;
+        // Where that line reads what this one reads through the erased one
+        let there = super::check::main_line(&among, &tombstone.entry_hash());
+        let moved = versions
+            .moved_by_erasing(&target)
+            .into_iter()
+            .map(|(version, ..)| version);
+        for version in versions
+            .stranded_by_erasing(&target)
+            .into_iter()
+            .map(|h| h.entry_hash)
+            .chain(moved)
+            .filter(|v| !targets.contains(v))
+        {
+            let Err(why) = seal.open_version(keys, line, &version).await else {
+                continue;
+            };
+            if let Some(there) = &there
+                && seal.open_version(keys, there, &version).await.is_ok()
+            {
+                continue;
+            }
+            anyhow::bail!(
+                "version {seq} was erased on the other line. To erase it on this one, version {} \
+                 has to be stored again first, and it doesn't open here ({why}). Put its sealed \
+                 file back from a backup and run this again, or keep the other line. Nothing was \
+                 changed",
+                versions.get(&version).map_or(0, |v| v.head.seq)
+            );
+        }
+    }
     Ok(())
 }
 
-/// Whether a rebase onto `line` (Agora's, or as much of it as is here) is
-/// complete: the head stands on a snapshot sealed whole right after `line`'s
-/// last entry, with nothing but marks after it, and no tombstone set aside
-/// is still owed ([`AgentSeal::owed_tombstones`]). `Some`: the head, and that
-/// snapshot.
+/// Whether a rebase onto the entry `onto` is complete: the head stands on a
+/// snapshot sealed whole right after it, with nothing but marks after that.
+/// `Some`: the head, and that snapshot. Tombstones the line lacks are written
+/// later ([`write_owed`]).
 pub async fn rebased(
     seal: &AgentSeal,
-    line: &[SignedStateEntry],
+    onto: Sha256Hex,
 ) -> anyhow::Result<Option<(HeadRef, Sha256Hex)>> {
-    let (Some(head), Some(onto)) = (seal.head().await?, line.last()) else {
+    let Some(head) = seal.head().await? else {
         return Ok(None);
     };
-    let onto = onto.entry_hash();
     let entries = super::check::local_entries(seal)
         .await
         .map_err(anyhow::Error::msg)?;
@@ -126,182 +185,232 @@ pub async fn rebased(
     {
         return Ok(None);
     }
-    let snapshot = first.entry_hash();
-    let mut now = line.to_vec();
-    now.extend(after);
-    Ok(seal
-        .owed_tombstones(&now)
-        .await?
-        .is_empty()
-        .then_some((head.head, snapshot)))
+    Ok(Some((head.head, first.entry_hash())))
 }
 
-/// `sealed/erase_fetched.json`: the sealed files of erased versions that a
-/// rebase had to fetch from Agora ([`fetch_for_rebase`]), written before the
-/// first is fetched and removed once all are deleted again, so none is left
-/// by a rebase cut in between.
-pub const FETCHED: &str = "erase_fetched.json";
+/// What [`write_owed`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwedDone {
+    /// Tombstones written again.
+    pub written: usize,
+    /// Those still owed, and why.
+    pub left: Option<(usize, String)>,
+}
 
-/// Before a rebase onto `line`, Agora's: fetch what isn't here and is needed
-/// to write the tombstones owed to it again. A version on it that is a
-/// difference against an erased one (another machine's, say) has to be
-/// stored again first, which takes its content and the erased version's.
-/// Nothing, where no tombstone is owed. [`drop_fetched`] afterwards, whatever
-/// came of the rebase.
-pub async fn fetch_for_rebase(
-    seal: &AgentSeal,
-    lock: &SealLock,
+/// After the line here changed (a rebase, a resume, a fork resolved): write
+/// again the tombstones it lacks and that are recorded here, with the acts
+/// they hold. Agora takes each first, for which the new state has to be there:
+/// what waits is sent before. What Agora refuses, or a version hangs on that
+/// can't be had, stays owed: it reads as erased here all the same, and the
+/// start check says so to the operator.
+///
+/// The agent's locks must be free: it takes its session lock itself.
+pub async fn write_owed(
+    state_dir: &std::path::Path,
+    keys: &super::KeyStore,
     api: &dyn super::api::SealedApi,
-    signing: &agora_agentkit::crypto::SigningKey,
-    line: &[SignedStateEntry],
-) -> anyhow::Result<()> {
-    let owed = seal.owed_tombstones(line).await?;
+    id: agora_agentkit::ids::AgentId,
+) -> anyhow::Result<OwedDone> {
+    let dir = state_dir.join(id.to_string());
+    let seal = AgentSeal::new(&dir, id);
+    let _session = super::session::agent_lock(state_dir, id)?;
+    let line = async || -> anyhow::Result<Vec<SignedStateEntry>> {
+        let head = seal.head().await?.context("sealed/head.json is missing")?;
+        super::version::verified_line(&seal, keys, api, id, &head).await
+    };
+    let owed = seal.owed_tombstones(&line().await?).await?;
+    let mut out = OwedDone::default();
+    let cut = seal.is_erasing().await?;
     if owed.is_empty() {
-        return Ok(());
+        return Ok(out);
     }
-    let versions = Versions::of(line);
-    let blob_of = |entry: &Sha256Hex| {
-        line.iter()
-            .find(|e| e.entry_hash() == *entry)
-            .and_then(|e| e.entry.blob.as_ref())
-            .map(|b| b.sha256)
+    let left = |n: usize, why: String| OwedDone {
+        written: owed.len() - n,
+        left: Some((n, why)),
     };
-    let (mut kept, mut erased) = (Vec::new(), Vec::new());
-    for target in owed.iter().filter_map(|t| t.entry.target) {
-        for version in versions.stranded_by_erasing(&target) {
-            let Some(copy) = versions.copy_of(&version.entry_hash) else {
-                continue;
-            };
-            kept.extend(copy.blob);
-            erased.extend(copy.base.as_ref().and_then(blob_of));
-        }
+    let reach = super::version::reach(&dir, keys, id);
+    if reach == super::version::Reach::Stopped {
+        let why = "its uploads are stopped, and Agora has to take them first";
+        return Ok(left(owed.len(), why.into()));
     }
-    let missing = |blobs: Vec<Sha256Hex>| -> std::io::Result<Vec<Sha256Hex>> {
-        let mut out = Vec::new();
-        for sha in blobs {
-            if !out.contains(&sha) && !std::fs::exists(blob_path(seal, &sha))? {
-                out.push(sha);
-            }
-        }
-        Ok(out)
+    let k = keys
+        .seal_keys(id)
+        .context("no sealing keys for the agent")?;
+    let signing = keys.signing(id).context("no signing key for the agent")?;
+    let trusted = keys
+        .trusted(id)?
+        .context("no signing key to verify the agent's history with")?;
+    let agora = match reach.on_agora() {
+        true => Some(api.erases(id, &signing).map_err(anyhow::Error::msg)?),
+        false => None,
     };
-    let (kept, erased) = (missing(kept)?, missing(erased)?);
-    if !erased.is_empty() {
-        let mut list = fetched(seal)?;
-        list.extend(&erased);
-        super::write_private(
-            &seal.dir().join(FETCHED),
-            &serde_json::to_vec_pretty(&list)?,
-        )?;
-    }
-    super::crash::point("rebase:fetching")?;
-    for sha in kept.iter().chain(&erased) {
-        let bytes = api
-            .blob(seal.agent_id(), signing, sha)
-            .await
-            .map_err(|e| anyhow::anyhow!("fetching blob {sha} from Agora: {}", e.message))?;
-        seal.put_back_blob(lock, line, &bytes).await?;
-    }
-    super::crash::point("rebase:fetched")?;
-    Ok(())
-}
-
-fn blob_path(seal: &AgentSeal, sha: &Sha256Hex) -> std::path::PathBuf {
-    seal.dir().join("blobs").join(sha.to_hex())
-}
-
-/// What [`FETCHED`] lists; nothing where there is none.
-pub fn fetched(seal: &AgentSeal) -> anyhow::Result<Vec<Sha256Hex>> {
-    let path = seal.dir().join(FETCHED);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    serde_json::from_slice(&bytes).map_err(|e| {
-        let aside = seal
-            .dir()
-            .parent()
-            .unwrap_or(seal.dir())
-            .join(super::records::ASIDE);
-        anyhow::anyhow!(
-            "{path} is damaged ({:?}). It lists the sealed files of an erased version that a \
-             rebase had fetched and was to delete again. Set it aside, never delete it, and run \
-             this again: `mkdir -p '{aside}' && mv '{path}' '{aside}/{FETCHED}'`. A sealed file \
-             it listed may stay behind; the start check reports one it finds",
-            e.classify(),
-            path = path.display(),
-            aside = aside.display(),
-        )
-    })
-}
-
-/// Delete again what [`fetch_for_rebase`] fetched of erased versions. How
-/// many went. The list alone deletes nothing: only the content of a version
-/// that a tombstone recorded here (or on `line`, Agora's) erased, and that no
-/// other entry names. A listed file that isn't that is logged and stays.
-pub fn drop_fetched(
-    seal: &AgentSeal,
-    _lock: &SealLock,
-    line: &[SignedStateEntry],
-) -> anyhow::Result<usize> {
-    let list = fetched(seal)?;
-    if list.is_empty() {
-        return Ok(0);
-    }
-    // Every entry that could name one: with one unread, nothing goes
-    let records = super::records::Records::all(seal);
-    if !records.unread.is_empty() {
-        records.log_unread(seal.agent_id(), "deleting what a rebase had fetched");
-        return Err(super::records::with_remedy(
-            seal,
-            SealError::UnreadableRecord(records.unread[0].path.clone()).into(),
+    let agora = agora.as_ref().map(|a| &**a as &dyn EraseApi);
+    let site = site_or_none(api.passkey_site());
+    let mut but: Vec<Sha256Hex> = Vec::new();
+    let mut why = None;
+    if let Some(agora) = agora
+        && let Err(e) = send_waiting(&seal, &dir, agora).await
+    {
+        return Ok(left(
+            owed.len(),
+            format!("the state before them isn't on Agora: {e:#}"),
         ));
     }
-    let entries: HashMap<Sha256Hex, &StateEntry> = records
-        .items
-        .iter()
-        .map(|i| &i.entry)
-        .chain(line)
-        .map(|e| (e.entry_hash(), &e.entry))
-        .collect();
-    let erased: std::collections::HashSet<Sha256Hex> = entries
-        .values()
-        .filter(|e| e.kind == StateEntryKind::Deleted)
-        .filter_map(|e| e.target)
-        .collect();
-    let is_erased = |hash: &Sha256Hex, e: &StateEntry| match e.kind {
-        StateEntryKind::Reencoded => e.target.is_some_and(|t| erased.contains(&t)),
-        _ => erased.contains(hash),
-    };
-    let mut gone = 0;
-    for sha in &list {
-        let mut naming = entries
+    super::crash::point("owed:sent")?;
+    // Prepared by a run of this that was cut short
+    if cut {
+        seal.finish_erase(&k, agora, &trusted, true).await?;
+    }
+    loop {
+        let ready = seal.erase_ready(agora, &trusted).await?;
+        let more = seal.owed_tombstones(&ready.line).await?;
+        if more
             .iter()
-            .filter(|(_, e)| e.blob.as_ref().is_some_and(|b| b.sha256 == *sha))
-            .peekable();
-        if naming.peek().is_none() || !naming.all(|(hash, e)| is_erased(hash, e)) {
-            tracing::error!(
-                event_type = "sealed_state_fetched_not_erased",
-                agent_id = %seal.agent_id(),
-                blob = %sha,
-                "a sealed file listed as fetched of an erased version isn't one: not deleted"
+            .all(|t| t.entry.target.is_none_or(|t| but.contains(&t)))
+        {
+            break;
+        }
+        {
+            let lock = seal.lock().await?;
+            if agora.is_some() {
+                bring_here(&seal, &lock, &k, api, &ready.line, &ready.aside).await?;
+            }
+            let what = Erase::Owed { but: &but };
+            seal.prepare_erase(&lock, &k, &ready, &[], what, &site)
+                .await?;
+        }
+        super::crash::point("owed:prepared")?;
+        let done = seal.finish_erase(&k, agora, &trusted, true).await?;
+        // One refused stays out, and the others are tried without it
+        let Some(refused) = done.not_erased.first() else {
+            break;
+        };
+        why = Some(match done.said {
+            Some(Said::No(no)) => no_words(no),
+            other => format!("Agora's line went on meanwhile ({other:?})"),
+        });
+        but.push(*refused);
+    }
+    let now = line().await?;
+    let still = seal.owed_tombstones(&now).await?.len();
+    out = match still {
+        0 => OwedDone {
+            written: owed.len(),
+            left: None,
+        },
+        n => left(n, why.unwrap_or_else(|| "they hang on one that is".into())),
+    };
+    super::roster::replace_for(state_dir, id, seal.head().await?.map(|h| h.head)).await?;
+    tracing::warn!(
+        event_type = "sealed_state_erase_written_again",
+        agent_id = %id,
+        written = out.written,
+        left = still,
+        "tombstones written again on the line that goes on"
+    );
+    Ok(out)
+}
+
+/// Agora's refusal of an operator's act, for the operator.
+pub fn no_words(why: ActWaits) -> String {
+    match why {
+        ActWaits::NotTaken => "Agora doesn't take erases or versions brought back yet (its \
+                               operator has `AGORA_STATE_ERASURES` off)"
+            .to_string(),
+        ActWaits::KeyTooNew { until } => format!(
+            "the key that signed was added less than 72 hours ago, and signs this only after {} \
+             UTC",
+            until.format("%Y-%m-%d %H:%M")
+        ),
+        ActWaits::NotAuthorised => "the key that signed isn't one of the agent's operator's in \
+                                    effect, or the operator id with it isn't that operator's"
+            .to_string(),
+    }
+}
+
+/// Send what waits in the outbox, entry by entry, with the times recorded as
+/// a drain records them.
+async fn send_waiting(
+    seal: &AgentSeal,
+    agent_dir: &std::path::Path,
+    agora: &dyn EraseApi,
+) -> anyhow::Result<()> {
+    let id = seal.agent_id();
+    let items = seal.outbox().await?;
+    if items.is_empty() {
+        return Ok(());
+    }
+    let baseline = super::receipts::baseline(agent_dir, id).await;
+    let before = super::receipts::before(agent_dir, id, baseline).await;
+    let sent = async {
+        for item in &items {
+            let blob = item
+                .entry
+                .entry
+                .blob
+                .as_ref()
+                .context("an entry has no blob")?;
+            let sealed = seal.read_blob(&blob.sha256).await?;
+            anyhow::ensure!(
+                item.entry.entry.kind != StateEntryKind::Deleted,
+                "an erase waits in the outbox: the next upload sends it"
             );
-            continue;
+            match agora.send(&item.entry, &sealed, None).await? {
+                Said::Yes => seal.mark_sent(item).await?,
+                Said::No(why) => anyhow::bail!("{}", no_words(why)),
+                Said::Moved => anyhow::bail!("Agora's line went on meanwhile"),
+            }
         }
-        match std::fs::remove_file(blob_path(seal, sha)) {
-            Ok(()) => gone += 1,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        Ok(())
+    }
+    .await;
+    if let Ok(before) = before
+        && let Err(e) = super::receipts::after(agent_dir, id, baseline, &before).await
+    {
+        tracing::warn!(agent_id = %id, error = %e, "acknowledgement times not recorded");
+    }
+    sent
+}
+
+/// Fetch from Agora what a version is read from and isn't here, so that it can
+/// be looked into, compared and stored again. What can't be had is logged, and
+/// named by whatever needs it.
+pub async fn bring_here(
+    seal: &AgentSeal,
+    lock: &SealLock,
+    keys: &SealKeys,
+    api: &dyn super::api::SealedApi,
+    line: &[SignedStateEntry],
+    aside: &SetAside,
+) -> anyhow::Result<()> {
+    for head in seal.versions_here(line, aside) {
+        // Its own content, and what that is a difference against
+        for _ in 0..3 {
+            let missing = seal.open_anywhere(keys, line, aside, &head.entry_hash);
+            let Err(OpenError::NotHere(entry)) = missing.await else {
+                break;
+            };
+            let blob = line
+                .iter()
+                .find(|e| e.entry_hash() == entry.entry_hash)
+                .and_then(|e| e.entry.blob.as_ref())
+                .map(|b| b.sha256);
+            let Some(sha) = blob else { break };
+            match api.blob(seal.agent_id(), &keys.signing, &sha).await {
+                Ok(bytes) => seal.put_back_blob(lock, line, &bytes).await?,
+                Err(e) => {
+                    tracing::warn!(
+                        agent_id = %seal.agent_id(),
+                        seq = entry.seq,
+                        error = %e,
+                        "a version isn't on this machine and couldn't be fetched from Agora"
+                    );
+                    break;
+                }
+            }
         }
     }
-    let blobs = seal.dir().join("blobs");
-    if std::fs::exists(&blobs)? {
-        std::fs::File::open(&blobs)?.sync_all()?;
-    }
-    std::fs::remove_file(seal.dir().join(FETCHED))?;
-    std::fs::File::open(seal.dir())?.sync_all()?;
-    Ok(gone)
+    Ok(())
 }
 
 /// How many of `entries` an agent is told of as versions: all but the marks.

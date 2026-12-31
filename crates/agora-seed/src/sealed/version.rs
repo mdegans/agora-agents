@@ -364,6 +364,36 @@ pub async fn open_reach(
         .map(|o| o.state)
 }
 
+/// Where to open `version` of `line`. agentkit's rule
+/// ([`Versions::copy_of`]), but with tombstones held off the line
+/// (`erased_aside`): the version's own place, or else the last it was stored
+/// in, that depends on nothing erased by one either.
+pub fn copy_past_erased<'v>(
+    line: &[SignedStateEntry],
+    versions: &'v Versions,
+    version: &'v Version,
+    erased_aside: &std::collections::HashSet<Sha256Hex>,
+) -> Option<&'v SealedCopy> {
+    let by_rule = versions.copy_of(&version.head.entry_hash);
+    if erased_aside.is_empty() {
+        return by_rule;
+    }
+    let opens = |c: &&SealedCopy| {
+        c.base.is_none_or(|base| {
+            let holds = line
+                .iter()
+                .find(|e| e.entry_hash() == base)
+                .filter(|e| super::acts::is_mark(e.entry.kind))
+                .and_then(|e| e.entry.target)
+                .unwrap_or(base);
+            !erased_aside.contains(&holds) && !versions.is_erased(&holds)
+        })
+    };
+    let own = version.copies().first().filter(opens);
+    own.or_else(|| version.copies().iter().rfind(opens))
+        .or(by_rule)
+}
+
 /// Opens one agent's sealed versions, one after another: blobs looked for
 /// in each of its seals in turn, then on Agora, and the last keyframe
 /// opened kept for the deltas after it (consecutive versions mostly share
@@ -424,9 +454,7 @@ impl<'a> Opener<'a> {
                 tombstone.seq
             );
         }
-        let copy = *self
-            .copy_past_erased(line, versions, version)
-            .or_else(|| versions.copy_of(&entry.entry_hash()))
+        let copy = *copy_past_erased(line, versions, version, &self.erased_aside)
             .context("nothing it was stored in opens")?;
         let stored = line
             .iter()
@@ -451,33 +479,6 @@ impl<'a> Opener<'a> {
         })
         .await
         .context("the parsing task failed")?
-    }
-
-    /// With tombstones off the line ([`Self::erased_aside`]): the version's
-    /// own place, or else the last it was stored in, that depends on nothing
-    /// erased by one.
-    fn copy_past_erased<'v>(
-        &self,
-        line: &[SignedStateEntry],
-        versions: &Versions,
-        version: &'v Version,
-    ) -> Option<&'v SealedCopy> {
-        if self.erased_aside.is_empty() {
-            return None;
-        }
-        let opens = |c: &&SealedCopy| {
-            c.base.is_none_or(|base| {
-                let holds = line
-                    .iter()
-                    .find(|e| e.entry_hash() == base)
-                    .filter(|e| super::acts::is_mark(e.entry.kind))
-                    .and_then(|e| e.entry.target)
-                    .unwrap_or(base);
-                !self.erased_aside.contains(&holds) && !versions.is_erased(&holds)
-            })
-        };
-        let own = version.copies().first().filter(opens);
-        own.or_else(|| version.copies().iter().rfind(opens))
     }
 
     /// The act a tombstone holds, if it is about that tombstone's version.
@@ -738,7 +739,7 @@ mod tests {
             // Uploaded: nothing waits
             let seal = AgentSeal::new(&dir, id);
             for item in seal.outbox().await.unwrap() {
-                seal.mark_sent(item.ord).await.unwrap();
+                seal.mark_sent(&item).await.unwrap();
             }
             (id, keys, dir)
         };

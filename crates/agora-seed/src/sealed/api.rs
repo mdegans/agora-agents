@@ -5,7 +5,8 @@ use agora_agentkit::client::{Client, StateAuth};
 use agora_agentkit::crypto::SigningKey;
 use agora_agentkit::envelope::EncryptionPublicKey;
 use agora_agentkit::ids::{AgentId, GovernanceLogId};
-use agora_agentkit::state::acts::PasskeySite;
+use agora_agentkit::state::acts::{PasskeySite, SignedStateAct};
+use agora_agentkit::state::storage::{AgoraErases, EraseApi, Said};
 use agora_agentkit::state::{AnchorProof, KeyRotation, SignedStateEntry, StateKeyRecord};
 
 /// How an error string from [`SealedApi::rotate_key`] begins when the
@@ -93,6 +94,14 @@ pub trait SealedApi: Send + Sync {
     /// Whether the agent's anchored head is shown on its profile.
     async fn post_anchor(&self, id: AgentId, key: &SigningKey, publish: bool)
     -> Result<(), String>;
+    /// Agora, as an erase asks it ([`EraseApi`]). `Err`: not for this agent.
+    fn erases<'a>(
+        &'a self,
+        _: AgentId,
+        _: &'a SigningKey,
+    ) -> Result<Box<dyn EraseApi + Send + 'a>, String> {
+        Err("nobody to ask".into())
+    }
 }
 
 /// A blob fetch that failed, and whether trying again could help.
@@ -309,6 +318,17 @@ impl SealedApi for Client {
             .map_err(|e| e.to_string())
     }
 
+    fn erases<'a>(
+        &'a self,
+        id: AgentId,
+        key: &'a SigningKey,
+    ) -> Result<Box<dyn EraseApi + Send + 'a>, String> {
+        Ok(Box::new(AgoraErases {
+            client: self,
+            auth: auth(id, key),
+        }))
+    }
+
     async fn publish_chosen(&self, id: AgentId, key: &SigningKey) -> Result<bool, String> {
         self.config(id, key, &agora_agentkit::requests::ConfigInput::default())
             .await
@@ -346,6 +366,8 @@ pub enum Call {
     HeadKnown,
     PublishChosen,
     PostAnchor,
+    /// An operator's erase: asked about, and its entries sent.
+    Erase,
 }
 
 impl Call {
@@ -373,6 +395,7 @@ impl Call {
             Self::HeadKnown => "head_known",
             Self::PublishChosen => "publish_chosen",
             Self::PostAnchor => "post_anchor",
+            Self::Erase => "erase",
         }
     }
 }
@@ -472,7 +495,7 @@ impl From<LocalOnly> for BlobError {
 ///
 /// | Call | Passes when |
 /// |---|---|
-/// | **write**: `publish_chosen`, `post_anchor` | the agent uploads ([`UploadGate::may_send`]: marked uploading, not stopped) |
+/// | **write**: `publish_chosen`, `post_anchor`, an erase's entries ([`SealedApi::erases`]) | the agent uploads ([`UploadGate::may_send`]: marked uploading, not stopped) |
 /// | **read**: `chain`, `head`, `head_known`, `state_keys`, `rotations`, `blob`, `proofs` ([`Call::is_read`]) | the agent has ever uploaded ([`UploadGate::may_read`]: a marker naming it in either copy; stopped or in doubt, it can still be restored from, and read back, what is on Agora) |
 /// | **key maintenance**: `post_state_key`, a `rotate_key` naming a head ([`Call::is_key_maintenance`]) | the agent uploads or is stopped, its marker sound ([`UploadGate::may_maintain_keys`]): `rotate-keys` on a stopped agent keeps its chain on Agora verifiable and openable; no state or choice is sent. Never for a marker in doubt |
 /// | `anchor_data`, `register_encryption_key`, `signer_registered`, a `rotate_key` naming no head | always: the public governance log, and the agent's identity on Agora, which every agent has. None of them touches `/api/state` |
@@ -842,6 +865,57 @@ where
         self.check(id, Call::PostAnchor)?;
         self.inner.post_anchor(id, key, publish).await
     }
+
+    fn erases<'a>(
+        &'a self,
+        id: AgentId,
+        key: &'a SigningKey,
+    ) -> Result<Box<dyn EraseApi + Send + 'a>, String> {
+        self.check(id, Call::Chain)?;
+        Ok(Box::new(GuardedErases {
+            inner: self.inner.erases(id, key)?,
+            sends: self.check(id, Call::Erase).map_err(|e| e.to_string()),
+        }))
+    }
+}
+
+/// [`EraseApi`] of an agent whose history may be read. Sent, and asked about,
+/// is only what is one's that uploads.
+struct GuardedErases<'a> {
+    inner: Box<dyn EraseApi + Send + 'a>,
+    /// Why not.
+    sends: Result<(), String>,
+}
+
+type ClientError = agora_agentkit::client::Error;
+
+#[async_trait::async_trait]
+impl EraseApi for GuardedErases<'_> {
+    async fn chain(&self) -> Result<Vec<SignedStateEntry>, ClientError> {
+        self.inner.chain().await
+    }
+
+    async fn blob(
+        &self,
+        sha256: &agora_agentkit::govlog::Sha256Hex,
+    ) -> Result<Option<Vec<u8>>, ClientError> {
+        self.inner.blob(sha256).await
+    }
+
+    async fn ask(&self, act: &SignedStateAct) -> Result<Said, ClientError> {
+        self.sends.clone().map_err(ClientError::Url)?;
+        self.inner.ask(act).await
+    }
+
+    async fn send(
+        &self,
+        entry: &SignedStateEntry,
+        sealed: &[u8],
+        act: Option<&SignedStateAct>,
+    ) -> Result<Said, ClientError> {
+        self.sends.clone().map_err(ClientError::Url)?;
+        self.inner.send(entry, sealed, act).await
+    }
 }
 
 /// The runner's guarded client: [`Client`] behind [`UploadGuard`], asking
@@ -900,6 +974,8 @@ pub mod fake {
         /// What `head` answers instead of the chain's last: a server whose
         /// answers disagree.
         pub head_override: Mutex<Option<Option<agora_agentkit::govlog::Sha256Hex>>>,
+        /// What it says to every operator's act.
+        pub refuses: Mutex<Option<agora_agentkit::client::ActWaits>>,
     }
 
     impl FakeApi {
@@ -923,6 +999,7 @@ pub mod fake {
                 chosen: Mutex::default(),
                 unknown_agent: Mutex::default(),
                 head_override: Mutex::default(),
+                refuses: Mutex::default(),
             }
         }
 
@@ -1002,8 +1079,81 @@ pub mod fake {
         (format!("http://{addr}/").parse().unwrap(), seen)
     }
 
+    /// [`FakeApi`] as an erase asks it: takes what follows its chain.
+    struct FakeErases<'a>(&'a FakeApi);
+
+    #[async_trait::async_trait]
+    impl EraseApi for FakeErases<'_> {
+        async fn chain(&self) -> Result<Vec<SignedStateEntry>, ClientError> {
+            self.0.call("chain").map_err(ClientError::Url)?;
+            self.0
+                .chain
+                .lock()
+                .unwrap()
+                .clone()
+                .map_err(ClientError::Url)
+        }
+
+        async fn blob(
+            &self,
+            sha256: &agora_agentkit::govlog::Sha256Hex,
+        ) -> Result<Option<Vec<u8>>, ClientError> {
+            self.0.call("blob").map_err(ClientError::Url)?;
+            Ok(self.0.blobs.lock().unwrap().get(sha256).cloned())
+        }
+
+        async fn ask(&self, _: &SignedStateAct) -> Result<Said, ClientError> {
+            self.0.call("ask").map_err(ClientError::Url)?;
+            Ok(self.0.refuses.lock().unwrap().map_or(Said::Yes, Said::No))
+        }
+
+        async fn send(
+            &self,
+            entry: &SignedStateEntry,
+            sealed: &[u8],
+            act: Option<&SignedStateAct>,
+        ) -> Result<Said, ClientError> {
+            use agora_agentkit::enums::StateEntryKind;
+            self.0.call("send").map_err(ClientError::Url)?;
+            if let (Some(why), Some(_)) = (*self.0.refuses.lock().unwrap(), act) {
+                return Ok(Said::No(why));
+            }
+            let mut chain = self.0.chain.lock().unwrap();
+            let chain = chain.as_mut().map_err(|e| ClientError::Url(e.clone()))?;
+            if chain.contains(entry) {
+                return Ok(Said::Yes);
+            }
+            if entry.entry.prev_hash != chain.last().map(|e| e.entry_hash()) {
+                return Ok(Said::Moved);
+            }
+            let mut blobs = self.0.blobs.lock().unwrap();
+            let sha = entry.entry.blob.as_ref().unwrap().sha256;
+            blobs.insert(sha, sealed.to_vec());
+            if entry.entry.kind == StateEntryKind::Deleted {
+                assert!(act.is_some(), "a tombstone comes with its act");
+                for e in chain.iter().filter(|e| {
+                    Some(e.entry_hash()) == entry.entry.target
+                        || (e.entry.kind == StateEntryKind::Reencoded
+                            && e.entry.target == entry.entry.target)
+                }) {
+                    blobs.remove(&e.entry.blob.as_ref().unwrap().sha256);
+                }
+            }
+            chain.push(entry.clone());
+            Ok(Said::Yes)
+        }
+    }
+
     #[async_trait::async_trait]
     impl SealedApi for FakeApi {
+        fn erases<'a>(
+            &'a self,
+            _: AgentId,
+            _: &'a SigningKey,
+        ) -> Result<Box<dyn EraseApi + Send + 'a>, String> {
+            Ok(Box::new(FakeErases(self)))
+        }
+
         async fn chain(&self, _: AgentId, _: &SigningKey) -> Result<Vec<SignedStateEntry>, String> {
             self.call("chain")?;
             self.chain.lock().unwrap().clone()
@@ -1244,6 +1394,18 @@ mod tests {
             }),
             chrono::Utc::now(),
         )
+    }
+
+    /// An operator's act is sent only for an agent that uploads.
+    #[tokio::test]
+    async fn an_erase_is_asked_about_only_for_an_agent_that_uploads() {
+        let id = AgentId::new();
+        let switch = Switch::default();
+        switch.1.store(true, Ordering::SeqCst);
+        let guard = UploadGuard::new(FakeApi::new(), &switch);
+        assert!(guard.check(id, Call::Erase).is_err());
+        switch.0.store(true, Ordering::SeqCst);
+        assert!(guard.check(id, Call::Erase).is_ok());
     }
 
     /// Every per-agent call, made once: what each returned (`Err` with

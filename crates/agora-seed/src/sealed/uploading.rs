@@ -1665,7 +1665,7 @@ pub mod tests {
                 // Everything it had uploaded, as the betas have
                 let seal = AgentSeal::new(&dir, id);
                 for item in seal.outbox().await.unwrap() {
-                    seal.mark_sent(item.ord).await.unwrap();
+                    seal.mark_sent(&item).await.unwrap();
                 }
                 ledger(&dir, true);
             }

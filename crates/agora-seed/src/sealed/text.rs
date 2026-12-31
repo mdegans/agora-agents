@@ -664,6 +664,7 @@ mod tests {
                     "UNREADABLE",
                     "NOT_FETCHED",
                     "NOT_HERE",
+                    "ERASE_DAMAGED",
                     "NOT_HELD",
                     "HELD_NOT_SHOWN",
                     "HELD_UNCHECKED",
@@ -705,7 +706,7 @@ mod tests {
                     "THIS_ERASED",
                     "THIS_UNOPENED",
                 ],
-                &["FETCHED"],
+                &[],
             ),
             (
                 "sealed/lost.rs",
@@ -739,7 +740,12 @@ mod tests {
                 &[],
                 // Reasons kept for the log; the `memory` tool maps them
                 // to its own words (`held_not_shown`)
-                &["PAST_DEADLINE", "LEFT_UNCHECKED", "LEFT_UNVERIFIED"],
+                &[
+                    "PAST_DEADLINE",
+                    "LEFT_UNCHECKED",
+                    "LEFT_UNVERIFIED",
+                    "DAMAGED_RECORD",
+                ],
             ),
         ];
         for (file, source, facing, rest) in files {

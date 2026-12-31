@@ -512,7 +512,7 @@ async fn an_agent_uploading_under_the_old_build_upgrades_by_the_documented_steps
     let seal = agora_agentkit::state::storage::AgentSeal::new(&dir, id);
     // As the old build left it: everything uploaded, then the old marker
     for item in seal.outbox().await.unwrap() {
-        seal.mark_sent(item.ord).await.unwrap();
+        seal.mark_sent(&item).await.unwrap();
     }
     sealed::uploading::tests::old_marker(&dir);
     sealed::uploading::tests::ledger(&dir, true);

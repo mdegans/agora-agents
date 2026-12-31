@@ -653,12 +653,13 @@ impl AlertKind {
             Self::SealedStateEraseUnfinished => {
                 "At their full check, agents were found with an erase that was \
                  cut short. They run, and read those versions as erased. A \
-                 tombstone to write again: a rebase or resume was cut before it \
-                 wrote it on the line that goes on, and Agora may still have the \
-                 content; `agora-seed sealed-accept --agent <id> --rebase --note \
-                 \"…\"` finishes it (for a chain kept only here, `--keep`). \
-                 Sealed files still here: the erase, or that rebase, stopped \
-                 before it deleted them; run it again."
+                 tombstone to write again: the agent's history goes on from \
+                 another line since, and Agora may still have the content; `agora-seed sealed-accept --agent <id> --rebase --note \
+                 \"…\"` finishes it (for a chain kept only here, `--keep`), \
+                 and if Agora refuses the key it was signed with, `memory-erase` \
+                 erases that version anew. Sealed files still here: something on \
+                 this machine still needs them or couldn't be read, as the run \
+                 log says."
             }
             Self::SealedStateBlobsMissing => {
                 "At their full check (every 7 to 14 days), chained agents were \

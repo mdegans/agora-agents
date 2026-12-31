@@ -878,6 +878,19 @@ async fn sealed(
             .map(|i| &i.entry),
         &known,
     );
+    // Those that no key of the agent's signed as they stand: they erase
+    // nothing here, but may be why a version doesn't open
+    let damaged: HashSet<Sha256Hex> = files
+        .displaced
+        .iter()
+        .chain(files.lost.iter().map(|(i, _)| i))
+        .chain(files.resolutions.iter().flat_map(|(_, i)| i.items.iter()))
+        .chain(files.items.iter())
+        .map(|i| &i.entry)
+        .filter(|e| e.entry.kind == StateEntryKind::Deleted)
+        .filter(|e| !known.iter().any(|k| e.verify(k)))
+        .filter_map(|e| e.entry.target)
+        .collect();
     let mut opener = Opener::new(seals, api, &k);
     opener.failed = std::mem::take(&mut cache.failed);
     opener.erased_aside = erased_aside.keys().copied().collect();
@@ -887,6 +900,7 @@ async fn sealed(
         cache,
         recorded: &recorded,
         erased_aside: &erased_aside,
+        damaged: &damaged,
         agent_dir,
         deadline,
     };
@@ -993,6 +1007,29 @@ async fn sealed(
     };
     let mut pool = main.clone();
     pool.extend(side.iter().map(|(e, _)| e.clone()));
+    // The lines they are on, to their ends: an erase since may have stored a
+    // version again there, or erased it
+    let lines: Vec<(Vec<SignedStateEntry>, Versions)> = if side.is_empty() {
+        Vec::new()
+    } else {
+        match seal.set_aside(&main, &trusted).await {
+            Ok(aside) => aside
+                .lines()
+                .iter()
+                .map(|line| (line.clone(), Versions::of(line)))
+                .collect(),
+            Err(e) => {
+                tracing::warn!(
+                    event_type = "memory_history_side_lines_unread",
+                    agent_id = %id,
+                    error = %e,
+                    "the lines set aside couldn't be read whole; each version is looked up from \
+                     its own entry"
+                );
+                Vec::new()
+            }
+        }
+    };
     let mut seen = on_main;
     for (entry, aside) in side {
         if !seen.insert(entry.entry_hash()) {
@@ -1008,6 +1045,22 @@ async fn sealed(
             continue;
         }
         let head = head_of(&entry);
+        // The longest that has it, and of a shared one the one it was stored
+        // again on
+        let hash = head.entry_hash;
+        let whole = lines
+            .iter()
+            .filter_map(|(line, versions)| {
+                let copies = versions.get(&hash)?.copies().len();
+                Some(((copies, line.len()), line, versions))
+            })
+            .max_by_key(|(by, ..)| *by);
+        if let Some((_, line, versions)) = whole {
+            let source = source_of(aside, head, &resumed);
+            ctx.open(line, versions, &entry, source).await;
+            continue;
+        }
+        // Not all here: through Agora's
         let Some(line) =
             side_line(&pool, &entry, id, &trusted, keys, api, &mut ctx.cache.chain).await
         else {
@@ -1027,18 +1080,27 @@ async fn sealed(
             );
             continue;
         };
-        let source = match aside {
-            Aside::Displaced => Source::SideLine {
-                head,
-                resumed: resumed.get(&head.entry_hash).copied(),
-            },
-            Aside::Lost(on, by) => Source::SetAside { head, on, by },
-            Aside::Off => Source::OffLine { head },
-        };
+        let source = source_of(aside, head, &resumed);
         ctx.open(&line, &Versions::of(&line), &entry, source).await;
     }
     ctx.cache.failed = std::mem::take(&mut ctx.opener.failed);
 }
+
+fn source_of(aside: Aside, head: HeadRef, resumed: &HashMap<Sha256Hex, DateTime<Utc>>) -> Source {
+    match aside {
+        Aside::Displaced => Source::SideLine {
+            head,
+            resumed: resumed.get(&head.entry_hash).copied(),
+        },
+        Aside::Lost(on, by) => Source::SetAside { head, on, by },
+        Aside::Off => Source::OffLine { head },
+    }
+}
+
+/// Why a version doesn't open, where the record that it, or what it is read
+/// through, was erased is on a line that doesn't verify: agentkit's
+/// [`OpenError::DamagedRecord`], as the `memory` tool looks for it.
+pub const DAMAGED_RECORD: &str = "the record that says it was erased is damaged";
 
 /// `entry` as a [`Mark`], if it is one. `stands`: the newest snapshot before
 /// it.
@@ -1084,6 +1146,8 @@ struct Ctx<'b, 'o, 'a> {
     recorded: &'b HashMap<Sha256Hex, Sha256Hex>,
     /// Tombstones held off the main line ([`super::acts::erasures`]).
     erased_aside: &'b HashMap<Sha256Hex, SignedStateEntry>,
+    /// Versions a tombstone is about that no key of the agent's signed.
+    damaged: &'b HashSet<Sha256Hex>,
     /// For the sizes the runner recorded, which an erased version still has.
     agent_dir: &'b Path,
     /// Past it, nothing more is fetched ([`RESOLVE_DEADLINE`]).
@@ -1184,7 +1248,10 @@ impl Ctx<'_, '_, '_> {
                 source,
                 at,
                 recorded,
-                format!("couldn't be opened just now: {e:#}"),
+                match self.by_damaged(versions, &hash) {
+                    true => format!("{DAMAGED_RECORD}: {e:#}"),
+                    false => format!("couldn't be opened just now: {e:#}"),
+                },
                 About {
                     brought_back: back(
                         not_read(super::acts::REASON_UNOPENED),
@@ -1194,6 +1261,20 @@ impl Ctx<'_, '_, '_> {
                 },
             ),
         }
+    }
+
+    /// Whether a damaged tombstone is about this version, or about one it is
+    /// read through.
+    fn by_damaged(&self, versions: &Versions, version: &Sha256Hex) -> bool {
+        !self.damaged.is_empty()
+            && versions.get(version).is_some_and(|v| {
+                self.damaged.contains(version)
+                    || v.copies().iter().any(|c| {
+                        c.base
+                            .and_then(|b| versions.held_by(&b))
+                            .is_some_and(|held| self.damaged.contains(&held))
+                    })
+            })
     }
 
     /// Open a version not in the cache, and keep it there: a version brought

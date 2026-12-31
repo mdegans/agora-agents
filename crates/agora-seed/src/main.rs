@@ -5522,7 +5522,7 @@ mod tests {
         let state_dir = root.join("state");
         let seal = agora_agentkit::state::storage::AgentSeal::new(&dir, id);
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         sealed::stop::stop(&state_dir, &keys, id, "It asked")
             .await
@@ -6268,7 +6268,7 @@ mod tests {
         let seal = agora_agentkit::state::storage::AgentSeal::new(&dir, id);
         *api.chain.lock().unwrap() = Ok(sealed::check::local_entries(&seal).await.unwrap());
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         for f in std::fs::read_dir(dir.join("sealed/blobs")).unwrap() {
             let f = f.unwrap();

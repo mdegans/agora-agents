@@ -39,7 +39,7 @@ use agora_agentkit::ids::{AgentId, GovernanceLogId};
 use agora_agentkit::state::SignedStateEntry;
 use agora_agentkit::state::storage::{AgentSeal, Recovery};
 use agora_agentkit::state::verify::{HeadRef, HeadStatus, head_status, verify_chain};
-use agora_agentkit::state::versions::Versions;
+use agora_agentkit::state::versions::{SealedCopy, Versions};
 
 use super::KeyStore;
 use super::api::SealedApi;
@@ -2405,39 +2405,13 @@ impl Unfinished {
 /// entries, and nothing more than the set-aside ones where no version was
 /// ever erased.
 async fn unfinished(seal: &AgentSeal, line: &[SignedStateEntry]) -> Unfinished {
-    // With what a rebase cut short had fetched ([`super::acts::FETCHED`])
     let mut unread = false;
-    let fetched = super::acts::fetched(seal).unwrap_or_else(|e| {
-        tracing::error!(
-            event_type = "sealed_state_fetched_unread",
-            agent_id = %seal.agent_id(),
-            error = %e,
-            "what a rebase had fetched of an erased version couldn't be read"
-        );
-        unread = true;
-        Vec::new()
-    });
     let left = Versions::of(line)
         .erased_blobs()
         .into_iter()
-        .chain(fetched)
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
         .filter(|sha| std::fs::exists(seal.dir().join("blobs").join(sha.to_hex())).unwrap_or(false))
         .count();
-    let aside = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
-    let erased_aside =
-        ["outbox", "sent"]
-            .iter()
-            .any(|sub| match std::fs::read_dir(seal.dir().join(sub)) {
-                Ok(files) => files.flatten().any(|f| {
-                    f.path()
-                        .extension()
-                        .is_some_and(|x| x == "displaced" || x == "lost")
-                }),
-                Err(e) => !aside(&e),
-            });
-    let owed = match erased_aside {
+    let owed = match has_set_aside(seal) {
         false => 0,
         true => match seal.owed_tombstones(line).await {
             Ok(owed) => owed.len(),
@@ -2556,12 +2530,32 @@ async fn openable(
     use sha2::Digest as _;
     let here: std::collections::HashSet<Sha256Hex> = held.iter().map(|e| e.entry_hash()).collect();
     let versions = Versions::of(line);
-    // The entries the versions open from: where each is stored now, and
-    // the keyframe it is a difference against
-    let needed: std::collections::HashSet<Sha256Hex> = versions
+    // Versions erased on a line set aside since: they, and what hangs on
+    // them, are read as the `memory` tool reads them
+    let aside: std::collections::HashSet<Sha256Hex> = if has_set_aside(seal) {
+        let records = super::records::Records::all(seal);
+        records.log_unread(seal.agent_id(), "telling which versions can be opened");
+        super::acts::erasures(records.items.iter().map(|i| &i.entry), known)
+            .into_keys()
+            .collect()
+    } else {
+        Default::default()
+    };
+    // Each version still there, and where it is stored now
+    let stored: Vec<(Sha256Hex, SealedCopy)> = versions
         .iter()
-        .filter_map(|v| versions.copy_of(&v.head.entry_hash))
-        .flat_map(|c| std::iter::once(c.entry.entry_hash).chain(c.base))
+        .filter(|v| !aside.contains(&v.head.entry_hash))
+        .filter_map(|v| {
+            let copy = super::version::copy_past_erased(line, &versions, v, &aside)
+                .filter(|_| v.erased_by.is_none())?;
+            Some((v.head.entry_hash, *copy))
+        })
+        .collect();
+    // The entries they open from, with the keyframe each is a difference
+    // against
+    let needed: std::collections::HashSet<Sha256Hex> = stored
+        .iter()
+        .flat_map(|(_, c)| std::iter::once(c.entry.entry_hash).chain(c.base))
         .collect();
     let (mut missing, mut damaged, mut reasons) = (0, 0, 0);
     let mut bad: std::collections::HashSet<Sha256Hex> = Default::default();
@@ -2594,60 +2588,40 @@ async fn openable(
     if bad.is_empty() {
         return None;
     }
-    // Something is missing: was it erased on a line set aside since?
-    let aside = match held_aside(seal) {
-        Ok(entries) => super::acts::erasures(&entries, known),
-        Err(e) => {
-            tracing::warn!(
-                agent_id = %seal.agent_id(),
-                error = %format!("{e:#}"),
-                "the entries set aside couldn't be read; a version erased there counts as missing"
-            );
-            HashMap::new()
-        }
-    };
     let state_at: HashMap<Sha256Hex, i64> = line
         .iter()
         .map(|e| (e.entry_hash(), e.entry.state_at))
         .collect();
-    let cant: Vec<i64> = versions
+    let cant: Vec<i64> = stored
         .iter()
-        .filter_map(|v| Some((v, versions.copy_of(&v.head.entry_hash)?)))
         .filter(|(_, c)| !sent.contains(&c.entry.entry_hash))
         .filter(|(_, c)| {
             bad.contains(&c.entry.entry_hash) || c.base.is_some_and(|b| bad.contains(&b))
         })
-        .filter(|(v, _)| !aside.contains_key(&v.head.entry_hash))
-        .filter_map(|(v, _)| state_at.get(&v.head.entry_hash).copied())
+        .filter_map(|(version, _)| state_at.get(version).copied())
         .collect();
-    let erased_aside = versions
-        .iter()
-        .filter(|v| aside.contains_key(&v.head.entry_hash))
-        .filter_map(|v| versions.copy_of(&v.head.entry_hash))
-        .filter(|c| bad.contains(&c.entry.entry_hash))
-        .count();
-    if cant.is_empty() && reasons == 0 {
-        return None;
-    }
     Some(Unopenable {
         versions: cant.len(),
         earliest: cant.iter().copied().min().unwrap_or_default(),
-        missing: missing - erased_aside.min(missing),
+        missing,
         damaged,
         reasons,
     })
 }
 
-/// Every entry a fork, a rebase or a resolution set aside here.
-fn held_aside(seal: &AgentSeal) -> anyhow::Result<Vec<SignedStateEntry>> {
-    let mut out: Vec<SignedStateEntry> = super::lost::displaced_items(seal)?
-        .into_iter()
-        .map(|i| i.entry)
-        .collect();
-    for (_, intent) in super::lost::resolutions(seal)? {
-        out.extend(intent.items.into_iter().map(|i| i.entry));
-    }
-    Ok(out)
+/// Whether a fork, a rebase or a loss set anything aside in `sealed/`. A
+/// directory that can't be listed may hold some.
+fn has_set_aside(seal: &AgentSeal) -> bool {
+    ["outbox", "sent"]
+        .iter()
+        .any(|sub| match std::fs::read_dir(seal.dir().join(sub)) {
+            Ok(files) => files.flatten().any(|f| {
+                f.path()
+                    .extension()
+                    .is_some_and(|x| x == "displaced" || x == "lost")
+            }),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        })
 }
 
 /// The run's one alert for agents with versions that can't be opened
@@ -4322,7 +4296,7 @@ pub(crate) mod tests {
         // last version: the head is missing there
         let seal = AgentSeal::new(&dir, id);
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         *server.chain.lock().unwrap() = Ok(vec![mine[0].clone()]);
         let out = check(
@@ -4691,7 +4665,7 @@ pub(crate) mod tests {
         let seal = AgentSeal::new(&dir, id);
         let items = seal.outbox().await.unwrap();
         // Genesis uploaded; the snapshot (the head) waits
-        seal.mark_sent(items[0].ord).await.unwrap();
+        seal.mark_sent(&items[0]).await.unwrap();
         let sent = local_entries(&seal).await.unwrap();
         let api = server(vec![sent[0].clone()]);
         for e in std::fs::read_dir(dir.join("sealed/outbox")).unwrap() {
@@ -5636,7 +5610,7 @@ pub(crate) mod tests {
         let (id, keys, dir) = enrolled_local(&root).await;
         let seal = AgentSeal::new(&dir, id);
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         assert_eq!(Upload::of(&dir, &keys, id), Upload::Never);
         let api = crate::sealed::api::fake::guarded(&root);
@@ -5671,7 +5645,7 @@ pub(crate) mod tests {
         let (id, keys, dir) = enrolled(&root).await;
         let seal = AgentSeal::new(&dir, id);
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         let api = crate::sealed::api::fake::guarded(&root);
         *api.chain.lock().unwrap() = Ok(sealed_chain(&dir, id).await);
@@ -5719,7 +5693,7 @@ pub(crate) mod tests {
         let (id, keys, dir) = enrolled(&root).await;
         let seal = AgentSeal::new(&dir, id);
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         let api = crate::sealed::api::fake::guarded(&root);
         *api.chain.lock().unwrap() = Ok(sealed_chain(&dir, id).await);
@@ -5864,7 +5838,7 @@ pub(crate) mod tests {
         let (id, keys, dir) = enrolled(&root).await;
         let seal = AgentSeal::new(&dir, id);
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         for f in std::fs::read_dir(dir.join("sealed/blobs")).unwrap() {
             std::fs::remove_file(f.unwrap().path()).unwrap();

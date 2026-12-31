@@ -737,6 +737,15 @@ pub fn resumed_aside(agent_dir: &Path) -> Vec<(DateTime<Utc>, Vec<Sha256Hex>)> {
         .collect()
 }
 
+/// Whether `item` is in `sent/`, whatever its file is called.
+async fn is_sent(
+    seal: &AgentSeal,
+    item: &agora_agentkit::state::storage::OutboxItem,
+) -> anyhow::Result<bool> {
+    let sent = seal.sent().await.context("reading sealed/sent")?;
+    Ok(sent.iter().any(|i| i.entry == item.entry))
+}
+
 fn resuming_path(agent_dir: &Path) -> PathBuf {
     agent_dir
         .join(agora_agentkit::state::storage::SEALED_DIR)
@@ -1982,9 +1991,17 @@ impl Enroller {
         let mut filed = 0;
         for item in waiting {
             if on_agora.contains(&item.entry.entry_hash()) {
-                seal.mark_sent(item.ord)
-                    .await
-                    .context("filing an entry Agora holds as sent")?;
+                match seal.mark_sent(&item).await {
+                    Ok(()) => {}
+                    // Filed already, by a drain that got its answer meanwhile
+                    Err(agora_agentkit::state::storage::SealError::Raced)
+                        if is_sent(seal, &item).await? => {}
+                    Err(e) => {
+                        return Err(
+                            anyhow::Error::new(e).context("filing an entry Agora holds as sent")
+                        );
+                    }
+                }
                 filed += 1;
             }
         }
@@ -2013,26 +2030,40 @@ impl Enroller {
     /// The caller holds the runner lock exclusively. A state that changed
     /// outside the store while stopped needs `note`.
     ///
-    /// `site`: where a passkey must have signed an erase that is written
-    /// again on the line that goes on.
+    /// `api`: read only where an erase has to be written again on the line
+    /// that goes on, and something that takes isn't here.
     pub async fn resume(
         &self,
         id: AgentId,
         note: Option<&str>,
-        site: &agora_agentkit::state::acts::PasskeySite,
+        api: &dyn SealedApi,
     ) -> anyhow::Result<Report> {
         let seal = AgentSeal::new(&self.state_dir.join(id.to_string()), id);
-        self.resume_in(id, note, site)
+        let report = self
+            .resume_in(id, note)
             .await
-            .map_err(|e| super::records::with_remedy(&seal, e))
+            .map_err(|e| super::records::with_remedy(&seal, e))?;
+        // The resume stands whatever comes of this: what is left is said at
+        // the start check
+        match super::acts::write_owed(&self.state_dir, &self.keys, api, id).await {
+            Ok(super::acts::OwedDone { left: None, .. }) => {}
+            Ok(owed) => tracing::error!(
+                event_type = "sealed_state_erase_owed",
+                agent_id = %id,
+                left = ?owed.left,
+                "resumed, with erases still to be written on the line that goes on"
+            ),
+            Err(e) => tracing::error!(
+                event_type = "sealed_state_erase_owed",
+                agent_id = %id,
+                error = %format!("{e:#}"),
+                "resumed; the erases to write again on the line that goes on stopped"
+            ),
+        }
+        Ok(report)
     }
 
-    async fn resume_in(
-        &self,
-        id: AgentId,
-        note: Option<&str>,
-        site: &agora_agentkit::state::acts::PasskeySite,
-    ) -> anyhow::Result<Report> {
+    async fn resume_in(&self, id: AgentId, note: Option<&str>) -> anyhow::Result<Report> {
         let note = note.map(str::trim).filter(|n| !n.is_empty());
         let agent_dir = self.state_dir.join(id.to_string());
         let seal = AgentSeal::new(&agent_dir, id);
@@ -2102,6 +2133,9 @@ impl Enroller {
             .context("the agent's state won't load")?
             .value;
         let (intent, done) = self.resume_intent(&agent_dir, id, &stop)?;
+        // A record that can't be read could be of an erase the line lacks: it
+        // stops this before anything is changed
+        seal.owed_tombstones(&[]).await?;
         let waiting = seal.outbox().await?;
         // Changed outside the store while stopped (a resume cut short has
         // sealed it already)
@@ -2154,19 +2188,23 @@ impl Enroller {
             aside.retain(|i| intent.aside.contains(&i.entry.entry_hash()));
             kept_local = super::acts::versions_among(aside.iter().map(|i| &i.entry));
             back_aside = super::acts::BackAside::among(aside.iter().map(|i| &i.entry));
-            let line = self.uploaded_line(id, &seal, &intent.onto).await?;
             // Done when the head stands on a new snapshot after the last
-            // entry Agora holds, not one of the versions set aside, with
-            // every tombstone owed written after it
-            let sealed = super::acts::rebased(&seal, &line)
+            // entry Agora holds, not one of the versions set aside
+            let sealed = super::acts::rebased(&seal, intent.onto.entry_hash)
                 .await?
                 .filter(|(_, snapshot)| !intent.aside.contains(snapshot));
             if sealed.is_none() && !done {
-                let head = seal
-                    .rebase_onto(&lock, &keys, &line, &current, site)
+                let last = seal
+                    .sent()
+                    .await?
+                    .into_iter()
+                    .find(|i| i.entry.entry_hash() == intent.onto.entry_hash)
+                    .context("the entry the resume began on is no longer in sent/")?;
+                let done = seal
+                    .rebase_onto(&lock, &keys, &[last.entry], &current)
                     .await
                     .context(super::accept::REBASE_FAILED)?;
-                record_sizes(&agent_dir, head, Utc::now(), &current);
+                record_sizes(&agent_dir, done.head, Utc::now(), &current);
             }
         } else if changed {
             let now = Utc::now();
@@ -2255,51 +2293,6 @@ impl Enroller {
                 .len(),
             ..Report::default()
         })
-    }
-
-    /// Agora's line up to `onto`, the last entry it acknowledged, from what
-    /// is here, for a rebase onto it. Whole and verified where there is a
-    /// tombstone here that the rebase must write again; with none, that last
-    /// entry is all it needs, and `sent/` may lack the rest (a restore).
-    async fn uploaded_line(
-        &self,
-        id: AgentId,
-        seal: &AgentSeal,
-        onto: &HeadRef,
-    ) -> anyhow::Result<Vec<agora_agentkit::state::SignedStateEntry>> {
-        let mut entries = super::check::local_entries(seal)
-            .await
-            .map_err(anyhow::Error::msg)?;
-        entries.extend(
-            super::lost::displaced_items(seal)?
-                .into_iter()
-                .map(|i| i.entry),
-        );
-        let last = entries
-            .iter()
-            .find(|e| e.entry_hash() == onto.entry_hash)
-            .context("the entry the resume began on is no longer in sent/")?;
-        if !entries
-            .iter()
-            .any(|e| e.entry.kind == StateEntryKind::Deleted)
-        {
-            return Ok(vec![last.clone()]);
-        }
-        let line = super::check::main_line(&entries, &onto.entry_hash).context(
-            "a version of the agent's was erased, and the entries up to the last one Agora holds \
-             aren't all here to write that again on; nothing was changed",
-        )?;
-        let trusted = self
-            .keys
-            .trusted(id)?
-            .context("no signing key to verify the history here with")?;
-        let report = agora_agentkit::state::verify::verify_chain(id, &line, &trusted);
-        anyhow::ensure!(
-            report.intact,
-            "the history here doesn't verify ({:?}): not resumed",
-            report.problems
-        );
-        Ok(line)
     }
 
     /// The resume intent for `stop`: `resuming.json` if it names this stop
@@ -2418,10 +2411,6 @@ pub(crate) mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         (id, keys, root.join("state").join(id.to_string()))
-    }
-
-    pub(crate) fn site() -> agora_agentkit::state::acts::PasskeySite {
-        crate::sealed::acts::site_or_none(None)
     }
 
     pub(crate) fn enroller(root: &Path, keys: &KeyStore) -> Enroller {
@@ -3008,12 +2997,12 @@ pub(crate) mod tests {
         // Uploaded, then stopped
         let seal = AgentSeal::new(&dir, id);
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         crate::sealed::stop::stop(&root.join("state"), &keys, id, "It asked.")
             .await
             .unwrap();
-        e.resume(id, None, &site()).await.unwrap();
+        e.resume(id, None, &fake::FakeApi::new()).await.unwrap();
         assert!(crate::sealed::uploads(&dir, &keys, id));
         assert_eq!(std::fs::read(journal.path()).unwrap(), before);
     }
@@ -3620,7 +3609,7 @@ pub(crate) mod tests {
                 tokio::runtime::Builder::new_current_thread()
                     .build()
                     .unwrap()
-                    .block_on(enroller(&root, &keys).resume(id, None, &site()))
+                    .block_on(enroller(&root, &keys).resume(id, None, &fake::FakeApi::new()))
             })
         };
         let stop = stop_meanwhile(&state_dir, &keys, id);
@@ -3687,7 +3676,7 @@ pub(crate) mod tests {
         let mut chain = api.chain.lock().unwrap().clone().unwrap();
         let mut sent = Vec::new();
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
             sent.push(item.entry.entry_hash());
             chain.push(item.entry);
         }
@@ -3750,9 +3739,12 @@ pub(crate) mod tests {
             let stopped_seq = seal.head().await.unwrap().unwrap().head.seq;
             if let Some(point) = cut {
                 crate::sealed::crash::at(point);
-                assert!(e.resume(id, None, &site()).await.is_err(), "{point}");
+                assert!(
+                    e.resume(id, None, &fake::FakeApi::new()).await.is_err(),
+                    "{point}"
+                );
             }
-            let report = e.resume(id, None, &site()).await.unwrap();
+            let report = e.resume(id, None, &fake::FakeApi::new()).await.unwrap();
             assert_eq!(report.kept_local, 2, "{cut:?}");
             // S4: the uploaded line resumed below the stopped interval's
             // head, and the roster follows it (set, not "higher seq wins"):
@@ -3837,7 +3829,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(!dir.join(SEALED_DIR).join("stopped").exists());
-        let report = e.resume(id, None, &site()).await.unwrap();
+        let report = e.resume(id, None, &fake::FakeApi::new()).await.unwrap();
         assert_eq!(report.kept_local, 0);
         assert!(!crate::sealed::stop::is_stopped(&dir));
         assert!(crate::sealed::stop::durable(&keys, id).unwrap().is_none());
@@ -3854,7 +3846,7 @@ pub(crate) mod tests {
         let state_dir = root.join("state");
         let seal = AgentSeal::new(&dir, id);
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         crate::sealed::stop::stop(&state_dir, &keys, id, "asked to")
             .await
@@ -3864,12 +3856,16 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let e = enroller(&root, &keys);
-        let err = e.resume(id, None, &site()).await.unwrap_err().to_string();
+        let err = e
+            .resume(id, None, &fake::FakeApi::new())
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("changed while its backups were stopped"),
             "{err}"
         );
-        e.resume(id, Some("I checked the edit."), &site())
+        e.resume(id, Some("I checked the edit."), &fake::FakeApi::new())
             .await
             .unwrap();
         assert_eq!(
@@ -4028,13 +4024,17 @@ pub(crate) mod tests {
         // Chaining leaves it stopped
         assert!(matches!(e.chain(id, false).await, Err(Skip::Chained)));
         assert!(crate::sealed::stop::is_stopped(&dir));
-        let err = e.resume(id, None, &site()).await.unwrap_err().to_string();
+        let err = e
+            .resume(id, None, &fake::FakeApi::new())
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("answer in force") && err.contains("decline"),
             "{err}"
         );
         let err = e
-            .resume(id, Some("A court order."), &site())
+            .resume(id, Some("A court order."), &fake::FakeApi::new())
             .await
             .unwrap_err()
             .to_string();
@@ -4048,7 +4048,7 @@ pub(crate) mod tests {
         let ledger = SealLedger::path(&dir);
         std::fs::rename(&ledger, dir.join("ledger.kept")).unwrap();
         let err = e
-            .resume(id, Some("n"), &site())
+            .resume(id, Some("n"), &fake::FakeApi::new())
             .await
             .unwrap_err()
             .to_string();
@@ -4058,12 +4058,18 @@ pub(crate) mod tests {
         let mut l = SealLedger::load_blocking(&dir).unwrap();
         l.reopen("Asked by DM.", Utc::now()).unwrap();
         std::fs::write(&ledger, serde_json::to_vec(&l).unwrap()).unwrap();
-        let err = e.resume(id, None, &site()).await.unwrap_err().to_string();
+        let err = e
+            .resume(id, None, &fake::FakeApi::new())
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("has not answered again yet"), "{err}");
         assert!(crate::sealed::stop::is_stopped(&dir));
         // Its yes
         answer(&dir, SealChoice::Private);
-        e.resume(id, Some("As you asked."), &site()).await.unwrap();
+        e.resume(id, Some("As you asked."), &fake::FakeApi::new())
+            .await
+            .unwrap();
         assert!(crate::sealed::uploads(&dir, &keys, id));
         let line = crate::sealed::notice::Notice::load(&dir)
             .unwrap()
@@ -4118,9 +4124,9 @@ pub(crate) mod tests {
             .unwrap();
         save("while stopped").await;
         crate::sealed::crash::at("resume:done");
-        assert!(e.resume(id, None, &site()).await.is_err());
+        assert!(e.resume(id, None, &fake::FakeApi::new()).await.is_err());
         let head = AgentSeal::new(&dir, id).head().await.unwrap().unwrap();
-        e.resume(id, None, &site()).await.unwrap();
+        e.resume(id, None, &fake::FakeApi::new()).await.unwrap();
         assert_eq!(
             AgentSeal::new(&dir, id).head().await.unwrap().unwrap().head,
             head.head,
@@ -4135,7 +4141,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         save("while stopped again").await;
-        e.resume(id, None, &site()).await.unwrap();
+        e.resume(id, None, &fake::FakeApi::new()).await.unwrap();
         let server = api.chain.lock().unwrap().clone().unwrap();
         let waiting = AgentSeal::new(&dir, id).outbox().await.unwrap();
         assert_eq!(waiting.len(), 1);

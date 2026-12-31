@@ -383,14 +383,7 @@ pub async fn run(
                 let outbox = AgoraOutbox::new(client.clone(), &state_dir, enrolment.clone());
                 opt_in_pass(&enroller, &api, &outbox, agents, yes, expect, as_runner).await?;
             } else if resume {
-                resume_pass(
-                    &enroller,
-                    agents,
-                    dry_run,
-                    note.as_deref(),
-                    &super::acts::site_or_none(super::api::SealedApi::passkey_site(api.as_ref())),
-                )
-                .await?;
+                resume_pass(&enroller, agents, dry_run, note.as_deref(), api.as_ref()).await?;
             } else {
                 let jobs = jobs.map_or_else(default_jobs, usize::from);
                 // Before anything is chained: a roster the start would
@@ -469,6 +462,7 @@ pub async fn run(
                     ""
                 }
             );
+            say_owed(agent, &done.owed);
         }
         Command::SealedAccept {
             agent: Some(agent),
@@ -497,6 +491,7 @@ pub async fn run(
                     done.head.entry_hash, done.head.seq, done.set_aside
                 ),
             }
+            say_owed(agent, &done.owed);
         }
         Command::SealedAccept { agent: None, .. } => {
             anyhow::bail!("name --agent <id> or --agents-file")
@@ -756,6 +751,23 @@ pub async fn run(
         }
     }
     Ok(())
+}
+
+/// The erases a history that goes on from another line lacked.
+fn say_owed(agent: AgentId, owed: &super::acts::OwedDone) {
+    if owed.written > 0 {
+        println!(
+            "{agent}: {} erase(s) written again on this line",
+            owed.written
+        );
+    }
+    if let Some((n, why)) = &owed.left {
+        println!(
+            "{agent}: {n} erase(s) NOT written again: {why}. The agent reads those versions as \
+             erased all the same; run this again once that is settled, or erase them anew \
+             (`memory-erase`)"
+        );
+    }
 }
 
 /// What a drain healed, for the command's line: nothing when Agora
@@ -1282,7 +1294,7 @@ async fn resume_pass(
     ids: Vec<AgentId>,
     dry_run: bool,
     note: Option<&str>,
-    site: &agora_agentkit::state::acts::PasskeySite,
+    api: &dyn super::api::SealedApi,
 ) -> anyhow::Result<()> {
     let mut tally = Tally::default();
     for id in ids {
@@ -1292,7 +1304,7 @@ async fn resume_pass(
             tally.add("would_resume");
             continue;
         }
-        match enroller.resume(id, note, site).await {
+        match enroller.resume(id, note, api).await {
             Ok(report) => {
                 tally.add("resumed");
                 let uploads = super::uploads(&dir, &enroller.keys, id);
