@@ -7500,12 +7500,21 @@ mod session_lock_tests {
         assert!(busy, "the other process holds it");
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(
-            sealed::session::try_session(&state_dir, id)
+        // flock(1) forks to run `sleep`, and until that child has closed its
+        // copy (`-o`) it holds the lock too: killed in between, the lock is
+        // free a moment later
+        let mut free = false;
+        for _ in 0..200 {
+            if sealed::session::try_session(&state_dir, id)
                 .unwrap()
-                .is_some(),
-            "released with its process"
-        );
+                .is_some()
+            {
+                free = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(free, "released with its process");
     }
 
     /// An operator command and a session exclude each other, both ways.
