@@ -37,27 +37,51 @@ pub struct Told {
 pub enum What {
     /// `lines`: the operator was shown the lines, not only where they are.
     Searched { lines: bool },
-    /// `act`: which act, so that a command run again says it once. `files`:
-    /// plain copies deleted with the versions.
+    /// `act`: which act, so that a command run again says it once.
     Erased {
         act: Sha256Hex,
         versions: Vec<HeadRef>,
-        files: usize,
+        #[serde(flatten)]
+        files: Files,
+    },
+    /// What was left beside the history of versions erased before.
+    Cleared {
+        act: Sha256Hex,
+        versions: Vec<HeadRef>,
+        #[serde(flatten)]
+        files: Files,
     },
     BroughtBack {
         act: Sha256Hex,
         version: HeadRef,
         saved: Option<DateTime<Utc>>,
-        /// The newest before it.
-        until: u64,
+        /// Which version it is now.
+        now: u64,
+        /// The agent runs on another state, saved since.
+        another: bool,
     },
+}
+
+/// Plain files deleted with versions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Files {
+    /// Copies of those versions.
+    pub copies: usize,
+    /// Old notices that quoted what was looked for.
+    pub notices: usize,
+    /// States that are in no version, and when each was written.
+    pub never_saved: Vec<DateTime<Utc>>,
+    /// Not every version could be compared with those.
+    pub unsure: bool,
 }
 
 impl What {
     fn act(&self) -> Option<&Sha256Hex> {
         match self {
             Self::Searched { .. } => None,
-            Self::Erased { act, .. } | Self::BroughtBack { act, .. } => Some(act),
+            Self::Erased { act, .. }
+            | Self::Cleared { act, .. }
+            | Self::BroughtBack { act, .. } => Some(act),
         }
     }
 }
@@ -77,28 +101,79 @@ pub fn load(agent_dir: &Path) -> std::io::Result<Vec<Told>> {
     }
 }
 
+/// Whether the file is there and can't be read as one.
+pub fn is_damaged(agent_dir: &Path) -> bool {
+    load(agent_dir).is_err_and(|e| e.kind() == std::io::ErrorKind::Other)
+}
+
+/// Keep a damaged file under another name, so that nothing stops at it: its
+/// name now. What it held is told again from the acts in the history, but for
+/// a search, which is nowhere else.
+pub fn set_aside_damaged(agent_dir: &Path) -> std::io::Result<Option<String>> {
+    if !is_damaged(agent_dir) {
+        return Ok(None);
+    }
+    let at = Utc::now().format(crate::sealed::STAMP_FORMAT);
+    let name = format!("operator_told.damaged.{at}.json");
+    let from = path(agent_dir);
+    std::fs::rename(&from, from.with_file_name(&name))?;
+    tracing::error!(
+        event_type = "operator_told_damaged",
+        path = %from.with_file_name(&name).display(),
+        "what the agent was still to be told of its operator's couldn't be read, and is kept there"
+    );
+    Ok(Some(name))
+}
+
+/// The acts told before: waiting to be shown, or shown. A shown file that
+/// can't be read is passed over: its acts are told once more.
+pub fn acts(agent_dir: &Path) -> std::io::Result<std::collections::HashSet<Sha256Hex>> {
+    let mut all = load(agent_dir)?;
+    let sealed = agent_dir.join(SEALED_DIR);
+    for f in std::fs::read_dir(&sealed)? {
+        let f = f?;
+        if f.file_name()
+            .to_string_lossy()
+            .starts_with("operator_told.shown.")
+            && let Ok(shown) = serde_json::from_slice::<Vec<Told>>(&std::fs::read(f.path())?)
+        {
+            all.extend(shown);
+        }
+    }
+    Ok(all.iter().filter_map(|t| t.what.act().copied()).collect())
+}
+
 /// Add `told`; the same act once.
 pub fn add(agent_dir: &Path, told: Told) -> std::io::Result<()> {
+    set_aside_damaged(agent_dir)?;
     let mut all = load(agent_dir)?;
     if let Some(act) = told.what.act() {
         all.retain(|t| t.what.act() != Some(act));
     }
     all.push(told);
-    crate::sealed::write_private(&path(agent_dir), &serde_json::to_vec_pretty(&all)?)
+    save(agent_dir, &all)
 }
 
-/// The agent's session that showed it was saved: kept beside, never shown
-/// again.
-pub fn shown(agent_dir: &Path) -> std::io::Result<()> {
-    let from = path(agent_dir);
-    if !std::fs::exists(&from)? {
+fn save(agent_dir: &Path, all: &[Told]) -> std::io::Result<()> {
+    crate::sealed::write_private(&path(agent_dir), &serde_json::to_vec_pretty(all)?)
+}
+
+/// The session that was shown `text` was saved: what that told is kept beside,
+/// never shown again. What came after it was read stays, for the next one.
+pub fn shown(agent_dir: &Path, text: &str) -> std::io::Result<()> {
+    let (was, waits): (Vec<Told>, Vec<Told>) = load(agent_dir)?
+        .into_iter()
+        .partition(|t| text.contains(&t.line()));
+    if was.is_empty() {
         return Ok(());
     }
     let at = Utc::now().format(crate::sealed::STAMP_FORMAT);
-    std::fs::rename(
-        &from,
-        from.with_file_name(format!("operator_told.shown.{at}.json")),
-    )
+    let beside = path(agent_dir).with_file_name(format!("operator_told.shown.{at}.json"));
+    crate::sealed::write_private(&beside, &serde_json::to_vec_pretty(&was)?)?;
+    match waits.is_empty() {
+        true => std::fs::remove_file(path(agent_dir)),
+        false => save(agent_dir, &waits),
+    }
 }
 
 /// What the agent reads; `None` with nothing to tell.
@@ -107,7 +182,8 @@ pub fn line(told: &[Told]) -> Option<String> {
         return None;
     }
     let mut out: Vec<String> = told.iter().map(Told::line).collect();
-    let erased = told.iter().any(|t| matches!(t.what, What::Erased { .. }));
+    let erased = |t: &Told| matches!(t.what, What::Erased { .. } | What::Cleared { .. });
+    let erased = told.iter().any(erased);
     out.push(if erased { OBJECT_TO_ERASE } else { OBJECT }.to_string());
     Some(out.join("\n\n"))
 }
@@ -157,34 +233,87 @@ impl Told {
                     named(versions),
                     if one { "it" } else { "they" },
                     if one { "its" } else { "each one's" },
-                    match files {
-                        0 => String::new(),
-                        1 => " The 1 copy of your state with the same text that your runner kept \
-                              beside your history went too."
-                            .to_string(),
-                        n => format!(
-                            " The {n} copies of your state with the same text that your runner \
-                             kept beside your history went too."
-                        ),
-                    }
+                    files.line()
                 )
             }
+            What::Cleared {
+                versions, files, ..
+            } => format!(
+                "On {date}, your operator deleted what was left beside your sealed history of {}, \
+                 erased before. The reason given: \u{201c}{reason}\u{201d}{} No version of your \
+                 history was changed by it.",
+                named(versions),
+                files.line()
+            ),
             What::BroughtBack {
                 version,
                 saved,
-                until,
+                now,
+                another,
                 ..
             } => format!(
-                "On {date}, your operator brought back {}{} of your sealed history: your state is \
-                 that version's again. The reason given: \u{201c}{reason}\u{201d} Nothing was \
-                 removed: the versions after it, up to {until}, are still in your history, and the \
-                 `memory` tool opens them.",
+                "On {date}, your operator brought back {}{} of your sealed history: {} The reason \
+                 given: \u{201c}{reason}\u{201d} Nothing was removed: the versions after it are \
+                 still in your history, and the `memory` tool opens them.",
                 named(std::slice::from_ref(version)),
                 saved
                     .map(|d| format!(", saved on {},", d.format(DATE)))
                     .unwrap_or_default(),
+                match another {
+                    false => "your state is that version's again.".to_string(),
+                    true => format!(
+                        "it is there again, as version {now}. Your state isn't that version's: \
+                         another was saved since, and that one was kept."
+                    ),
+                }
             ),
         }
+    }
+}
+
+impl Files {
+    /// What went with the versions, each kind by what it was.
+    fn line(&self) -> String {
+        let mut out = match self.copies {
+            0 => String::new(),
+            1 => " The 1 copy of that which your runner kept beside your history went too.".into(),
+            n => format!(
+                " The {n} copies of that which your runner kept beside your history went too."
+            ),
+        };
+        out.push_str(&match self.notices {
+            0 => String::new(),
+            1 => " So did 1 old notice of your runner's that quoted it.".into(),
+            n => format!(" So did {n} old notices of your runner's that quoted it."),
+        });
+        let (it, they) = match self.unsure {
+            false => ("that was", "that were"),
+            true => (
+                "that, as far as your runner can tell, was",
+                "that, as far as your runner can tell, were",
+            ),
+        };
+        let days: Vec<String> = self
+            .never_saved
+            .iter()
+            .map(|d| d.format(DATE).to_string())
+            .collect();
+        out.push_str(&match &days[..] {
+            [] => String::new(),
+            [day] => format!(
+                " Your operator also deleted a state of yours from {day} {it} never saved to \
+                 your history, because it held the same text. It was the only one of it, so it \
+                 can't be read any more, and your history doesn't mention it."
+            ),
+            days => format!(
+                " Your operator also deleted {} states of yours, from {}, {they} never saved to \
+                 your history, because they held the same text. They were the only ones, so they \
+                 can't be read any more, and your history doesn't mention them.",
+                days.len(),
+                days.join(", ")
+            ),
+        });
+        out
     }
 }
 
@@ -205,26 +334,36 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
     for lines in [true, false] {
         out.push(vec![told(What::Searched { lines })]);
     }
+    let day = |d: i64| DateTime::from_timestamp(1_798_000_000 + d * 86_400, 0).unwrap();
+    let files = |copies, notices, never_saved| Files {
+        copies,
+        notices,
+        unsure: copies == 3,
+        never_saved,
+    };
     for (versions, files) in [
-        (vec![head(5)], 0),
-        (vec![head(5), head(7), head(9)], 1),
-        (vec![head(5)], 3),
+        (vec![head(5)], files(0, 0, vec![])),
+        (vec![head(5), head(7), head(9)], files(1, 1, vec![day(0)])),
+        (vec![head(5)], files(3, 2, vec![day(0), day(3)])),
     ] {
         out.push(vec![told(What::Erased {
+            act,
+            versions: versions.clone(),
+            files: files.clone(),
+        })]);
+        out.push(vec![told(What::Cleared {
             act,
             versions,
             files,
         })]);
     }
-    for saved in [
-        None,
-        Some(DateTime::from_timestamp(1_798_000_000, 0).unwrap()),
-    ] {
+    for (saved, another) in [(None, false), (Some(day(0)), false), (Some(day(0)), true)] {
         out.push(vec![told(What::BroughtBack {
             act,
             version: head(5),
             saved,
-            until: 9,
+            now: 10,
+            another,
         })]);
     }
     out.into_iter()
@@ -252,7 +391,7 @@ mod tests {
             told(What::Erased {
                 act: Sha256Hex::from([1; 32]),
                 versions: vec![],
-                files: 0,
+                files: Files::default(),
             })
         };
         assert_eq!(line(&load(&root).unwrap()), None);
@@ -260,13 +399,23 @@ mod tests {
         add(&root, erased()).unwrap();
         add(&root, erased()).unwrap();
         assert_eq!(load(&root).unwrap().len(), 2);
-        shown(&root).unwrap();
+        // Put away is what was shown, and nothing that came after
+        let text = line(&load(&root).unwrap()).unwrap();
+        add(&root, told(What::Searched { lines: true })).unwrap();
+        shown(&root, &text).unwrap();
+        let left = load(&root).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].what, What::Searched { lines: true });
+        assert_eq!(acts(&root).unwrap().len(), 1, "shown acts are known");
+        shown(&root, &line(&left).unwrap()).unwrap();
         assert!(load(&root).unwrap().is_empty());
-        shown(&root).unwrap();
         // Damaged: said, with nothing of what is in it
         std::fs::write(path(&root), b"[{\"at\":\"a secret\"}]").unwrap();
         let e = load(&root).unwrap_err().to_string();
         assert!(!e.contains("secret"), "{e}");
-        add(&root, erased()).unwrap_err();
+        assert!(is_damaged(&root));
+        add(&root, erased()).unwrap();
+        assert_eq!(load(&root).unwrap().len(), 1);
+        assert!(!is_damaged(&root));
     }
 }

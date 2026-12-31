@@ -219,10 +219,10 @@ pub enum AlertKind {
     /// An operator's erase of an agent's saved history was begun and couldn't
     /// be settled at the start: the agent has no session until it is.
     SealedStateErasing,
-    /// An erase or a restore stopped at something that doesn't end by itself:
-    /// given up at a start, or its removal held up by a record that doesn't
-    /// verify. Said once for each.
-    SealedStateEraseStopped,
+    /// Something of an operator's erase or restore that they have to know, or
+    /// to look at: settled at a start, given up, held up by a record that
+    /// doesn't verify, made on another machine. Said once for each.
+    SealedStateEraseLook,
     /// Agents with a record in `sealed/` that couldn't be read, so that what
     /// is on it (a version set aside, an erase) isn't known. One alert a run.
     SealedStateRecordUnread,
@@ -322,7 +322,7 @@ impl AlertKind {
         Self::SealedStateBlobsMissing,
         Self::SealedStateEraseUnfinished,
         Self::SealedStateErasing,
-        Self::SealedStateEraseStopped,
+        Self::SealedStateEraseLook,
         Self::SealedStateRecordUnread,
         Self::SealedStateAgoraBlobsUnhealable,
         Self::SealedStateRosterStale,
@@ -350,6 +350,8 @@ impl AlertKind {
                 | Self::ApiRefusal
                 // Sent once per key, so one held back would never come
                 | Self::FriendKeyDoubted
+                // Each is said once, too
+                | Self::SealedStateEraseLook
         )
     }
 
@@ -390,7 +392,7 @@ impl AlertKind {
             Self::SealedStateBlobsMissing => "sealed_state_unopenable",
             Self::SealedStateEraseUnfinished => "sealed_state_erase_unfinished",
             Self::SealedStateErasing => "sealed_state_erasing",
-            Self::SealedStateEraseStopped => "sealed_state_erase_stopped",
+            Self::SealedStateEraseLook => "sealed_state_erase_look",
             Self::SealedStateRecordUnread => "sealed_state_record_unread",
             Self::SealedStateAgoraBlobsUnhealable => "sealed_state_agora_blobs_unhealable",
             Self::SealedStateRosterStale => "sealed_roster_stale",
@@ -681,19 +683,18 @@ impl AlertKind {
                  couldn't settle it (Agora wasn't reached, as a rule). The \
                  agent is left out until it is: what it saved meanwhile would \
                  not be sealed. The others run. The next start tries again; \
-                 the command named above finishes it, with the runner stopped."
+                 the command named above finishes it."
             }
-            Self::SealedStateEraseStopped => {
-                "An erase in this agent's saved history, or a restore of an \
-                 earlier version, stopped at something that doesn't end by \
-                 itself. The agent runs and saves. Given up: what is said \
-                 above became of it. Held up by a record: the versions read \
-                 as erased, and their sealed content is still on this \
-                 machine, because one of the records named above may be of a \
-                 copy. Put them back from a backup of the agent's directory, \
-                 and the next start removes the content; or go on without \
-                 them at the next `memory-erase` (`--go-on-without`). This \
-                 is said once for each record."
+            Self::SealedStateEraseLook => {
+                "A start dealt with an erase in this agent's saved history, or \
+                 with a restore of an earlier version, and no command was there \
+                 to say so. The agent runs and saves. What is said above \
+                 became of it. Where records are named: the versions read as \
+                 erased, and their sealed content is still on this machine, \
+                 because one of those records may be of a copy. Put them back \
+                 from a backup of the agent's directory, and the next start \
+                 removes the content; or go on without them at the next \
+                 `memory-erase` (`--go-on-without`). Each is said once."
             }
             Self::SealedStateBlobsMissing => {
                 "At their full check (every 7 to 14 days), chained agents were \

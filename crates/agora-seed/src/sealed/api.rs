@@ -24,6 +24,11 @@ pub trait SealedApi: Send + Sync {
     fn passkey_site(&self) -> Option<PasskeySite> {
         None
     }
+    /// The operator's public keys, if the runner's configuration lists them.
+    /// Not Agora's to say, but whoever reads an act has this at hand.
+    fn operator_keys(&self) -> Option<super::acts::OperatorKeys> {
+        None
+    }
     /// The agent's chain, in seq order.
     async fn chain(&self, id: AgentId, key: &SigningKey) -> Result<Vec<SignedStateEntry>, String>;
     /// The state key records the server holds. Verify before use.
@@ -534,6 +539,7 @@ pub struct UploadGuard<A, E> {
     /// The calls that went for agents that don't upload, when a command
     /// asked for them to be kept ([`Self::recording`]).
     quiet: Option<std::sync::Mutex<Vec<Sent>>>,
+    operator_keys: Option<super::acts::OperatorKeys>,
     /// Tests: a refused call panics, failing the test that made it.
     #[cfg(test)]
     strict: bool,
@@ -546,9 +552,16 @@ impl<A, E: UploadGate> UploadGuard<A, E> {
             enrolment,
             opting_in: Default::default(),
             quiet: None,
+            operator_keys: None,
             #[cfg(test)]
             strict: false,
         }
+    }
+
+    /// With the operator's keys, from the runner's configuration.
+    pub fn knowing(mut self, keys: Option<super::acts::OperatorKeys>) -> Self {
+        self.operator_keys = keys;
+        self
     }
 
     /// Keep what goes to Agora for agents that don't upload, for the
@@ -719,6 +732,10 @@ where
 {
     fn passkey_site(&self) -> Option<PasskeySite> {
         self.inner.passkey_site()
+    }
+
+    fn operator_keys(&self) -> Option<super::acts::OperatorKeys> {
+        self.operator_keys.clone()
     }
 
     async fn chain(&self, id: AgentId, key: &SigningKey) -> Result<Vec<SignedStateEntry>, String> {

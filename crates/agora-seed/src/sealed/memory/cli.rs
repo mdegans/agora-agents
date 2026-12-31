@@ -314,9 +314,19 @@ pub async fn restore(env: &Env<'_>, args: RestoreArgs) -> anyhow::Result<()> {
     )
     .await?;
     println!(
-        "Agent {}: version {} brought back as version {}. The state before it is in its history, \
-         and archived beside state.json. The agent is told at its next session.",
-        args.agent, done.from.seq, done.head.seq
+        "Agent {}: version {} brought back as version {}. {} The agent is told at its next session.",
+        args.agent,
+        done.from.seq,
+        done.head.seq,
+        match done.another {
+            false => {
+                "The state before it is in its history, and archived beside state.json."
+            }
+            true => {
+                "THE AGENT RUNS ON ANOTHER STATE, saved since, which was kept: to have it run on \
+                 that version, run this again."
+            }
+        }
     );
     Ok(())
 }

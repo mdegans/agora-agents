@@ -474,6 +474,8 @@ pub struct ConsentAgent<A> {
     sealed_stop_note: bool,
     /// The anchors the seated verdict told of, marked told after the save.
     sealed_anchors_told: Vec<agora_agentkit::ids::GovernanceLogId>,
+    /// The lines of its sealed history this session was shown.
+    sealed_lines: String,
     /// The healing record this session was told of
     /// ([`crate::sealed::healed`]): marked told once the session saves.
     sealed_healing_told: Option<DateTime<Utc>>,
@@ -2049,6 +2051,7 @@ where
             sealed_notice: false,
             sealed_stop_note: false,
             sealed_anchors_told: Vec::new(),
+            sealed_lines: String::new(),
             sealed_healing_told: None,
             memory_ids_note: false,
             sealed_operator_acts: None,
@@ -2298,6 +2301,7 @@ where
             }
             sealed_lines.extend(lines);
         }
+        self.sealed_lines = sealed_lines.join("\n\n");
         if !sealed_lines.is_empty() {
             let (_, prompt) = self.inner.parts();
             Self::seat_user(
@@ -2482,7 +2486,8 @@ where
             );
         }
         if self.sealed_notice
-            && let Err(e) = crate::sealed::memory::told::shown(&self.agent_dir())
+            && let Err(e) =
+                crate::sealed::memory::told::shown(&self.agent_dir(), &self.sealed_lines)
         {
             tracing::warn!(
                 agent_id = %self.inner.id(),

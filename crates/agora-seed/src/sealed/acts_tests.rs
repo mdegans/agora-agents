@@ -190,7 +190,7 @@ impl Acted {
             &k,
             agora,
             &trusted,
-            acts::signed_by_anyone(&site()),
+            acts::Signers::new(Some(site()), None).operator(),
             local,
             true,
         )
@@ -236,7 +236,7 @@ impl Acted {
             &k,
             None,
             &trusted,
-            acts::signed_by_anyone(&site()),
+            acts::Signers::new(Some(site()), None).operator(),
             local,
             true,
         )
@@ -958,8 +958,9 @@ async fn a_rebase_writes_the_tombstone_again_and_a_cut_one_is_finished() {
                 // The start lets go of what Agora hasn't seen
                 let state_dir = a.state_dir();
                 let start =
-                    super::memory::erase::at_start(&state_dir, &a.keys, &a.api, a.id, false).await;
-                assert!(matches!(start, super::memory::erase::AtStart::Settled));
+                    super::memory::erase::at_start(&state_dir, &a.keys, &a.api, a.id, false, false)
+                        .await;
+                assert!(matches!(start, super::memory::erase::AtStart::Settled(_)));
             }
         }
         rebase().await.unwrap();
@@ -1453,7 +1454,8 @@ fn a_reason_says_how_far_it_was_checked() {
     let site = site();
     for text in &vectors {
         let act = SealedStateAct::from_plaintext(text.as_bytes());
-        let why = |site| match acts::reason(&act, site) {
+        let anyone = |site: Option<&PasskeySite>| acts::Signers::new(site.cloned(), None);
+        let why = |site| match acts::reason(&act, &anyone(site)) {
             OperatorReason::Unchecked { reason, why } => {
                 assert_eq!(&reason, act.as_ref().unwrap().reason());
                 why
@@ -1467,11 +1469,27 @@ fn a_reason_says_how_far_it_was_checked() {
             by_key,
             "a passkey needs its site"
         );
+        // With the operator's keys: whose it is, is known
+        let signed = act.as_ref().unwrap().signed();
+        let key = *signed.verify(&site).unwrap();
+        let other = OperatorPublicKey::Ed25519(signing_key_from_bytes(&[9; 32]).verifying_key());
+        let with = |keys: &[OperatorPublicKey]| {
+            acts::reason(
+                &act,
+                &acts::Signers::new(Some(site.clone()), Some(keys.into())),
+            )
+        };
+        assert!(with(&[other, key]).is_checked());
+        assert!(matches!(
+            with(&[other]),
+            OperatorReason::Unchecked { why, .. } if why == acts::KEY_NOT_LISTED
+        ));
         // Another moment than the one signed
         let forged = text.replace("\"signed_at\":1798675200", "\"signed_at\":1798675201");
         assert_ne!(&forged, text);
         let forged = SealedStateAct::from_plaintext(forged.as_bytes());
-        let OperatorReason::Unchecked { why, .. } = acts::reason(&forged, Some(&site)) else {
+        let OperatorReason::Unchecked { why, .. } = acts::reason(&forged, &anyone(Some(&site)))
+        else {
             panic!("opens")
         };
         assert_eq!(
@@ -1483,7 +1501,7 @@ fn a_reason_says_how_far_it_was_checked() {
             }
         );
     }
-    let read = |e| match acts::reason(&Err(e), None) {
+    let read = |e| match acts::reason(&Err(e), &acts::Signers::new(None, None)) {
         OperatorReason::Unread { why } => why,
         other => panic!("{other:?}"),
     };
@@ -1683,13 +1701,21 @@ async fn a_versions_copies_are_found_by_what_they_hold() {
     std::fs::write(&bad, b"{\"format\":").unwrap();
     // As after a restore from Agora: no records of the runner's own
     std::fs::rename(a.dir.join("sealed"), a.root.join("gone")).unwrap();
-    let found = super::copies::of(&a.dir, &state(2)).unwrap();
-    assert_eq!(found.holding, expected);
-    assert_eq!(found.unread.len(), 1);
-    assert_eq!(found.unread[0].path, bad);
-    // The one it runs on now is said too
-    let found = super::copies::of(&a.dir, &state(5)).unwrap();
-    assert_eq!(found.holding, [a.dir.join("state.json")]);
+    let mut states = super::memory::plain::States::default();
+    states.add(
+        super::memory::plain::hashes(&state(2)),
+        agora_agentkit::state::verify::HeadRef {
+            entry_hash: Sha256Hex::from([2; 32]),
+            seq: 2,
+        },
+    );
+    let files = super::memory::plain::beside(&a.dir).unwrap();
+    let copies = files.iter().filter(|f| !states.of(f).is_empty());
+    let copies: Vec<_> = copies.map(|f| a.dir.join(&f.at)).collect();
+    assert_eq!(copies, expected);
+    let unread: Vec<_> = files.iter().filter(|f| f.state.is_err()).collect();
+    assert_eq!(unread.len(), 1);
+    assert_eq!(a.dir.join(&unread[0].at), bad);
 }
 
 /// A brought-back version shorter than the last is no rewrite of the

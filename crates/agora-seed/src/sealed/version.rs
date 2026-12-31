@@ -22,7 +22,7 @@ use agora_agentkit::enums::StateEntryKind;
 use agora_agentkit::govlog::Sha256Hex;
 use agora_agentkit::ids::AgentId;
 use agora_agentkit::reactor::seed::memory::SameAsBefore;
-use agora_agentkit::state::acts::{ActError, PasskeySite, SealedStateAct};
+use agora_agentkit::state::acts::{ActError, SealedStateAct};
 use agora_agentkit::state::codec;
 use agora_agentkit::state::crypto::open_entry_blob;
 use agora_agentkit::state::storage::{
@@ -536,9 +536,9 @@ impl<'a> Opener<'a> {
         }
     }
 
-    /// Where a passkey must have signed for this Agora.
-    pub fn site(&self) -> Option<PasskeySite> {
-        self.api.passkey_site()
+    /// Whose acts count here.
+    pub fn signers(&self) -> super::acts::Signers {
+        super::acts::Signers::of(self.api)
     }
 
     async fn plaintext(
@@ -604,7 +604,13 @@ pub async fn verified_line_cached(
     chain: &mut ChainCache,
 ) -> anyhow::Result<Vec<SignedStateEntry>> {
     let entries = local_entries(seal).await.map_err(anyhow::Error::msg)?;
-    let line = match main_line(&entries, &head.head.entry_hash) {
+    let mut line = main_line(&entries, &head.head.entry_hash);
+    if line.is_none() {
+        // Through what another machine wrote, kept here since a rebase
+        let known = super::check::known_entries(seal).await;
+        line = main_line(&known.map_err(anyhow::Error::msg)?, &head.head.entry_hash);
+    }
+    let line = match line {
         Some(line) => line,
         None if !reach(seal.dir().parent().unwrap_or(seal.dir()), keys, id).on_agora() => {
             anyhow::bail!(

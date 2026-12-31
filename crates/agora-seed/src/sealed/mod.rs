@@ -54,7 +54,6 @@ pub mod auto;
 pub mod check;
 pub mod cli;
 // `memory-erase` will be its only caller
-pub mod copies;
 pub mod crash;
 #[cfg(test)]
 mod crash_tests;

@@ -4,11 +4,11 @@ use super::*;
 use crate::sealed::memory::erase::AtStart;
 
 impl Fleet {
-    async fn erase(&self, versions: &[&str], key: u8) -> anyhow::Result<erase::Report> {
+    pub(super) async fn erase(&self, versions: &[&str], key: u8) -> anyhow::Result<erase::Report> {
         self.erase_with(versions, key, &[]).await
     }
 
-    async fn erase_with(
+    pub(super) async fn erase_with(
         &self,
         versions: &[&str],
         key: u8,
@@ -37,7 +37,7 @@ impl Fleet {
 
     /// Versions 2 and 3 erased by one act, each once, and everything else as
     /// it was; nothing plain is left anywhere, here or sent.
-    async fn erased(&self) {
+    pub(super) async fn erased(&self) {
         let line = self.line().await;
         let versions = Versions::of(&line);
         let k = self.keys.seal_keys(self.id).unwrap();
@@ -87,8 +87,48 @@ impl Fleet {
         self.at_start_with(false).await
     }
 
-    async fn at_start_with(&self, evidence: bool) -> AtStart {
-        erase::at_start(&self.state_dir(), &self.keys, &self.api, self.id, evidence).await
+    pub(super) async fn at_start_with(&self, evidence: bool) -> AtStart {
+        erase::at_start(
+            &self.state_dir(),
+            &self.keys,
+            &self.api,
+            self.id,
+            evidence,
+            false,
+        )
+        .await
+    }
+
+    /// The runner's own start check of it: whether it runs.
+    pub(super) async fn start_check(&self, alerter: &crate::alerts::Alerter) -> bool {
+        let state_dir = self.state_dir();
+        let storage = agora_agentkit::reactor::FsStorage::new(&state_dir);
+        let loaded = crate::load_states(&storage, &state_dir).await.unwrap();
+        let mut pool = vec![(self.id, crate::agent_selection_tests::pooled("tarn").1)];
+        crate::sealed_start_check(
+            &mut pool,
+            &loaded.sealed,
+            &self.root,
+            &state_dir,
+            &self.keys,
+            &self.api,
+            alerter,
+            false,
+            &mut Vec::new(),
+            None,
+            None,
+        )
+        .await;
+        !pool.is_empty()
+    }
+
+    /// With these keys in the runner's configuration.
+    pub(super) fn knowing(self, keys: &[u8]) -> Self {
+        let keys: Vec<_> = keys.iter().map(|k| public(*k)).collect();
+        Self {
+            api: self.api.knowing(Some(keys.into())),
+            ..self
+        }
     }
 
     fn no_name(&self) {
@@ -148,7 +188,7 @@ async fn an_erase_takes_every_copy_and_nothing_else() {
         for says in ["erased versions 2 (head ", WHY, "If you object", "2 copies"] {
             assert!(told.contains(says), "{says}: {told}");
         }
-        told::shown(&f.dir).unwrap();
+        told::shown(&f.dir, &told).unwrap();
         assert!(
             !f.starts(6, false)
                 .await
@@ -306,7 +346,7 @@ async fn one_answer_lost(lost: usize, gone: bool, start: bool) {
             assert!(f.erase(&["2", "3"], KEY).await.unwrap().done);
         }
         Err(_) if start => {
-            assert!(matches!(f.at_start().await, AtStart::Settled), "{lost}");
+            assert!(matches!(f.at_start().await, AtStart::Settled(_)), "{lost}");
             let line = f.line().await;
             assert_eq!(*f.agora.chain.lock().unwrap(), line, "{lost}");
             f.starts(6, false).await;
@@ -345,7 +385,7 @@ async fn a_start_takes_over_an_erase_only_agora_has() {
         "nothing says so yet"
     );
     let settled = f.at_start_with(true).await;
-    assert!(matches!(settled, AtStart::Settled), "{settled:?}");
+    assert!(matches!(settled, AtStart::Settled(_)), "{settled:?}");
     let line = f.line().await;
     assert_eq!(*f.agora.chain.lock().unwrap(), line);
     for sha in Versions::of(&line).erased_blobs() {
@@ -496,7 +536,7 @@ async fn an_agora_that_refuses_the_agent_locks_nobody_out() {
         assert!(e.contains("what became of it has to be known first"), "{e}");
         assert_eq!(copies(), 2);
         *f.agora.denies.lock().unwrap() = false;
-        assert!(matches!(f.at_start().await, AtStart::Settled));
+        assert!(matches!(f.at_start().await, AtStart::Settled(_)));
         assert_eq!(copies(), 0);
         assert_eq!(told::load(&f.dir).unwrap().len(), usize::from(taken));
         if !taken {
@@ -532,7 +572,10 @@ async fn an_erase_of_an_agent_stopped_since_is_settled() {
         let there = f.agora.chain.lock().unwrap().len();
         let before = f.agora.calls.lock().unwrap().len();
         let settled = f.at_start().await;
-        assert!(matches!(settled, AtStart::Settled), "{taken}: {settled:?}");
+        assert!(
+            matches!(settled, AtStart::Settled(_)),
+            "{taken}: {settled:?}"
+        );
         assert_eq!(f.agora.chain.lock().unwrap().len(), there);
         let calls = f.agora.calls.lock().unwrap()[before..].to_vec();
         assert!(!calls.is_empty());
@@ -585,25 +628,7 @@ async fn a_record_that_holds_up_the_removal_is_told_once() {
     let sent = crate::alerts::testing::Recorder::default();
     let alerter = crate::alerts::testing::recording(&f.root, &sent);
     for start in 0..2 {
-        let state_dir = f.state_dir();
-        let storage = agora_agentkit::reactor::FsStorage::new(&state_dir);
-        let loaded = crate::load_states(&storage, &state_dir).await.unwrap();
-        let mut pool = vec![(f.id, crate::agent_selection_tests::pooled("tarn").1)];
-        crate::sealed_start_check(
-            &mut pool,
-            &loaded.sealed,
-            &f.root,
-            &state_dir,
-            &f.keys,
-            &f.api,
-            &alerter,
-            false,
-            &mut Vec::new(),
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(pool.len(), 1, "it runs");
+        assert!(f.start_check(&alerter).await, "it runs");
         assert!(erased_here(&f.line().await) > 0, "{start}");
     }
     alerter.flush(std::time::Duration::from_secs(5)).await;
@@ -652,7 +677,7 @@ async fn a_start_fetches_what_an_erase_needs() {
     assert_eq!((u.owed, u.left, u.unread), (0, 0, false));
     assert!(u.to_fetch > 0 && u.to_fetch <= blobs.len(), "{u:?}");
     let settled = f.at_start_with(true).await;
-    assert!(matches!(settled, AtStart::Settled), "{settled:?}");
+    assert!(matches!(settled, AtStart::Settled(_)), "{settled:?}");
     let (_, found) = f.starts(6, false).await;
     assert_eq!((found.unfinished, found.unopenable), (None, None));
     let k = f.keys.seal_keys(f.id).unwrap();
@@ -812,18 +837,15 @@ async fn what_cannot_be_read_stops_it_until_the_operator_says() {
         report.besides.join("\n").contains("went on without these"),
         "{report:?}"
     );
-    // Its own list of what goes with the versions, damaged: nothing goes on by
-    // guessing, and the agent has no session
+    // Its own list of what goes with the versions, damaged: written again from
+    // what is prepared and what was moved
     let f = Fleet::new(false).await;
     crash::at("erase:files");
     f.erase(&["2", "3"], KEY).await.unwrap_err();
     let pending = f.dir.join("sealed/erase/pending.json");
-    std::fs::write(&pending, format!("{{\"at\": \"{NAME}\"}}")).unwrap();
-    let e = format!("{:#}", f.erase(&[], KEY).await.unwrap_err());
-    assert!(
-        e.contains("pending.json doesn't parse") && !holds(e.as_bytes()),
-        "{e}"
-    );
+    std::fs::write(&pending, "{\"at\": 5}").unwrap();
+    assert!(f.erase(&[], KEY).await.unwrap().done);
+    f.erased().await;
 }
 
 /// Two commands at once, a session, a directory that isn't an agent's, and an
@@ -959,11 +981,15 @@ async fn what_only_a_line_set_aside_has_goes_too() {
     assert_eq!((found.unfinished, found.unopenable), (None, None));
 }
 
-/// Old notices that quote it, a rescued state and the search index go with
-/// the versions; a notice not shown yet stays, and is named.
+/// Old notices that quote it and the search index go with the versions, and a
+/// rescued state whose name is typed; a notice not shown yet stays, and is named.
 #[tokio::test]
 async fn plain_files_with_the_words_go_too() {
-    let f = Fleet::new(false).await;
+    let mut f = Fleet::new(false).await;
+    f.hand.deletes = vec![
+        "unsaved.20260101T000000Z.json",
+        "state.json.tmp.20260101T000000Z.aside",
+    ];
     let quoted = format!("{{\"diff\": {{\"text\": \"+ met {NAME}\"}}}}");
     let envelope = json!({ "format": 1, "state": state(40, true) }).to_string();
     let gone = [

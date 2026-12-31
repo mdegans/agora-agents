@@ -827,7 +827,8 @@ async fn keep_in(
     let trusted = keys
         .trusted(id)?
         .context("no signing key to verify the chain kept here with")?;
-    let site = super::acts::site_or_none(api.passkey_site());
+    let signers = super::acts::Signers::of(api);
+    let site = signers.site();
     // Every entry here: sent, committed, and set aside as `.displaced`
     let all_items = async || -> anyhow::Result<Vec<OutboxItem>> {
         let mut all = seal.sent().await?;
@@ -858,7 +859,7 @@ async fn keep_in(
             &seal,
             &k,
             &line,
-            &site,
+            site,
             reach == super::version::Reach::Local,
         )
         .await?;

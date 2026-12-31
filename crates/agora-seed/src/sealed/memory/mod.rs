@@ -16,6 +16,7 @@ pub mod bring_back;
 pub mod cli;
 pub mod erase;
 pub mod look;
+pub mod plain;
 pub mod told;
 pub mod words;
 
@@ -68,6 +69,51 @@ pub async fn under_way(seal: &AgentSeal) -> std::io::Result<Option<&'static str>
         // Its own erases, written again on a line that changed
         "sealed-accept --rebase"
     }))
+}
+
+/// Whether an operator's command left something here that a start has to look
+/// at before the agent runs.
+pub async fn left_something(seal: &AgentSeal) -> bool {
+    // Unreadable counts as there
+    seal.is_erasing().await.unwrap_or(true)
+        || erase::is_pending(seal).unwrap_or(true)
+        || bring_back::is_pending(seal).unwrap_or(true)
+        || told::is_damaged(seal.dir().parent().unwrap_or(seal.dir()))
+}
+
+/// Keep `path`, which doesn't parse, under another name, so that nothing stops
+/// at it: its name now.
+fn set_aside(path: &Path) -> anyhow::Result<String> {
+    let at = chrono::Utc::now().format(crate::sealed::STAMP_FORMAT);
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let name = format!("{stem}.damaged.{at}.json");
+    std::fs::rename(path, path.with_file_name(&name))
+        .with_context(|| format!("setting {} aside", path.display()))?;
+    Ok(name)
+}
+
+/// An agent's history as the last steps of a command read it.
+pub struct Here<'a> {
+    pub id: AgentId,
+    pub state_dir: &'a Path,
+    pub agent_dir: &'a Path,
+    pub seal: &'a AgentSeal,
+    pub k: &'a SealKeys,
+    pub trusted: &'a TrustedKeys,
+    pub keys: &'a KeyStore,
+    pub api: &'a dyn SealedApi,
+}
+
+impl Here<'_> {
+    /// The main line to the head, verified, with what another machine wrote.
+    async fn line(&self) -> anyhow::Result<Vec<SignedStateEntry>> {
+        let head = self
+            .seal
+            .head()
+            .await?
+            .context("sealed/head.json is missing")?;
+        super::version::verified_line(self.seal, self.keys, self.api, self.id, &head).await
+    }
 }
 
 /// `finish_erase` stopped, and what was begun is still there.
@@ -127,6 +173,7 @@ impl Operator<'_> {
         agent: AgentId,
         deed: Deed,
         reason: &ActReason,
+        signers: &super::acts::Signers,
     ) -> anyhow::Result<SealedStateAct> {
         let salt = BindingSalt::random();
         let act = StateAct {
@@ -152,10 +199,7 @@ impl Operator<'_> {
             act: asked.act,
             proof,
         };
-        // By a key: a passkey's site doesn't matter
-        signed
-            .verify(&super::acts::site_or_none(None))
-            .context("the signature that came back isn't one of this act: nothing was changed")?;
+        signers.check(&signed)?;
         Ok(SealedStateAct::new(signed, asked.reason, asked.salt)?)
     }
 }
@@ -274,6 +318,28 @@ impl Agent {
             seal,
             _session: session,
         })
+    }
+
+    fn here<'a>(&'a self, env: &Env<'a>) -> Here<'a> {
+        Here {
+            id: self.id,
+            state_dir: env.state_dir,
+            agent_dir: &self.dir,
+            seal: &self.seal,
+            k: &self.keys,
+            trusted: &self.trusted,
+            keys: env.keys,
+            api: env.api,
+        }
+    }
+
+    /// Set aside what an earlier command left damaged, and go on from the
+    /// history: before anything else a command does.
+    async fn mended(&self, env: &Env<'_>, hand: &dyn Hand) -> anyhow::Result<()> {
+        for note in erase::mend(&self.here(env)).await? {
+            hand.say(&note);
+        }
+        Ok(())
     }
 
     /// The main line to the head, verified.
@@ -416,13 +482,13 @@ impl Agent {
             return Ok(());
         }
         self.recovered(env).await?;
-        let site = super::acts::site_or_none(env.api.passkey_site());
+        let signers = super::acts::Signers::of(env.api);
         self.seal
             .finish_erase(
                 &self.keys,
                 agora,
                 &self.trusted,
-                super::acts::signed_by_anyone(&site),
+                signers.operator(),
                 &mut FsStorage::new(env.state_dir),
                 false,
             )

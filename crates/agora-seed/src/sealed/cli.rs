@@ -287,6 +287,7 @@ pub async fn run(
     data_dir: &Path,
     server_url: url::Url,
     restore: Option<crate::consent::memory_restore::RestoreOffer>,
+    operator_keys: Option<super::acts::OperatorKeys>,
 ) -> anyhow::Result<()> {
     // Before anything of an agent's is opened: it needs none of it
     let command = match command {
@@ -303,7 +304,11 @@ pub async fn run(
     let enrolment = Arc::new(SealedEnrolment::new(&state_dir, &secrets_dir));
     // Every per-agent sealed-state call goes through the guard: nothing of
     // an agent that doesn't upload is sent or asked
-    let api = Arc::new(super::api::guarded(client.clone(), enrolment.clone()).recording());
+    let api = Arc::new(
+        super::api::guarded(client.clone(), enrolment.clone())
+            .knowing(operator_keys)
+            .recording(),
+    );
     let dry_run = matches!(
         command,
         Command::SealedEnroll { dry_run: true, .. }
@@ -335,13 +340,18 @@ pub async fn run(
         // Beside a runner, but never of an agent it has
         | Command::MemoryFind(_)
         | Command::RotateKeys { status: true, .. } => None,
+        // Beside a runner too: they hold the one agent's session lock, which
+        // a runner takes before it gives an agent a session, and reads it
+        // again if it changed. Shared, as a runner's: no other command that
+        // needs it alone (`rotate-keys`) starts meanwhile
+        Command::MemoryErase(_) | Command::MemoryRestore(_) => Some(
+            super::session::runner_shared_within(data_dir, std::time::Duration::ZERO)?,
+        ),
         Command::SealedEnroll { .. }
         | Command::SealedReoffer { .. }
         | Command::SealedAccept { .. }
         | Command::SealedRestore { .. }
         | Command::SealedForget { .. }
-        | Command::MemoryErase(_)
-        | Command::MemoryRestore(_)
         | Command::RotateKeys { .. } => Some(super::session::runner_exclusive(data_dir)?),
     };
     if !dry_run {
@@ -1441,14 +1451,14 @@ mod tests {
         .unwrap();
         let other_dir = root.join("state").join(other.to_string());
         let runner = super::super::session::runner_shared(&root).unwrap();
-        let e = run(enroll(vec![]), &root, url(), None)
+        let e = run(enroll(vec![]), &root, url(), None, None)
             .await
             .unwrap_err()
             .to_string();
         assert!(e.contains("stop the runner"), "{e}");
         assert!(!super::super::is_enrolled(&other_dir), "nothing written");
         drop(runner);
-        run(enroll(vec![]), &root, url(), None).await.unwrap();
+        run(enroll(vec![]), &root, url(), None, None).await.unwrap();
         assert!(super::super::is_enrolled(&other_dir));
         assert!(super::super::is_enrolled(&dir));
         let _ = id;
@@ -1467,7 +1477,7 @@ mod tests {
             note: "asked".into(),
             against_answer,
         };
-        let e = run(stop(false), &root, url(), None)
+        let e = run(stop(false), &root, url(), None, None)
             .await
             .unwrap_err()
             .to_string();
@@ -1480,9 +1490,17 @@ mod tests {
         };
         let never = AgentId::new();
         std::fs::create_dir_all(root.join("state").join(never.to_string())).unwrap();
-        assert!(run(reoffer(vec![never]), &root, url(), None).await.is_err());
+        assert!(
+            run(reoffer(vec![never]), &root, url(), None, None)
+                .await
+                .is_err()
+        );
         std::fs::write(SealLedger::path(&dir), b"{ not json").unwrap();
-        assert!(run(reoffer(vec![id]), &root, url(), None).await.is_err());
+        assert!(
+            run(reoffer(vec![id]), &root, url(), None, None)
+                .await
+                .is_err()
+        );
         assert_eq!(
             std::fs::read(SealLedger::path(&dir)).unwrap(),
             b"{ not json"
@@ -1490,14 +1508,16 @@ mod tests {
         crate::sealed::uploading::tests::ledger(&dir, true);
         // Beside a runner: refused before anything is read or written
         let runner = super::super::session::runner_shared(&root).unwrap();
-        let e = run(reoffer(vec![id]), &root, url(), None)
+        let e = run(reoffer(vec![id]), &root, url(), None, None)
             .await
             .unwrap_err()
             .to_string();
         assert!(e.contains("stop the runner"), "{e}");
         assert!(SealLedger::load_blocking(&dir).unwrap().reoffer.is_none());
         drop(runner);
-        run(reoffer(vec![id]), &root, url(), None).await.unwrap();
+        run(reoffer(vec![id]), &root, url(), None, None)
+            .await
+            .unwrap();
         let l = SealLedger::load_blocking(&dir).unwrap();
         assert_eq!(l.reoffer.as_ref().unwrap().note, "Asked by DM.");
 
@@ -1507,7 +1527,7 @@ mod tests {
         let mut l = SealLedger::load_blocking(&dir).unwrap();
         l.reopen("n", chrono::Utc::now()).unwrap();
         std::fs::write(SealLedger::path(&dir), serde_json::to_vec(&l).unwrap()).unwrap();
-        let e = run(stop(false), &root, url(), None)
+        let e = run(stop(false), &root, url(), None, None)
             .await
             .unwrap_err()
             .to_string();
@@ -1524,14 +1544,16 @@ mod tests {
         std::fs::write(SealLedger::path(&dir), b"{ not json").unwrap();
         let e = format!(
             "{:#}",
-            run(stop(false), &root, url(), None).await.unwrap_err()
+            run(stop(false), &root, url(), None, None)
+                .await
+                .unwrap_err()
         );
         assert!(e.contains("unreadable"), "{e}");
-        run(stop(true), &root, url(), None).await.unwrap();
+        run(stop(true), &root, url(), None, None).await.unwrap();
         assert!(super::super::stop::is_stopped(&dir));
         assert_eq!(seal.outbox().await.unwrap().len(), waiting, "nothing sent");
         // Again: the same stop
-        run(stop(true), &root, url(), None).await.unwrap();
+        run(stop(true), &root, url(), None, None).await.unwrap();
     }
 
     /// `rotate-keys --help` says what Agora is told, and that an agent that
@@ -1608,13 +1630,20 @@ mod tests {
         // No flags: a dry run, even beside a runner
         {
             let _runner = super::super::session::runner_shared(&root).unwrap();
-            run(opt_in(vec![], false, None), &root, server.clone(), None)
-                .await
-                .unwrap();
+            run(
+                opt_in(vec![], false, None),
+                &root,
+                server.clone(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             run(
                 opt_in(vec![no_id, yes_id], false, None),
                 &root,
                 server.clone(),
+                None,
                 None,
             )
             .await
@@ -1626,6 +1655,7 @@ mod tests {
                 &root,
                 server.clone(),
                 None,
+                None,
             )
             .await
             .unwrap_err()
@@ -1633,33 +1663,57 @@ mod tests {
             assert!(e.contains("stop the runner"), "{e}");
         }
         // Every agent that said yes: never without the count
-        let e = run(opt_in(vec![], true, None), &root, server.clone(), None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let e = run(
+            opt_in(vec![], true, None),
+            &root,
+            server.clone(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("--expect"), "{e}");
-        let e = run(opt_in(vec![], true, Some(2)), &root, server.clone(), None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let e = run(
+            opt_in(vec![], true, Some(2)),
+            &root,
+            server.clone(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("1 agent(s) would be opted in"), "{e}");
         untouched();
         // Named, against its answer: refused, nothing asked, no override
         for id in [no_id, reopened] {
-            let e = run(opt_in(vec![id], true, None), &root, server.clone(), None)
-                .await
-                .unwrap_err()
-                .to_string();
+            let e = run(
+                opt_in(vec![id], true, None),
+                &root,
+                server.clone(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
             assert!(e.contains("1 not opted in"), "{e}");
         }
         untouched();
         // With the count: it acts, on the one agent whose yes is in force
         // (the server here answers nothing usable, so the opt-in stops at
         // its first question; what matters is whom it asked about)
-        let e = run(opt_in(vec![], true, Some(1)), &root, server.clone(), None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let e = run(
+            opt_in(vec![], true, Some(1)),
+            &root,
+            server.clone(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("1 agent(s) failed, 0 not opted in"), "{e}");
         assert!(!seen.lock().unwrap().is_empty(), "it asked Agora");
         assert!(![no_id, reopened].into_iter().any(marked));
@@ -1702,24 +1756,30 @@ mod tests {
             if let Command::SealedEnroll { as_runner, .. } = &mut dry {
                 *as_runner = true;
             }
-            run(dry, &root, server.clone(), None).await.unwrap();
+            run(dry, &root, server.clone(), None, None).await.unwrap();
             assert!(seen.lock().unwrap().is_empty());
         }
         {
             let _runner = super::super::session::runner_shared(&root).unwrap();
-            let e = run(command(vec![], Some(1)), &root, server.clone(), None)
+            let e = run(command(vec![], Some(1)), &root, server.clone(), None, None)
                 .await
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("stop the runner"), "{e}");
         }
-        let e = run(command(vec![no_id], None), &root, server.clone(), None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let e = run(
+            command(vec![no_id], None),
+            &root,
+            server.clone(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("1 not opted in"), "{e}");
         assert!(seen.lock().unwrap().is_empty(), "nothing asked of a no");
-        let e = run(command(vec![], Some(1)), &root, server.clone(), None)
+        let e = run(command(vec![], Some(1)), &root, server.clone(), None, None)
             .await
             .unwrap_err()
             .to_string();
@@ -1756,6 +1816,7 @@ mod tests {
             },
             &root,
             server,
+            None,
             None,
         )
         .await

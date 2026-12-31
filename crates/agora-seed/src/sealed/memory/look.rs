@@ -24,13 +24,16 @@ use agora_agentkit::reactor::seed::memory::short_head;
 pub enum Kind {
     /// `state.json`.
     Current,
-    /// A whole state kept beside: an archive, a rescued one, a cut save.
-    Copy,
+    /// A whole state kept beside: an archive, a rescued one, a cut save. Of a
+    /// version or of none ([`super::plain::States`]).
+    State,
     /// A notice the agent was shown, or that another replaced: it can quote
     /// what changed in its memory.
     OldNotice,
     /// The `memory` tool's search index, built again when it is needed.
     Index,
+    /// What an erase moved to `sealed/erase/`, and nothing took from there.
+    Aside,
     /// Anything else.
     Other,
 }
@@ -41,10 +44,11 @@ impl Kind {
         let inside = name.strip_prefix("sealed/");
         match inside {
             None if name == "state.json" => Self::Current,
-            None if name.starts_with("state.") || name.starts_with("unsaved.") => Self::Copy,
+            None if name.starts_with("state.") || name.starts_with("unsaved.") => Self::State,
             None if name == crate::sealed::history_index::UNSEALED_INDEX_FILE => Self::Index,
             Some(n) if n == crate::sealed::history_index::HISTORY_INDEX_FILE => Self::Index,
             Some(n) if n.starts_with("notice.") && n != "notice.json" => Self::OldNotice,
+            Some(n) if n.starts_with("erase/") && n.ends_with(".copy") => Self::Aside,
             _ => Self::Other,
         }
     }
@@ -106,6 +110,10 @@ pub struct Looked {
     pub versions: usize,
     pub files: usize,
     pub erased: usize,
+    /// Which version holds which state, of those that opened.
+    pub states: super::plain::States,
+    /// Versions that didn't open.
+    pub unopened: Vec<HeadRef>,
     /// What couldn't be looked into, and why: never with content.
     pub unread: Vec<(String, String)>,
 }
@@ -117,6 +125,17 @@ impl Looked {
             .iter()
             .filter_map(|f| match f.place {
                 Place::Version { head, .. } => Some(head),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The plain files that have the words, in the agent's directory.
+    pub fn files_with(&self, kinds: &[Kind]) -> Vec<&Path> {
+        self.found
+            .iter()
+            .filter_map(|f| match &f.place {
+                Place::File(path, kind) if kinds.contains(kind) => Some(&**path),
                 _ => None,
             })
             .collect()
@@ -259,9 +278,13 @@ pub(super) async fn everywhere(
         match state {
             Ok(state) => {
                 out.versions += 1;
+                out.states.add(super::plain::hashes(&state), *head);
                 out.add(place, |mut each| texts(&state, &mut each), words);
             }
-            Err(why) => out.unread.push((place.to_string(), why)),
+            Err(why) => {
+                out.unopened.push(*head);
+                out.unread.push((place.to_string(), why));
+            }
         }
     }
     unfinished(agent, line, &heads, &mut opener, words, &mut out).await;
@@ -389,7 +412,7 @@ fn file(dir: &Path, relative: PathBuf, words: &Words, out: &mut Looked) {
             .any(|n| name.starts_with(n));
     let place = Place::File(relative, kind);
     let whole = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
-    if kind == Kind::Copy && whole.is_none() {
+    if kind == Kind::State && whole.is_none() {
         out.unread.push((
             place.to_string(),
             "it isn't whole, so only what can be read of it was looked into".into(),

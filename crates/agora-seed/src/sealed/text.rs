@@ -621,6 +621,7 @@ mod tests {
                     "STOPPED",
                     "CURRENT",
                     "RECORDS_TOLD",
+                    "SETTLED",
                 ],
             ),
             (
@@ -728,6 +729,7 @@ mod tests {
                     "BACK_SET_ASIDE",
                     "BACK_SET_ASIDE_CHECKED",
                     "KEY_NOT_KNOWN",
+                    "KEY_NOT_LISTED",
                     "NOT_SIGNED",
                     "PASSKEY_NOT_GOOD",
                     "NO_SITE",
@@ -741,7 +743,8 @@ mod tests {
                     "THIS_ERASED",
                     "THIS_UNOPENED",
                 ],
-                &[],
+                // The operator's
+                &["KEYS_NOT_LISTED"],
             ),
             (
                 "sealed/lost.rs",

@@ -32,6 +32,7 @@ async fn enroll(root: &std::path::Path, dry_run: bool) -> anyhow::Result<()> {
         root,
         url::Url::parse("http://127.0.0.1:9").unwrap(),
         None,
+        None,
     )
     .await
 }
@@ -417,6 +418,7 @@ async fn a_start_never_begins_a_roster_over_chained_agents() {
         &root,
         url::Url::parse("http://127.0.0.1:9").unwrap(),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -574,6 +576,7 @@ async fn an_agent_uploading_under_the_old_build_upgrades_by_the_documented_steps
         begin,
         &root,
         url::Url::parse("http://127.0.0.1:9").unwrap(),
+        None,
         None,
     )
     .await

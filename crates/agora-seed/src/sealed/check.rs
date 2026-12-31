@@ -394,6 +394,30 @@ pub async fn local_entries(seal: &AgentSeal) -> Result<Vec<SignedStateEntry>, St
     Ok(items.into_iter().map(|i| i.entry).collect())
 }
 
+/// [`local_entries`], and those another machine wrote that agentkit kept here
+/// from Agora's line (`sealed/from_agora.json`, `AgentSeal::rebase_onto`).
+pub async fn known_entries(seal: &AgentSeal) -> Result<Vec<SignedStateEntry>, String> {
+    #[derive(serde::Deserialize)]
+    struct Kept {
+        entries: Vec<SignedStateEntry>,
+    }
+    let mut out = local_entries(seal).await?;
+    let path = seal.dir().join("from_agora.json");
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let kept: Kept = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("{} doesn't parse ({:?})", path.display(), e.classify()))?;
+            let have: std::collections::HashSet<Sha256Hex> =
+                out.iter().map(|e| e.entry_hash()).collect();
+            let more = kept.entries.into_iter();
+            out.extend(more.filter(|e| !have.contains(&e.entry_hash())));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    Ok(out)
+}
+
 /// `1234567` as `1,234,567`: agentkit's one copy.
 use agora_agentkit::limits::grouped as thousands;
 
@@ -1493,6 +1517,9 @@ pub struct Found {
     pub unopenable: Option<Unopenable>,
     /// An erase cut short ([`Unfinished`]); only a full check looks.
     pub unfinished: Option<Unfinished>,
+    /// An erase on the line that nobody saw to here: another machine's
+    /// ([`super::memory::erase::has_unsettled`]); only a full check looks.
+    pub unsettled: bool,
 }
 
 /// [`check_with`], given the roster's last full verification of the agent
@@ -1955,11 +1982,12 @@ async fn check_chain(
         if upload == Upload::Never {
             found.vouch = vouch_of(&seal, &line, found.unopenable).await;
         }
-        let unfinished = unfinished(&seal, &line, keys).await;
+        let unfinished = unfinished(&seal, &line, keys, &super::acts::Signers::of(server)).await;
         let mut summary = LineSummary::of(&line);
         // Read as erased, so counted as that
         summary.erased += unfinished.owed;
         found.unfinished = (unfinished != Unfinished::default()).then_some(unfinished);
+        found.unsettled = super::memory::erase::has_unsettled(&seal, &line);
         (line, entries, fetched, summary)
     };
 
@@ -2422,7 +2450,12 @@ impl Unfinished {
 /// What is [`Unfinished`] of the erases in `line`. Reads only names and
 /// entries, and nothing more than the set-aside ones where no version was
 /// ever erased.
-async fn unfinished(seal: &AgentSeal, line: &[SignedStateEntry], keys: &KeyStore) -> Unfinished {
+async fn unfinished(
+    seal: &AgentSeal,
+    line: &[SignedStateEntry],
+    keys: &KeyStore,
+    signers: &super::acts::Signers,
+) -> Unfinished {
     let mut unread = false;
     let left = Versions::of(line)
         .erased_blobs()
@@ -2447,7 +2480,7 @@ async fn unfinished(seal: &AgentSeal, line: &[SignedStateEntry], keys: &KeyStore
             }
         },
     };
-    let to_fetch = to_fetch(seal, line, keys).await;
+    let to_fetch = to_fetch(seal, line, keys, signers).await;
     Unfinished {
         owed,
         left,
@@ -2457,7 +2490,12 @@ async fn unfinished(seal: &AgentSeal, line: &[SignedStateEntry], keys: &KeyStore
 }
 
 /// [`Unfinished::to_fetch`]. Asked only of a line with a mark on it.
-async fn to_fetch(seal: &AgentSeal, line: &[SignedStateEntry], keys: &KeyStore) -> usize {
+async fn to_fetch(
+    seal: &AgentSeal,
+    line: &[SignedStateEntry],
+    keys: &KeyStore,
+    signers: &super::acts::Signers,
+) -> usize {
     let id = seal.agent_id();
     if !line.iter().any(|e| super::acts::is_mark(e.entry.kind)) {
         return 0;
@@ -2465,10 +2503,10 @@ async fn to_fetch(seal: &AgentSeal, line: &[SignedStateEntry], keys: &KeyStore) 
     let (Some(k), Ok(Some(trusted))) = (keys.seal_keys(id), keys.trusted(id)) else {
         return 0;
     };
-    // Whose acts they are doesn't matter to what is here
-    let site = super::acts::site_or_none(None);
-    let by = super::acts::signed_by_anyone(&site);
-    match seal.check_erase(&k, line, &trusted, by, &[], &[]).await {
+    match seal
+        .check_erase(&k, line, &trusted, signers.operator(), &[], &[])
+        .await
+    {
         Ok(check) => check.to_fetch.len(),
         Err(e) => {
             tracing::warn!(

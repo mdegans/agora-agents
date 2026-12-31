@@ -14,9 +14,8 @@
 //! A mark holds no state of its own: with one at the head, the agent's
 //! state is still that of the last entry that isn't one ([`stands`]).
 //!
-//! **What isn't shown.** The operator's signature is checked, but the runner
-//! has nowhere to read whose key it is, so no reason is
-//! [`OperatorReason::Checked`] yet ([`reason`]).
+//! **Whose act it is** is known only where the runner's configuration lists the
+//! operator's keys ([`Signers`]).
 
 use std::collections::HashMap;
 
@@ -24,6 +23,7 @@ use agora_agentkit::client::ActWaits;
 use agora_agentkit::crypto::VerifyingKey;
 use agora_agentkit::enums::StateEntryKind;
 use agora_agentkit::govlog::Sha256Hex;
+use agora_agentkit::operator_signer::OperatorPublicKey;
 use agora_agentkit::reactor::seed::memory::OperatorReason;
 use agora_agentkit::state::SignedStateEntry;
 use agora_agentkit::state::acts::{ActError, PasskeySite, SealedStateAct};
@@ -245,7 +245,7 @@ pub async fn write_owed(
         false => None,
     };
     let agora = agora.as_ref().map(|a| &**a as &dyn EraseApi);
-    let site = site_or_none(api.passkey_site());
+    let signers = Signers::of(api);
     let mut but: Vec<Sha256Hex> = Vec::new();
     let mut why = None;
     if let Some(agora) = agora
@@ -258,7 +258,7 @@ pub async fn write_owed(
     }
     super::crash::point("owed:sent")?;
     let local = &mut agora_agentkit::reactor::FsStorage::new(state_dir);
-    let operator = signed_by_anyone(&site);
+    let operator = signers.operator();
     // Prepared by a run of this that was cut short; the commands have their own
     if cut {
         anyhow::ensure!(
@@ -285,7 +285,7 @@ pub async fn write_owed(
                 bring_here(&seal, &lock, &k, api, &ready.line, &ready.aside).await?;
             }
             let what = Erase::Owed { but: &but };
-            seal.prepare_erase(&lock, &k, &ready, &[], what, &site)
+            seal.prepare_erase(&lock, &k, &ready, &[], what, signers.site())
                 .await?;
         }
         super::crash::point("owed:prepared")?;
@@ -444,8 +444,7 @@ pub enum BackAside {
 
 impl BackAside {
     /// Of `entries`, if one is a version brought back. Never
-    /// [`Self::Checked`] today, as no reason is ([`reason`]): when the runner
-    /// is told its operator's keys, the act is opened and checked here too.
+    /// [`Self::Checked`] today: the act isn't opened here.
     pub fn among<'a>(entries: impl IntoIterator<Item = &'a SignedStateEntry>) -> Option<Self> {
         entries
             .into_iter()
@@ -479,6 +478,9 @@ pub const BACK_SET_ASIDE_CHECKED: &str = " An earlier version of yours had been 
 
 /// The signature is good, and nothing here says whose key made it.
 pub const KEY_NOT_KNOWN: &str = "your runner doesn't know your operator's key";
+/// The signature is good, and the key isn't one the configuration lists.
+pub const KEY_NOT_LISTED: &str = "it was signed with a key that your runner doesn't have as your \
+     operator's";
 /// The signature isn't one over this act.
 pub const NOT_SIGNED: &str = "the signature with it doesn't match";
 /// A passkey's signature that isn't a good one for Agora's website.
@@ -507,20 +509,80 @@ pub const THIS_UNOPENED: &str = "this one couldn't be opened";
 
 /// `site`, or one no passkey signed for: with it a signature by a key still
 /// checks, and a passkey's never does.
-pub fn site_or_none(site: Option<PasskeySite>) -> PasskeySite {
+fn site_or_none(site: Option<PasskeySite>) -> PasskeySite {
     site.unwrap_or(PasskeySite {
         rp_id: String::new(),
         origins: Vec::new(),
     })
 }
 
-/// Whose acts count here: any that is signed. **The runner is told nowhere
-/// which keys its operator has** ([`reason`] has the same gap), so agentkit
-/// can't compare them: an act by another key passes here, and is Agora's to
-/// refuse. When the runner's configuration names them, this is where they go.
-pub fn signed_by_anyone(site: &PasskeySite) -> Operator<'_> {
-    Operator { site, keys: None }
+/// The operator's public keys, every one it ever had, as the runner's
+/// configuration lists them (`[operator] public_keys`).
+pub type OperatorKeys = std::sync::Arc<[OperatorPublicKey]>;
+
+/// Whose acts count here. **With the keys configured**, only an act that one of
+/// them signed, whatever Agora says. Without, any that is signed: Agora alone
+/// then says whose key it was.
+#[derive(Debug, Clone)]
+pub struct Signers {
+    site: Option<PasskeySite>,
+    /// [`Self::site`], or one no passkey can have signed for.
+    at: PasskeySite,
+    keys: Option<OperatorKeys>,
 }
+
+impl Signers {
+    pub fn new(site: Option<PasskeySite>, keys: Option<OperatorKeys>) -> Self {
+        Self {
+            at: site_or_none(site.clone()),
+            site,
+            keys,
+        }
+    }
+
+    pub fn of(api: &dyn super::api::SealedApi) -> Self {
+        Self::new(api.passkey_site(), api.operator_keys())
+    }
+
+    /// Where a passkey must have signed.
+    pub fn site(&self) -> &PasskeySite {
+        &self.at
+    }
+
+    pub fn operator(&self) -> Operator<'_> {
+        Operator {
+            site: &self.at,
+            keys: self.keys.as_deref(),
+        }
+    }
+
+    /// Whether the configuration lists the operator's keys.
+    pub fn are_known(&self) -> bool {
+        self.keys.is_some()
+    }
+
+    /// Refused before Agora is asked, or anything is written.
+    pub fn check(&self, act: &agora_agentkit::state::acts::SignedStateAct) -> anyhow::Result<()> {
+        let key = act
+            .verify(&self.at)
+            .context("the signature that came back isn't one of this act: nothing was changed")?;
+        anyhow::ensure!(
+            self.keys.as_ref().is_none_or(|keys| keys.contains(key)),
+            "the key that signed ({}) isn't one that the runner's configuration lists as yours \
+             (`[operator] public_keys`), so this machine takes nothing from it, whatever Agora \
+             says. If it is yours, add it there (`agora-operator public-keys` prints the lines) \
+             and run this again. If it isn't, somebody else's key is in the configuration of \
+             `agora-operator`. Nothing was changed",
+            key.to_hex()
+        );
+        Ok(())
+    }
+}
+
+/// What a command says where [`Signers::are_known`] is false.
+pub const KEYS_NOT_LISTED: &str = "No configuration here lists your keys (`[operator] \
+     public_keys` in the runner's, given with `--config`; `agora-operator public-keys` prints the \
+     lines), so only Agora checks that the key that signs is yours.";
 
 /// Why an act is not this entry's, or not one, in the agent's words.
 fn unread(e: &ActError) -> &'static str {
@@ -537,16 +599,11 @@ fn unread(e: &ActError) -> &'static str {
 }
 
 /// What the agent is told of an act that opened: its reason, and how far
-/// the runner could check whose it is. `site`: where a passkey must have
-/// signed ([`SealedApi::passkey_site`](super::api::SealedApi::passkey_site)).
-///
-/// Never [`OperatorReason::Checked`] today: the signature shows that the key
-/// beside it signed, not whose key that is, and the runner is told nowhere
-/// what its operator's key is. When it is, this is where it is compared.
-pub fn reason(
-    act: &Result<SealedStateAct, ActError>,
-    site: Option<&PasskeySite>,
-) -> OperatorReason {
+/// the runner could check whose it is. `signers`: where a passkey must have
+/// signed, and the operator's keys where the configuration lists them:
+/// [`OperatorReason::Checked`] only then. Without them the signature shows that
+/// the key beside it signed, not whose that is.
+pub fn reason(act: &Result<SealedStateAct, ActError>, signers: &Signers) -> OperatorReason {
     let act = match act {
         Ok(act) => act,
         Err(e) => {
@@ -555,9 +612,15 @@ pub fn reason(
             };
         }
     };
-    let why = match act.signed().verify(&site_or_none(site.cloned())) {
-        Ok(_) => KEY_NOT_KNOWN,
-        Err(ActError::Passkey(_)) if site.is_none() => NO_SITE,
+    let why = match act.signed().verify(&signers.at) {
+        Ok(key) => match &signers.keys {
+            Some(keys) if keys.contains(key) => {
+                return OperatorReason::Checked(act.reason().clone());
+            }
+            Some(_) => KEY_NOT_LISTED,
+            None => KEY_NOT_KNOWN,
+        },
+        Err(ActError::Passkey(_)) if signers.site.is_none() => NO_SITE,
         Err(ActError::Passkey(_)) => PASSKEY_NOT_GOOD,
         Err(_) => NOT_SIGNED,
     };
@@ -584,9 +647,14 @@ pub fn unopened(error: &str) -> OperatorReason {
 #[cfg(test)]
 pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
     use crate::sealed::text::{Text, To};
-    let unchecked = [KEY_NOT_KNOWN, NOT_SIGNED, PASSKEY_NOT_GOOD, NO_SITE].map(|why| {
-        format!("The record says by your operator, but that couldn't be checked: {why}.")
-    });
+    let unchecked = [
+        KEY_NOT_KNOWN,
+        KEY_NOT_LISTED,
+        NOT_SIGNED,
+        PASSKEY_NOT_GOOD,
+        NO_SITE,
+    ]
+    .map(|why| format!("The record says by your operator, but that couldn't be checked: {why}."));
     let refused = [
         ActError::Missing,
         ActError::AnotherAgent,

@@ -30,6 +30,7 @@ use crate::sealed::sizes::Sizes;
 use crate::sealed::{KeyStore, SealedEnrolment, TestDir, crash};
 
 mod erasing;
+mod seventh;
 
 /// What must go, in every form a leak could have.
 const NAME: &str = "Erika Mustermann";
@@ -340,6 +341,8 @@ impl Signs for Key {
 /// Types what it is told to, or something else, and keeps what it was shown.
 struct Typist {
     does: bool,
+    /// The files it has deleted, of those in no version.
+    deletes: Vec<&'static str>,
     shown: Mutex<String>,
 }
 
@@ -347,6 +350,7 @@ impl Typist {
     fn new(does: bool) -> Self {
         Self {
             does,
+            deletes: Vec::new(),
             shown: Mutex::default(),
         }
     }
@@ -356,8 +360,11 @@ impl Hand for Typist {
     fn say(&self, text: &str) {
         self.shown.lock().unwrap().push_str(&format!("{text}\n"));
     }
-    fn types(&self, _: &str) -> anyhow::Result<bool> {
-        Ok(self.does)
+    fn types(&self, phrase: &str) -> anyhow::Result<bool> {
+        Ok(match phrase.strip_prefix("delete ") {
+            Some(file) => self.deletes.contains(&file),
+            None => self.does,
+        })
     }
 }
 
@@ -758,7 +765,7 @@ async fn an_answer_lost_in_a_restore_is_made_up_for() {
         }
         if erasing && start {
             let settled = f.at_start().await;
-            assert!(matches!(settled, erase::AtStart::Settled), "{settled:?}");
+            assert!(matches!(settled, erase::AtStart::Settled(_)), "{settled:?}");
             let line = f.line().await;
             assert_eq!(*f.agora.chain.lock().unwrap(), line, "{lost}");
             let back = line.len() == 8;
@@ -795,7 +802,8 @@ async fn where_nothing_was_done_nothing_is_said() {
     let (before, _) = f.starts(6, false).await;
     f.find(false).await.unwrap();
     assert_eq!(f.starts(6, false).await.0.len(), before.len() + 1);
-    told::shown(&f.dir).unwrap();
+    let text = told::line(&told::load(&f.dir).unwrap()).unwrap();
+    told::shown(&f.dir, &text).unwrap();
     assert_eq!(f.starts(6, false).await.0, before);
 }
 

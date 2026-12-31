@@ -528,6 +528,9 @@ struct RunConfig {
     /// `[alerts]`: mail the operator when something needs a human — see
     /// [`alerts`]. Absent means no alerts.
     alerts: Option<alerts::AlertsConfig>,
+    /// `[operator]`: whose signature counts on an erase or a restore. Absent:
+    /// Agora alone says whose key signed.
+    operator: Option<OperatorSpec>,
     /// `[display]` (and `[display.profiles.*]`): what agents are shown
     /// others' text with, and so the web tools' domain lists — see
     /// [`display`]. Absent means agentkit's default: every off-site link
@@ -542,6 +545,41 @@ struct RunConfig {
         BTreeMap<agora_agentkit::names::AgentName, agora_agentkit::display::DisplaySelection>,
     #[serde(rename = "reactor")]
     reactors: Vec<ReactorSpec>,
+}
+
+/// `[operator]`: the operator the runner runs for.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperatorSpec {
+    /// Every public key the operator signs with, or ever signed with, in hex:
+    /// `agora-operator public-keys` prints them. **Keep the old ones:** what
+    /// one signed stands. Only acts that one of these signed count here
+    /// ([`sealed::acts::Signers`]).
+    public_keys: PublicKeys,
+}
+
+struct PublicKeys(sealed::acts::OperatorKeys);
+
+impl<'de> Deserialize<'de> for PublicKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let keys = Vec::<String>::deserialize(d)?;
+        if keys.is_empty() {
+            return Err(D::Error::custom(
+                "no key: with none, nothing you sign would count. Leave `[operator]` out, or list \
+                 them (`agora-operator public-keys` prints them)",
+            ));
+        }
+        let keys = keys.iter().map(|k| {
+            let raw = hex::decode(k.trim()).map_err(|e| e.to_string());
+            let key = raw.and_then(|raw| {
+                agora_agentkit::operator_signer::OperatorPublicKey::from_raw(&raw)
+                    .map_err(|e| e.to_string())
+            });
+            key.map_err(|e| D::Error::custom(format!("{k:?} isn't an operator's public key: {e}")))
+        });
+        Ok(Self(keys.collect::<Result<Vec<_>, _>>()?.into()))
+    }
 }
 
 /// Optional overrides for [`SeedConfig`], shared by all reactors.
@@ -2965,6 +3003,7 @@ async fn sealed_start_check(
             (hash, *sizes),
             scan.vouched.get(id),
             stop_lines.remove(id),
+            false,
             &mut run,
             &mut found,
             skipped,
@@ -3096,7 +3135,7 @@ impl StartFound {
         }
         for (id, name, records) in &self.blocked {
             let mut alert = alerts::Alert::new(
-                alerts::AlertKind::SealedStateEraseStopped,
+                alerts::AlertKind::SealedStateEraseLook,
                 format!(
                     "{name}: what was erased of its history is still on this machine: {} \
                      record(s) don't verify",
@@ -3215,6 +3254,7 @@ async fn check_agent(
     (hash, sizes): (&agora_agentkit::govlog::Sha256Hex, sealed::sizes::Sizes),
     vouched: Option<&sealed::roster::Vouch>,
     stop_line: Option<(String, bool)>,
+    held: bool,
     run: &mut SealedRun,
     found: &mut StartFound,
     skipped: &mut Vec<Skipped>,
@@ -3237,7 +3277,7 @@ async fn check_agent(
     // An erase cut short is settled first. One that can't be keeps the agent
     // out: while it is there nothing the agent saved would be sealed
     let settle = async |evidence| {
-        sealed::memory::erase::at_start(ctx.state_dir, ctx.keys, ctx.api, id, evidence).await
+        sealed::memory::erase::at_start(ctx.state_dir, ctx.keys, ctx.api, id, evidence, held).await
     };
     let command =
         sealed::memory::under_way(&agora_agentkit::state::storage::AgentSeal::new(&dir, id))
@@ -3259,28 +3299,52 @@ async fn check_agent(
             )
             .agent(&name, id)
             .detail("why", &why)
-            .detail(
-                "finish",
-                format!("agora-seed {command} --agent {id} (with the runner stopped)"),
-            ),
+            .detail("finish", format!("agora-seed {command} --agent {id}")),
         );
         false
     };
     let gave_up = |why: String| {
         ctx.alerts.notify(
             alerts::Alert::new(
-                alerts::AlertKind::SealedStateEraseStopped,
+                alerts::AlertKind::SealedStateEraseLook,
                 format!("{name}: an erase or a restore that was begun is given up"),
             )
             .agent(&name, id)
             .detail("what became of it", why),
         );
     };
+    let tell = |notes: Vec<String>| {
+        for note in notes {
+            ctx.alerts.notify(
+                alerts::Alert::new(
+                    alerts::AlertKind::SealedStateEraseLook,
+                    format!("{name}: something of an erase or a restore of yours to know"),
+                )
+                .agent(&name, id)
+                .detail("what", note),
+            );
+        }
+    };
+    let at_work = || {
+        tracing::warn!(
+            event_type = "agent_busy",
+            agent_id = %id,
+            agent = %name,
+            "an operator's command is at work on the agent; left for this run, still due"
+        );
+        false
+    };
+    let seal = agora_agentkit::state::storage::AgentSeal::new(&dir, id);
     let mut blocked = Vec::new();
     match settle(false).await {
         sealed::memory::erase::AtStart::Unfinished(why) => return unfinished(why, skipped),
         sealed::memory::erase::AtStart::Dropped(why) => gave_up(why),
-        sealed::memory::erase::AtStart::Blocked { records, .. } => blocked = records,
+        sealed::memory::erase::AtStart::Blocked { records, notes, .. } => {
+            blocked = records;
+            tell(notes);
+        }
+        sealed::memory::erase::AtStart::Settled(notes) => tell(notes),
+        sealed::memory::erase::AtStart::Busy => return at_work(),
         _ => {}
     }
     let (mut outcome, mut checked) = check(hash, sizes).await;
@@ -3292,7 +3356,8 @@ async fn check_agent(
             hold: Some(sealed::check::Hold::Fork),
             ..
         }
-    ) || checked.unfinished.is_some_and(|u| u.left + u.to_fetch > 0);
+    ) || checked.unfinished.is_some_and(|u| u.left + u.to_fetch > 0)
+        || checked.unsettled;
     let mut not_ordered = None;
     if evidence {
         match settle(true).await {
@@ -3300,13 +3365,20 @@ async fn check_agent(
             sealed::memory::erase::AtStart::NotOrdered(why) => not_ordered = Some(why),
             // Only what was begun is given up, and that was settled above
             sealed::memory::erase::AtStart::Dropped(why) => gave_up(why),
-            sealed::memory::erase::AtStart::Blocked { records, changed } => {
+            sealed::memory::erase::AtStart::Busy => return at_work(),
+            sealed::memory::erase::AtStart::Blocked {
+                records,
+                changed,
+                notes,
+            } => {
+                tell(notes);
                 if changed {
                     (outcome, checked) = check(hash, sizes).await;
                 }
                 blocked.extend(records);
             }
-            sealed::memory::erase::AtStart::Settled => {
+            sealed::memory::erase::AtStart::Settled(notes) => {
+                tell(notes);
                 (outcome, checked) = check(hash, sizes).await;
             }
             sealed::memory::erase::AtStart::Unfinished(why) => return unfinished(why, skipped),
@@ -3333,7 +3405,7 @@ async fn check_agent(
     }
     found.vouches.extend(checked.vouch.map(|v| (id, v)));
     // The check logged the record: `sealed_state_record_unread`
-    if checked.unfinished.is_some_and(|u| !u.found()) {
+    if checked.unfinished.is_some_and(|u| u.unread && !u.found()) {
         found.unread.push((id, name.clone()));
     }
     blocked.sort_by_key(|r| (r.seq, r.entry_hash.to_hex()));
@@ -3381,6 +3453,16 @@ async fn check_agent(
             ));
             run.server_faults.push((id, name, kind, detail));
             false
+        }
+        // Read while an operator's command was writing: nothing to hold
+        // against the agent
+        sealed::check::Outcome::Refuse { .. }
+            if !held
+                && sealed::memory::left_something(&seal).await
+                && sealed::session::agent_lock(ctx.state_dir, id)
+                    .is_err_and(|e| e.is::<sealed::session::Busy>()) =>
+        {
+            at_work()
         }
         sealed::check::Outcome::Refuse { reason, detail } => {
             let reason = sealed::check::rejudged(&dir, reason);
@@ -3484,7 +3566,11 @@ async fn check_agent(
                     alert = alert.detail(
                         "erase",
                         format!(
-                            "{why}. A rebase would go on with that erase: find out who made it first"
+                            "{why}. The agent runs and saves, and its uploads wait. If it was you, \
+                             with a key that the runner's configuration doesn't list (`[operator] \
+                             public_keys`), add that key (`agora-operator public-keys` prints it), \
+                             and the next start does the erase here too. Otherwise find out who \
+                             made it first: a rebase would go on with it"
                         ),
                     );
                 }
@@ -3642,10 +3728,22 @@ where
                     }
                 };
                 let now = sealed::session::Seen::of(&reload.check.state_dir.join(id.to_string()));
-                let state = if seen.get(&id) == Some(&now) {
+                // Also where an operator's command was cut since: its session
+                // would save nothing sealed
+                let seal = agora_agentkit::state::storage::AgentSeal::new(
+                    &reload.check.state_dir.join(id.to_string()),
+                    id,
+                );
+                let state = if seen.get(&id) == Some(&now)
+                    && !sealed::memory::left_something(&seal).await
+                {
                     state
                 } else {
-                    match reload_one(id, state, reactor, reload, sealed_run, bases, skipped).await {
+                    match reload_one(
+                        id, state, reactor, reload, sealed_run, bases, skipped, false,
+                    )
+                    .await
+                    {
                         Some(state) => {
                             claimed.reloaded += 1;
                             state
@@ -3723,7 +3821,10 @@ fn due_after(
 /// - it was chained when loaded and its chain marker is gone now: refused
 ///   as a missing head, never run unchained.
 ///
-/// Its seat, hold and base are replaced with the new ones.
+/// Its seat, hold and base are replaced with the new ones. `again`: its check
+/// changed the state (an operator's restore, finished), so it is read once
+/// more.
+#[allow(clippy::too_many_arguments)]
 async fn reload_one<S: Storage>(
     id: AgentId,
     routed: SeedState,
@@ -3732,6 +3833,7 @@ async fn reload_one<S: Storage>(
     sealed_run: &mut SealedRun,
     bases: &mut BTreeMap<AgentId, S::Version>,
     skipped: &mut Vec<Skipped>,
+    again: bool,
 ) -> Option<SeedState> {
     let ctx = &reload.check;
     let dir = ctx.state_dir.join(id.to_string());
@@ -3740,6 +3842,7 @@ async fn reload_one<S: Storage>(
     sealed_run.seats.remove(&id);
     sealed_run.drained.retain(|(a, _)| *a != id);
     sealed_run.held.retain(|a| *a != id);
+    let before = sealed::session::Seen::of(&dir);
     let agora_agentkit::reactor::Loaded { value, base } = match reload.storage.load_raw(id).await {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -3784,8 +3887,8 @@ async fn reload_one<S: Storage>(
         return None;
     }
     // The endpoint's offered ModelInfo, as routing set it (same id)
-    state.model = routed.model;
-    state.prompt.model = routed.prompt.model;
+    state.model = routed.model.clone();
+    state.prompt.model = routed.prompt.model.clone();
     let chained = sealed::is_enrolled(&dir);
     if !chained && reload.chained.contains(&id) {
         // Chained when loaded, its marker gone since: a loss, never a
@@ -3825,6 +3928,7 @@ async fn reload_one<S: Storage>(
             (&hash, sizes),
             None,
             stop,
+            true,
             sealed_run,
             &mut found,
             skipped,
@@ -3849,6 +3953,13 @@ async fn reload_one<S: Storage>(
                 untrusted_key_alert(&keys, ctx.alerts);
             }
             return None;
+        }
+        // The check finished a restore, which wrote the state: read that one
+        if sealed::session::Seen::of(&dir) != before && !again {
+            let reload = reload_one(
+                id, routed, reactor, reload, sealed_run, bases, skipped, true,
+            );
+            return Box::pin(reload).await;
         }
     }
     match base {
@@ -3941,7 +4052,11 @@ async fn run_sealed_command(
         Some(c) => c.resolve()?,
         None => None,
     };
-    sealed::cli::run(command, &data_dir, server_url, restore).await
+    let operator_keys = config
+        .as_ref()
+        .and_then(|c| c.operator.as_ref())
+        .map(|o| o.public_keys.0.clone());
+    sealed::cli::run(command, &data_dir, server_url, restore, operator_keys).await
 }
 
 #[tokio::main]
@@ -4087,6 +4202,7 @@ async fn run(held: &mut Held) -> Result<()> {
                 role_consent: None,
                 cadence_consent: None,
                 memory_restore: None,
+                operator: None,
                 sealed_state: None,
                 sleeping: Vec::new(),
                 wake: Vec::new(),
@@ -4410,7 +4526,9 @@ async fn run(held: &mut Held) -> Result<()> {
     );
     // Every per-agent sealed-state call of the run: nothing of an agent
     // that doesn't upload is sent or asked (`sealed::api::UploadGuard`)
-    let sealed_api = Arc::new(sealed::api::guarded(sealed_client, enrolment.clone()));
+    let operator_keys = config.operator.as_ref().map(|o| o.public_keys.0.clone());
+    let sealed_api =
+        Arc::new(sealed::api::guarded(sealed_client, enrolment.clone()).knowing(operator_keys));
     // The chain's marker moved to its post-0.158 name; a stop or an
     // uploading marker kept in the secrets tree stands for a lost local
     // copy; a half-written uploading marker is finished; the
@@ -4765,6 +4883,7 @@ async fn run(held: &mut Held) -> Result<()> {
             ),
             seed_config.phase_max_tokens,
         )?
+        .with_memory_api(sealed_api.clone())
         .with_alerts(held.alerts.clone())
         .with_role_offer(role_offer)
         .with_cadence_offer(cadence_offer)
@@ -5937,6 +6056,7 @@ mod tests {
             },
             &root,
             url::Url::parse("http://127.0.0.1:9").unwrap(),
+            None,
             None,
         )
         .await
@@ -7977,6 +8097,7 @@ mod agent_selection_tests {
             wake: Vec::new(),
             schedule: schedule::ScheduleConfig::default(),
             review_forks: consent::forks::ForksConfig::default(),
+            operator: None,
             alerts: None,
             display: Default::default(),
             agent_display: BTreeMap::new(),

@@ -1214,7 +1214,7 @@ impl Ctx<'_, '_, '_> {
                     .and_then(|a| a.as_ref().ok())
                     .map(|a| Box::new(a.signed().clone())),
                 reason: match &act {
-                    Ok(act) => super::acts::reason(act, self.opener.site().as_ref()),
+                    Ok(act) => super::acts::reason(act, &self.opener.signers()),
                     Err(unopened) => unopened.clone(),
                 },
             };
@@ -1308,7 +1308,7 @@ impl Ctx<'_, '_, '_> {
             memory: memory_of(entry.entry.kind, &value.state),
             why_back: value
                 .brought_back
-                .map(|act| super::acts::reason(&act, self.opener.site().as_ref())),
+                .map(|act| super::acts::reason(&act, &self.opener.signers())),
             same,
             stored_again: value.stored_again.map(|e| e.seq),
         };
