@@ -220,6 +220,7 @@ pub async fn accept(
         ),
         (None, None) => anyhow::bail!("--note is required: the agent reads it"),
         (_, Some(note)) => {
+            not_erased(&seal, id, &current)?;
             // What the agent will be shown beside the note: the last sealed
             // version against the state accepted. Local only, never logged
             let diff = match super::version::last_sealed(&seal, keys, api, id).await {
@@ -308,6 +309,45 @@ pub async fn accept(
     })
 }
 
+/// Refuse to seal a state that the operator erased: it would be the agent's
+/// newest version again, as if nothing had gone. Known by the hash recorded
+/// when each version was sealed here, so only for versions sealed here; one
+/// whose state a version not erased holds too is no such state.
+///
+/// Record by record: this is the command that frees a refused agent, and one
+/// that can't be read is no tombstone found. It is logged.
+fn not_erased(seal: &AgentSeal, id: AgentId, current: &serde_json::Value) -> anyhow::Result<()> {
+    use super::records::{LINE, Records};
+    let records = Records::numbered(seal, LINE);
+    records.log_unread(id, "telling whether the state accepted was erased");
+    let items = records.items;
+    let erased: std::collections::HashSet<_> = items
+        .iter()
+        .filter(|i| i.entry.entry.kind == StateEntryKind::Deleted)
+        .filter_map(|i| i.entry.entry.target)
+        .collect();
+    if erased.is_empty() {
+        return Ok(());
+    }
+    let here = agora_agentkit::state::storage::plaintext_hash(
+        &agora_agentkit::state::storage::as_reloaded(current)
+            .context("the agent's state won't serialize")?,
+    );
+    let (gone, kept): (Vec<_>, Vec<_>) = items
+        .iter()
+        .filter(|i| i.plaintext_sha256 == Some(here))
+        .partition(|i| erased.contains(&i.entry.entry_hash()));
+    if let (Some(version), true) = (gone.first(), kept.is_empty()) {
+        anyhow::bail!(
+            "agent {id}'s state here is the one of version {}, which was erased: accepting it \
+             would put what was erased back as its newest version. `agora-seed sealed-restore \
+             --agent {id}` puts its last sealed version back instead. The state here was not sealed",
+            version.entry.entry.seq
+        );
+    }
+    Ok(())
+}
+
 /// The roster step of an accept that was cut before it
 /// ([`super::roster::expect`] without its `replace`): done now, if the
 /// state here is the head's (the accept sealed it). `None`: no accept was
@@ -354,6 +394,12 @@ async fn finish_roster_step(
     Ok(Some(head.head))
 }
 
+/// Why a rebase that `rebase_onto` refused changed nothing: it writes every
+/// tombstone the line would lose again, or does nothing.
+pub const REBASE_FAILED: &str = "sealing the current state on top of what Agora holds, with every \
+     record of an erase that waits written again after it (where that can't be done, nothing in \
+     the history here is changed)";
+
 /// What `sealed-accept --rebase` did: hashes and counts only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rebased {
@@ -396,6 +442,19 @@ pub async fn rebase(
 /// The runner lock (`runner.lock`, exclusive) is the caller's:
 /// `sealed-accept` takes it before the start pass, held to its end.
 pub async fn rebase_locked(
+    state_dir: &Path,
+    keys: &KeyStore,
+    api: &dyn SealedApi,
+    id: AgentId,
+    note: &str,
+) -> anyhow::Result<Rebased> {
+    let seal = AgentSeal::new(&state_dir.join(id.to_string()), id);
+    rebase_in(state_dir, keys, api, id, note)
+        .await
+        .map_err(|e| super::records::with_remedy(&seal, e))
+}
+
+async fn rebase_in(
     state_dir: &Path,
     keys: &KeyStore,
     api: &dyn SealedApi,
@@ -457,9 +516,31 @@ pub async fn rebase_locked(
         );
         let lock = super::session::take(state_dir, id, true).await?;
         return finish_lost(
-            &seal, &lock, &k, &agent_dir, &dir, &intent, &current, &chain, note,
+            &seal,
+            &lock,
+            &k,
+            &agent_dir,
+            &dir,
+            &intent,
+            &current,
+            &chain,
+            note,
+            &super::acts::site_or_none(api.passkey_site()),
         )
         .await;
+    }
+    // A rebase cut after it fetched something of an erased version: deleted
+    // first, whatever is to resolve now
+    let mut cleaned = 0;
+    if !super::acts::fetched(&seal)?.is_empty() {
+        let lock = super::session::take(state_dir, id, true).await?;
+        cleaned = super::acts::drop_fetched(&seal, &lock, &chain)?;
+        tracing::warn!(
+            event_type = "sealed_state_erased_refetch_deleted",
+            agent_id = %id,
+            blobs = cleaned,
+            "what a rebase cut short had fetched of an erased version was deleted"
+        );
     }
     let local_head = seal.head().await?.map(|h| h.head);
     let outbox: Vec<_> = seal
@@ -478,10 +559,29 @@ pub async fn rebase_locked(
         .filter(|i| !hashes.contains(&i.entry.entry_hash()))
         .collect();
     let agora_lost = status == HeadStatus::LocalMissing || !lost.is_empty();
+    // A rebase cut before it wrote every tombstone again
+    // ([`super::check::Unfinished`]): done over, on the same line
+    // The line to the head here, not Agora's: that has no tombstone until it
+    // is uploaded
+    let fork = matches!(status, HeadStatus::ServerAhead | HeadStatus::Diverged);
+    let owed = match seal.head().await? {
+        Some(head) if !agora_lost && !fork => {
+            let line = super::version::verified_line(&seal, keys, api, id, &head).await?;
+            !seal.owed_tombstones(&line).await?.is_empty()
+        }
+        _ => false,
+    };
     anyhow::ensure!(
-        agora_lost || matches!(status, HeadStatus::ServerAhead | HeadStatus::Diverged),
+        agora_lost || owed || fork,
         "no fork to resolve and nothing lost on Agora: the local head stands {status:?} to \
-         Agora's"
+         Agora's{}",
+        match cleaned {
+            0 => String::new(),
+            n => format!(
+                ". An earlier rebase that was cut short is finished: {n} sealed file(s) of an \
+                 erased version that it had fetched were deleted"
+            ),
+        }
     );
     if agora_lost {
         // Never on a cold run: the start check must hold (or have refused)
@@ -528,25 +628,63 @@ pub async fn rebase_locked(
         let lock = super::session::take(state_dir, id, true).await?;
         let (dir, intent) = super::lost::begin(&seal, onto, &lost, note).await?;
         return finish_lost(
-            &seal, &lock, &k, &agent_dir, &dir, &intent, &current, &chain, note,
+            &seal,
+            &lock,
+            &k,
+            &agent_dir,
+            &dir,
+            &intent,
+            &current,
+            &chain,
+            note,
+            &super::acts::site_or_none(api.passkey_site()),
         )
         .await;
     }
     let lock = super::session::take(state_dir, id, true).await?;
+    let mut refused = None;
     if seal.is_refused().await? {
+        refused = Some(
+            std::fs::read_to_string(seal.dir().join("refused")).context("reading the refusal")?,
+        );
         seal.clear_refusal().await.context("clearing the refusal")?;
     }
     let server_head = chain
         .last()
         .context("Agora holds no chain: nothing to rebase onto")?;
     let set_aside = outbox.len();
-    let head = seal
-        .rebase_onto(&lock, &k, &server_head.entry, &current)
-        .await
-        .context("sealing the current state on top of Agora's head")?;
+    let back = super::acts::BackAside::among(seal.outbox().await?.iter().map(|i| &i.entry));
+    let site = super::acts::site_or_none(api.passkey_site());
+    let head = match super::acts::fetch_for_rebase(&seal, &lock, api, &signing, &chain).await {
+        Ok(()) => seal
+            .rebase_onto(&lock, &k, &chain, &current, &site)
+            .await
+            .map_err(anyhow::Error::new),
+        Err(e) => Err(e),
+    };
+    // Whatever came of it: what was fetched of an erased version goes again
+    let drop_fetched = || {
+        super::acts::drop_fetched(&seal, &lock, &chain)
+            .context("deleting what was fetched of an erased version")
+    };
+    let head = match head {
+        Ok(head) => head,
+        Err(e) => {
+            // It did nothing: nor does this command
+            if let Some(why) = refused {
+                seal.refuse(&why)
+                    .await
+                    .context("putting the refusal back")?;
+            }
+            drop_fetched()?;
+            return Err(e.context(REBASE_FAILED));
+        }
+    };
     super::enroll::record_sizes(&agent_dir, head, Utc::now(), &current);
-    Notice::joined(&agent_dir, note).context("writing the notice")?;
+    Notice::joined(&agent_dir, note, back).context("writing the notice")?;
     super::roster::replace_for(state_dir, id, Some(head)).await?;
+    super::crash::point("rebase:sealed")?;
+    drop_fetched()?;
     drop(lock);
     let onto = HeadRef {
         entry_hash: server_head.entry_hash(),
@@ -578,9 +716,10 @@ async fn finish_lost(
     current: &serde_json::Value,
     chain: &[agora_agentkit::state::SignedStateEntry],
     note: &str,
+    site: &agora_agentkit::state::acts::PasskeySite,
 ) -> anyhow::Result<Rebased> {
     let id = seal.agent_id();
-    let head = super::lost::finish(seal, lock, k, dir, intent, current, chain.last()).await?;
+    let head = super::lost::finish(seal, lock, k, dir, intent, current, chain, site).await?;
     if seal.is_refused().await? {
         seal.clear_refusal().await.context("clearing the refusal")?;
     }
@@ -593,8 +732,9 @@ async fn finish_lost(
         agent_dir,
         note,
         intent.onto.is_none(),
-        intent.items.len(),
+        super::lost::versions(intent),
         &super::lost::kept_text(intent),
+        super::acts::BackAside::among(intent.items.iter().map(|i| &i.entry)),
     )
     .context("writing the notice")?;
     tracing::warn!(
@@ -854,6 +994,7 @@ pub async fn keep_line(
                 .into_iter()
                 .filter(|i| !on_line.contains(&i.entry.entry_hash()))
                 .collect();
+            super::acts::refuse_losing(&aside, &line)?;
             let back: Vec<OutboxItem> = super::lost::displaced_items(&seal)?
                 .into_iter()
                 .filter(|i| on_line.contains(&i.entry.entry_hash()))
@@ -909,7 +1050,7 @@ pub async fn keep_line(
     Notice::fork_kept(
         &agent_dir,
         note,
-        intent.items.len(),
+        super::lost::versions(&intent),
         state_changed,
         &super::lost::kept_text(&intent),
         chain,
@@ -2306,7 +2447,7 @@ mod tests {
                 &kept.entry_hash,
             )
             .unwrap();
-            let (url, took) =
+            let (url, took, _) =
                 crate::sealed::rotate::tests::accepting(keys.signing(id).unwrap().verifying_key())
                     .await;
             crate::sealed::uploading::set(

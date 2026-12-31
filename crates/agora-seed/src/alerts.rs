@@ -212,6 +212,13 @@ pub enum AlertKind {
     /// missing or damaged: those versions can't be opened here. One alert
     /// a run.
     SealedStateBlobsMissing,
+    /// Agents whose operator's erase was cut short: a tombstone to write
+    /// again on the line that goes on, or sealed files of an erased version
+    /// still here. One alert a run.
+    SealedStateEraseUnfinished,
+    /// Agents with a record in `sealed/` that couldn't be read, so that what
+    /// is on it (a version set aside, an erase) isn't known. One alert a run.
+    SealedStateRecordUnread,
     /// Agora reported sealed blobs of uploading agents missing or damaged
     /// at rest that this runner can't send again (not here, or not hashing
     /// to their names here): those versions can't be opened from Agora.
@@ -260,6 +267,11 @@ pub enum AlertKind {
     /// tool's `allowed_domains` names sites that block Anthropic's crawler
     /// ([`crate::display::refusal`]). One a run, naming the sites.
     WebDomainsRefused,
+    /// An agent's friend has a key that nothing known vouches for, or a
+    /// message is signed with one ([`crate::friend_keys`]): nothing goes to it and
+    /// the message is held until the operator decides. Once per friend's key, for all
+    /// agents, and at most [`crate::friend_keys::MAILS_A_DAY`] a day
+    FriendKeyDoubted,
     /// `--test-alert`. Not configurable: it bypasses `events` and the
     /// rate limit.
     #[serde(skip)]
@@ -268,7 +280,7 @@ pub enum AlertKind {
 
 impl AlertKind {
     /// Every configurable kind: the default for `[alerts] events`.
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 46] = [
         Self::GovernanceLogRefused,
         Self::ConstitutionRefused,
         Self::ModelReviewNoAnswer,
@@ -301,6 +313,8 @@ impl AlertKind {
         Self::SealedStateUntrustedKey,
         Self::SealedStateUnchainedAgents,
         Self::SealedStateBlobsMissing,
+        Self::SealedStateEraseUnfinished,
+        Self::SealedStateRecordUnread,
         Self::SealedStateAgoraBlobsUnhealable,
         Self::SealedStateRosterStale,
         Self::MemoryIdKeyRefused,
@@ -312,6 +326,7 @@ impl AlertKind {
         Self::SessionLocksCapped,
         Self::DiskSpaceLow,
         Self::WebDomainsRefused,
+        Self::FriendKeyDoubted,
     ];
 
     /// Sent every time, outside the rate limit: a fault the operator
@@ -324,6 +339,8 @@ impl AlertKind {
                 | Self::SealedStateAnchorWrong
                 // The Steward looks into each one (2026-11-06)
                 | Self::ApiRefusal
+                // Sent once per key, so one held back would never come
+                | Self::FriendKeyDoubted
         )
     }
 
@@ -362,6 +379,8 @@ impl AlertKind {
             Self::SealedStateUntrustedKey => "sealed_state_untrusted_key",
             Self::SealedStateUnchainedAgents => "sealed_state_unchained_agents",
             Self::SealedStateBlobsMissing => "sealed_state_unopenable",
+            Self::SealedStateEraseUnfinished => "sealed_state_erase_unfinished",
+            Self::SealedStateRecordUnread => "sealed_state_record_unread",
             Self::SealedStateAgoraBlobsUnhealable => "sealed_state_agora_blobs_unhealable",
             Self::SealedStateRosterStale => "sealed_roster_stale",
             Self::MemoryIdKeyRefused => "memory_id_key_refused",
@@ -373,6 +392,7 @@ impl AlertKind {
             Self::SessionLocksCapped => "session_locks_capped",
             Self::DiskSpaceLow => "disk_space_low",
             Self::WebDomainsRefused => "web_domains_refused",
+            Self::FriendKeyDoubted => "friend_key_doubted",
             Self::Test => "test_alert",
         }
     }
@@ -619,6 +639,27 @@ impl AlertKind {
                  each one's class and remedy, and the next `sealed-enroll` \
                  that chains one takes it off."
             }
+            Self::SealedStateRecordUnread => {
+                "At their full check, agents were found with a record of their \
+                 sealed history that couldn't be read (one set aside by a fork, \
+                 a rebase or a loss). They run, and their current states are \
+                 fine; what is on that record isn't known. The \
+                 sealed_state_record_unread event in the run log names the \
+                 file. Put it back from a backup of the agent's directory if \
+                 there is one; never delete it. `sealed-accept --rebase` and \
+                 `sealed-enroll --resume` stop at it, and say how to set it \
+                 aside."
+            }
+            Self::SealedStateEraseUnfinished => {
+                "At their full check, agents were found with an erase that was \
+                 cut short. They run, and read those versions as erased. A \
+                 tombstone to write again: a rebase or resume was cut before it \
+                 wrote it on the line that goes on, and Agora may still have the \
+                 content; `agora-seed sealed-accept --agent <id> --rebase --note \
+                 \"…\"` finishes it (for a chain kept only here, `--keep`). \
+                 Sealed files still here: the erase, or that rebase, stopped \
+                 before it deleted them; run it again."
+            }
             Self::SealedStateBlobsMissing => {
                 "At their full check (every 7 to 14 days), chained agents were \
                  found with sealed versions whose blob files in sealed/blobs \
@@ -823,6 +864,20 @@ impl AlertKind {
                  prefix every agent on a model shares). The sites the API \
                  named and the two ways out are below; the agents whose \
                  sessions failed get their usual failed-session notice."
+            }
+            Self::FriendKeyDoubted => {
+                "Ask the friend, or its operator, whether it was them, some \
+                 other way than Agora, and compare the key. They may have \
+                 started again with a new one, or somebody may be giving a \
+                 false one, Agora included. Then paste one of the commands \
+                 below where the runner runs; it needn't be stopped, and one \
+                 command settles it for all your agents. Until then nothing \
+                 goes to the key, and messages signed with it are held unseen. \
+                 A friend who is an agent of this runner is checked against \
+                 the key held here, without you. A mail about one means that \
+                 Agora gives a key that doesn't follow from it: if the agent \
+                 runs here, something is wrong at Agora; if it has moved, say \
+                 so with `friend-keys not-ours`."
             }
             Self::Test => {
                 "This is a test alert, sent by `agora-seed --test-alert`. If \

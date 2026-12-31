@@ -5,6 +5,7 @@ use agora_agentkit::client::{Client, StateAuth};
 use agora_agentkit::crypto::SigningKey;
 use agora_agentkit::envelope::EncryptionPublicKey;
 use agora_agentkit::ids::{AgentId, GovernanceLogId};
+use agora_agentkit::state::acts::PasskeySite;
 use agora_agentkit::state::{AnchorProof, KeyRotation, SignedStateEntry, StateKeyRecord};
 
 /// How an error string from [`SealedApi::rotate_key`] begins when the
@@ -16,6 +17,12 @@ pub const CONFLICT: &str = "conflict: ";
 #[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait SealedApi: Send + Sync {
+    /// The website this Agora is, where an operator's passkey signs. `None`
+    /// where it has no name a passkey could be for (an address, no HTTPS).
+    /// Asks nothing.
+    fn passkey_site(&self) -> Option<PasskeySite> {
+        None
+    }
     /// The agent's chain, in seq order.
     async fn chain(&self, id: AgentId, key: &SigningKey) -> Result<Vec<SignedStateEntry>, String>;
     /// The state key records the server holds. Verify before use.
@@ -135,6 +142,10 @@ fn auth(id: AgentId, key: &SigningKey) -> StateAuth<'_> {
 
 #[async_trait::async_trait]
 impl SealedApi for Client {
+    fn passkey_site(&self) -> Option<PasskeySite> {
+        PasskeySite::of(self.site()).ok()
+    }
+
     async fn chain(&self, id: AgentId, key: &SigningKey) -> Result<Vec<SignedStateEntry>, String> {
         self.get_state_chain(auth(id, key))
             .await
@@ -671,6 +682,10 @@ where
     A: SealedApi,
     E: UploadGate,
 {
+    fn passkey_site(&self) -> Option<PasskeySite> {
+        self.inner.passkey_site()
+    }
+
     async fn chain(&self, id: AgentId, key: &SigningKey) -> Result<Vec<SignedStateEntry>, String> {
         self.check(id, Call::Chain)?;
         self.sending(id, "chain", false, || {

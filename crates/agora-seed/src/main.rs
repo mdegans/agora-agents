@@ -59,6 +59,7 @@ mod consent;
 mod constitution;
 mod display;
 mod endpoint;
+mod friend_keys;
 mod govlog;
 mod interrupted;
 mod logging;
@@ -73,7 +74,9 @@ mod space;
 use agora_agentkit::display::ServerTool;
 use agora_agentkit::ids::{AgentId, ReactorId};
 use agora_agentkit::reactor::anthropic::{self, EndpointVariant};
-use agora_agentkit::reactor::seed::{FsKeyring, SeedAgent, SeedConfig, SeedContext, SeedState};
+use agora_agentkit::reactor::seed::{
+    FriendKeyUse, FsKeyring, SeedAgent, SeedConfig, SeedContext, SeedState,
+};
 use agora_agentkit::reactor::{FsStorage, Inference, Orchestrator, Reactor, Run, Stop, Storage};
 use misanthropic::model::{Model, ModelInfo};
 use misanthropic::prompt::message::CitationsConfig;
@@ -585,6 +588,12 @@ struct SeedKnobs {
     /// summary and a line saying why. Defaults to agentkit's 128k, the
     /// smallest window we target.
     context_window: Option<u64>,
+    /// Show an agent the messages signed with a key that isn't known to be its
+    /// friend's, marked as such, instead of holding them until you decide on the
+    /// key (`agora-seed friend-keys`). Off by default: a mark protects a language
+    /// model poorly from a persuasive forgery beside it. Only here, never through
+    /// Agora, whose servers such a forgery would come from.
+    show_messages_with_unknown_keys: Option<bool>,
 }
 
 /// Searches (or fetches) per request when the config doesn't say. Per
@@ -2996,6 +3005,10 @@ struct StartFound {
     /// Full verifications made, kept in the roster.
     vouches: Vec<(AgentId, sealed::roster::Vouch)>,
     unopenable: Vec<(AgentId, String, sealed::check::Unopenable)>,
+    /// Erases cut short, for one alert.
+    unfinished: Vec<(AgentId, String, sealed::check::Unfinished)>,
+    /// Records that couldn't be read, with no erase found unfinished.
+    unread: Vec<(AgentId, String)>,
     /// The agents held, with their hold and its alert, sent at
     /// [`StartFound::settle`].
     held: Vec<(AgentId, String, sealed::check::Hold, alerts::Alert)>,
@@ -3073,6 +3086,12 @@ impl StartFound {
                     tell(run, id, hold, done.sent());
                 }
             }
+        }
+        if let Some(alert) = sealed::check::unread_summary(&self.unread) {
+            ctx.alerts.notify(alert);
+        }
+        if let Some(alert) = sealed::check::unfinished_summary(&self.unfinished) {
+            ctx.alerts.notify(alert);
         }
         if let Some(alert) = sealed::check::unopenable_summary(&self.unopenable) {
             // Awaited, and each agent told what came of it
@@ -3206,6 +3225,22 @@ async fn check_agent(
         (outcome, checked) = check(&again, sizes).await;
     }
     found.vouches.extend(checked.vouch.map(|v| (id, v)));
+    // The check logged the record: `sealed_state_record_unread`
+    if checked.unfinished.is_some_and(|u| !u.found()) {
+        found.unread.push((id, name.clone()));
+    }
+    if let Some(u) = checked.unfinished.filter(|u| u.found()) {
+        tracing::error!(
+            event_type = "sealed_state_erase_unfinished",
+            agent = %name,
+            agent_id = %id,
+            owed = u.owed,
+            left = u.left,
+            unread = u.unread,
+            "an erase of the agent's saved history was cut short"
+        );
+        found.unfinished.push((id, name.clone(), u));
+    }
     if let Some(u) = checked.unopenable {
         tracing::warn!(
             event_type = "sealed_state_unopenable",
@@ -3214,6 +3249,7 @@ async fn check_agent(
             versions = u.versions,
             missing = u.missing,
             damaged = u.damaged,
+            reasons = u.reasons,
             "sealed versions whose copies here are missing or damaged"
         );
         found.unopenable.push((id, name.clone(), u));
@@ -4284,6 +4320,13 @@ async fn run(held: &mut Held) -> Result<()> {
         mut skipped,
         mut seen,
     } = loaded;
+    // Every agent loaded, those left out below too: a friend among them is checked against
+    // its key here
+    let own_agents = friend_keys::RunnersAgents::new(
+        &data_dir,
+        pool.iter()
+            .map(|(id, state)| (*id, state.soul.name.as_str())),
+    );
     // An agent mid-rotation (`secrets.next.json`) is left out, unrefused:
     // its keys and the server's may disagree until `rotate-keys` finishes
     mid_rotation(
@@ -4614,6 +4657,14 @@ async fn run(held: &mut Held) -> Result<()> {
             client: agora()?,
             keys: Arc::new(keyring.clone()),
             config: seed_config,
+            friend_keys: FriendKeyUse {
+                desk: Some(Arc::new(friend_keys::LedgerDesk::new(
+                    &data_dir,
+                    held.alerts.clone(),
+                ))),
+                own: Some(own_agents),
+                show_unknown: config.seed.show_messages_with_unknown_keys.unwrap_or(false),
+            },
         },
         consent,
     };
@@ -5917,6 +5968,7 @@ mod tests {
                 at: chrono::Utc::now(),
                 told: false,
                 alerted: true,
+                marks: Vec::new(),
             }],
         };
         file.save(&dir).unwrap();
@@ -7448,12 +7500,21 @@ mod session_lock_tests {
         assert!(busy, "the other process holds it");
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(
-            sealed::session::try_session(&state_dir, id)
+        // flock(1) forks to run `sleep`, and until that child has closed its
+        // copy (`-o`) it holds the lock too: killed in between, the lock is
+        // free a moment later
+        let mut free = false;
+        for _ in 0..200 {
+            if sealed::session::try_session(&state_dir, id)
                 .unwrap()
-                .is_some(),
-            "released with its process"
-        );
+                .is_some()
+            {
+                free = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(free, "released with its process");
     }
 
     /// An operator command and a session exclude each other, both ways.

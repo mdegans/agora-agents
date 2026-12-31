@@ -123,13 +123,20 @@ fn dropped(before: usize, now: usize) -> Option<u32> {
 /// `before` by its date. `predates_chain`: both were sealed by the
 /// enrolment that began the chain (`before` from an archive), so the change
 /// was made before the chain began, and the line says so rather than read
-/// as news.
+/// as news. `erased`: the operator erased some of its versions, so not all
+/// are kept.
 pub fn drop_lines(
     before: &Recorded,
     now: Sizes,
     predates_chain: bool,
+    erased: bool,
 ) -> Vec<(&'static str, u32, String)> {
     let date = before.state_at.format(super::text::DATE);
+    let kept = if erased {
+        "Your earlier versions are sealed and kept, but for those that were erased."
+    } else {
+        "Your earlier versions are sealed and kept."
+    };
     let mut out = Vec::new();
     for (what, b, n) in [
         ("memory", before.sizes.memory_chars, now.memory_chars),
@@ -140,12 +147,12 @@ pub fn drop_lines(
                 format!(
                     "Your {what} is {pct}% smaller than in your version saved on {date}, an \
                      older copy sealed into your history when your chain began; the change \
-                     predates your chain. Your earlier versions are sealed and kept."
+                     predates your chain. {kept}"
                 )
             } else {
                 format!(
                     "Your {what} is now {pct}% smaller than in your sealed version saved on \
-                     {date}. Your earlier versions are sealed and kept."
+                     {date}. {kept}"
                 )
             };
             out.push((what, pct, line));
@@ -169,9 +176,9 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
             soul_chars: 1_000,
         },
     };
-    [false, true]
+    [(false, false), (true, false), (false, true), (true, true)]
         .into_iter()
-        .flat_map(|predates_chain| {
+        .flat_map(|(predates_chain, erased)| {
             drop_lines(
                 &before,
                 Sizes {
@@ -179,6 +186,7 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
                     soul_chars: 100,
                 },
                 predates_chain,
+                erased,
             )
         })
         .map(|(_, _, line)| Text::new("sizes::drop_lines", To::Any, line))
@@ -224,14 +232,14 @@ mod tests {
             soul_chars: 400,
         };
         assert!(
-            drop_lines(&before, half, false).is_empty(),
+            drop_lines(&before, half, false, false).is_empty(),
             "exactly half is not more"
         );
         let shrunk = Sizes {
             memory_chars: 0,
             soul_chars: 100,
         };
-        let lines = drop_lines(&before, shrunk, false);
+        let lines = drop_lines(&before, shrunk, false, false);
         assert_eq!(
             lines.iter().map(|l| l.2.as_str()).collect::<Vec<_>>(),
             [
@@ -241,7 +249,7 @@ mod tests {
                  Your earlier versions are sealed and kept.",
             ]
         );
-        let lines = drop_lines(&before, shrunk, true);
+        let lines = drop_lines(&before, shrunk, true, false);
         assert_eq!(
             lines[0].2,
             "Your memory is 100% smaller than in your version saved on 2026-11-01, an older \

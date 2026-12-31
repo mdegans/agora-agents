@@ -8,6 +8,7 @@
 //! ([`Notice::line`]), and once that session saves it is renamed to
 //! `notice.shown.<utc>.json`, the `interrupted.rs` pattern. Never deleted.
 
+use super::acts::BackAside;
 use std::path::{Path, PathBuf};
 
 use agora_agentkit::state::storage::SEALED_DIR;
@@ -228,6 +229,10 @@ pub enum RestoredFrom {
     Local,
 }
 
+/// What Agora had lost where no version was among it: where one was erased,
+/// or stored again.
+pub const MARKS_LOST: &str = "marks about your versions, though none of the versions,";
+
 /// How a local restore names its source, closing the sentence: "...from
 /// your sealed version of {date}, {this}".
 pub const RESTORED_LOCALLY: &str = "read from your sealed history on your operator's machine";
@@ -341,6 +346,11 @@ pub struct Notice {
     /// --rebase`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub joined: bool,
+    /// With `joined` or `agora_lost`: a version brought back was among what
+    /// was set aside, and its record can't be written again
+    /// ([`super::acts::BackAside`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back_aside: Option<BackAside>,
     /// Not a refusal: the operator resumed stopped backups over a state
     /// that changed while they were stopped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -423,7 +433,14 @@ pub enum OperatorAct {
     /// A stop cleared. `uploading`: its uploads go on (else nothing of it
     /// is uploaded); `kept`: versions not uploaded when the stop began or
     /// saved while stopped, kept here and never sent.
-    Resumed { uploading: bool, kept: usize },
+    Resumed {
+        uploading: bool,
+        kept: usize,
+        /// A version brought back was among them
+        /// ([`super::acts::BackAside`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brought_back: Option<BackAside>,
+    },
     /// The pre-loss copy it chose to see added to its history; `sent`:
     /// uploaded with it.
     PriorAdded { sent: bool },
@@ -490,7 +507,9 @@ impl OperatorAct {
                 "On {date}, your operator cleared the stop on backing up your sealed history. \
                  It is not being backed up on Agora: your runner keeps it on your operator's machine, and checks your state against it."
             ),
-            Self::Resumed { kept, .. } => {
+            Self::Resumed {
+                kept, brought_back, ..
+            } => {
                 let mut line = format!(
                     "On {date}, your operator resumed backing up your sealed history on Agora."
                 );
@@ -506,6 +525,9 @@ impl OperatorAct {
                          was stopped stay on your operator's machine, off the main line of your sealed history, and were not backed up; backing up went on from your state as it was when your \
                          operator resumed it."
                     )),
+                }
+                if let Some(back) = brought_back {
+                    line.push_str(back.sentence());
                 }
                 line
             }
@@ -735,6 +757,7 @@ impl Notice {
         fresh: bool,
         versions: usize,
         kept: &str,
+        back_aside: Option<BackAside>,
     ) -> std::io::Result<()> {
         let carried = Self::set_aside(agent_dir)?;
         let mut n = Self::by_operator(note);
@@ -744,6 +767,7 @@ impl Notice {
             versions,
             kept: kept.to_string(),
         });
+        n.back_aside = back_aside;
         write(agent_dir, &n)
     }
 
@@ -772,11 +796,16 @@ impl Notice {
 
     /// Two histories joined by the operator, with its note. An earlier
     /// notice not yet shown is kept aside.
-    pub fn joined(agent_dir: &Path, note: &str) -> std::io::Result<()> {
+    pub fn joined(
+        agent_dir: &Path,
+        note: &str,
+        back_aside: Option<BackAside>,
+    ) -> std::io::Result<()> {
         let carried = Self::set_aside(agent_dir)?;
         let mut n = Self::by_operator(note);
         n.unsaved = carried;
         n.joined = true;
+        n.back_aside = back_aside;
         write(agent_dir, &n)
     }
 
@@ -884,6 +913,7 @@ impl Notice {
             reason,
             accepted: None,
             joined: false,
+            back_aside: None,
             resumed: false,
             restored: None,
             agora_lost: None,
@@ -903,7 +933,10 @@ impl Notice {
             return unsaved;
         }
         // A refusal not yet resolved says nothing: the agent doesn't run
-        let main = self.main_line()?;
+        let mut main = self.main_line()?;
+        if let Some(back) = self.back_aside {
+            main.push_str(back.sentence());
+        }
         Some(match unsaved {
             Some(u) => format!("{main}\n\n{u}"),
             None => main,
@@ -984,10 +1017,15 @@ impl Notice {
         if let Some(lost) = &self.agora_lost {
             let date = accepted.at.format(super::text::DATE);
             let n = lost.versions;
-            let versions = format!("{n} version{}", if n == 1 { "" } else { "s" });
+            // Marks alone are no versions
+            let (versions, the_versions) = match n {
+                0 => (MARKS_LOST.to_string(), MARKS_LOST.to_string()),
+                1 => ("1 version".to_string(), "the 1 version".to_string()),
+                n => (format!("{n} versions"), format!("the {n} versions")),
+            };
             return Some(if lost.fresh {
                 format!(
-                    "Your backup on Agora had lost the {versions} uploaded to it from your \
+                    "Your backup on Agora had lost {the_versions} uploaded to it from your \
                      operator's machine, and held none. On {date}, your operator started a new \
                      sealed history from your state on that machine; it records the break. Kept \
                      by your runner: {}. Your \
@@ -1007,7 +1045,11 @@ impl Notice {
         // The local fork route (`sealed-accept --keep`)
         if let Some(fork) = &self.fork_kept {
             let n = fork.versions;
-            let versions = format!("{n} version{}", if n == 1 { "" } else { "s" });
+            let versions = match n {
+                0 => "marks about your versions".to_string(),
+                1 => "1 version".to_string(),
+                n => format!("{n} versions"),
+            };
             let are = if n == 1 { "is" } else { "are" };
             let state = if fork.state_changed {
                 "Your state is now that line's latest version; the state you had is kept by your \
@@ -1127,6 +1169,79 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Where only marks were on the line set aside, no notice says that
+    /// versions were lost or kept.
+    #[test]
+    fn a_line_of_marks_alone_is_not_called_versions() {
+        let at = "2026-12-30T09:00:00Z".parse().unwrap();
+        let notice = |f: &dyn Fn(&mut Notice)| {
+            let mut n = Notice {
+                accepted: Some(Accepted {
+                    at,
+                    note: "n.".into(),
+                }),
+                ..Notice::fresh(Refusal::Mismatch)
+            };
+            f(&mut n);
+            n.line().unwrap()
+        };
+        let lost = |fresh| {
+            notice(&|n| {
+                n.agora_lost = Some(AgoraLost {
+                    fresh,
+                    versions: 0,
+                    kept: crate::sealed::lost::kept_words(0, None),
+                })
+            })
+        };
+        assert_eq!(
+            lost(false),
+            "Your backup on Agora had lost marks about your versions, though none of the versions, \
+             uploaded to it from your operator's machine. On 2026-12-30, your operator sealed your \
+             state on that machine on top of what your backup holds. Kept by your runner: the \
+             marks in it about your versions. Your operator's note: n."
+        );
+        assert!(!lost(true).contains("0 version"), "{}", lost(true));
+        let fork = notice(&|n| {
+            n.fork_kept = Some(ForkKept {
+                versions: 0,
+                state_changed: false,
+                kept: crate::sealed::lost::kept_words(0, None),
+                chain: ChainKept::Local,
+            })
+        });
+        assert!(
+            fork.contains(
+                " The marks about your versions that went the other way are kept by your runner: \
+                 the marks in it about your versions."
+            ),
+            "{fork}"
+        );
+        // And what is said of a version brought back, as far as it was checked
+        for (back, says, not) in [
+            (
+                BackAside::Unchecked,
+                "(the record says by your operator, but",
+                "back by your",
+            ),
+            (
+                BackAside::Checked,
+                " had been brought back by your operator. ",
+                "couldn't be",
+            ),
+        ] {
+            let said = notice(&|n| {
+                n.joined = true;
+                n.back_aside = Some(back);
+            });
+            assert!(said.contains(says) && !said.contains(not), "{said}");
+            assert!(
+                said.ends_with(" your state goes on as an ordinary version."),
+                "{said}"
+            );
+        }
+    }
 
     /// Beta round 2 of 2026-11-12 (critic): the opt-in's notice says what
     /// was uploaded, as the `memory` tool counts it, once the command's
@@ -1505,6 +1620,7 @@ pub(crate) mod tests {
                 act(OperatorAct::Resumed {
                     uploading: false,
                     kept: 0,
+                    brought_back: None,
                 }),
             ),
             (Kind::Never, act(OperatorAct::PriorAdded { sent: false })),
@@ -1524,6 +1640,7 @@ pub(crate) mod tests {
                 act(OperatorAct::Resumed {
                     uploading: true,
                     kept,
+                    brought_back: None,
                 }),
             ));
         }
@@ -1573,6 +1690,7 @@ pub(crate) mod tests {
                 act(OperatorAct::Resumed {
                     uploading: true,
                     kept,
+                    brought_back: None,
                 }),
             ));
         }
@@ -1594,7 +1712,7 @@ pub(crate) mod tests {
         }
         // Agora lost versions: sealed on top of what it holds, or anew
         for fresh in [false, true] {
-            for versions in [1, 3] {
+            for versions in [0, 1, 3] {
                 lines.push((
                     Kind::Uploaded,
                     by_operator(&|n: &mut Notice| {
@@ -1806,7 +1924,7 @@ pub(crate) mod tests {
 
         // Beside an operator's act the session seated but couldn't save
         let beside = root.join("beside");
-        Notice::joined(&beside, "Joined by hand.").unwrap();
+        Notice::joined(&beside, "Joined by hand.", None).unwrap();
         let joined = Notice::load(&beside).unwrap().unwrap().line().unwrap();
         Notice::unsaved(&beside, Unsaved { at, kept: true }).unwrap();
         let line = Notice::load(&beside).unwrap().unwrap().line().unwrap();

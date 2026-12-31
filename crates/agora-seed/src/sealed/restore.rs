@@ -158,8 +158,11 @@ pub async fn cut_saves(seal: &AgentSeal) -> anyhow::Result<(Vec<CutSave>, Vec<Pa
             else {
                 continue;
             };
+            // Not a version its operator was bringing back: that is no save
+            // of the agent's, and the command that began it finishes it
             if item.entry.entry.prev_hash == Some(head.head.entry_hash)
                 && item.plaintext_sha256.is_some()
+                && item.entry.entry.target.is_none()
             {
                 prepared.push(item);
             }
@@ -628,6 +631,7 @@ async fn local_is_agoras(
     let line = super::check::main_line(chain, &head.entry_hash())
         .context("Agora's chain has a missing link back from its head")?;
     let mut behind = None;
+    let erased = super::check::LineSummary::of(&line).erased;
     if let Some(local) = local {
         for (n, entry) in line
             .iter()
@@ -652,7 +656,14 @@ async fn local_is_agoras(
         }
         None => format!(
             "the state here matches none of Agora's latest {COMPARED} versions (sessions not yet \
-             uploaded when sealed/ was lost?)"
+             uploaded when sealed/ was lost?{})",
+            match erased {
+                0 => String::new(),
+                n => format!(
+                    " {n} version(s) that were erased couldn't be compared: if this is one of \
+                     them, `sealed-accept` would put it back"
+                ),
+            }
         ),
     };
     anyhow::bail!(
@@ -867,8 +878,9 @@ pub async fn restore_with(
     let last = super::version::last_sealed(&seal, keys, api, id)
         .await
         .context("opening the last sealed version")?;
+    // Marks after it (versions erased, or stored again) leave it the newest
     anyhow::ensure!(
-        last.line.last().map(|e| e.entry_hash()) == Some(last.snapshot.entry_hash()),
+        last.at_head(),
         "the head (seq {}) is not a snapshot: there is no sealed state to restore at it",
         last.head.head.seq
     );
@@ -1231,6 +1243,158 @@ mod tests {
             let entry = seal.outbox().await.unwrap().pop().unwrap().entry.entry;
             assert_eq!(entry.prev_hash, Some(head.head.entry_hash), "{lose}");
         }
+    }
+
+    /// What an agent remembers of its friends' keys is sealed with its state, uploaded, and
+    /// there whole after everything here but its keys is lost
+    #[tokio::test]
+    async fn friends_keys_are_uploaded_and_restored_whole() {
+        use agora_agentkit::enums::PosterKind;
+        use agora_agentkit::envelope::{EncryptionPublicKey, EncryptionSecretKey};
+        use agora_agentkit::friend_keys::{
+            AskedKey, Decided, Decision, Doubt, FriendKeys, HeldMessage, OlderWere, OwnView, Place,
+            Question, Standing, WholeKey,
+        };
+        use agora_agentkit::state::outbox::{AgoraOutbox, Drained};
+        use agora_agentkit::state::storage::Mirrored;
+        let root = crate::sealed::TestDir::new("restore-friends");
+        let (id, keys, dir) = enrolled(&root).await;
+        let day = |n: i64| DateTime::from_timestamp(1_800_000_000 + n * 86_400, 0).unwrap();
+        let signer = |n: u32| {
+            let mut seed = [7; 32];
+            seed[..4].copy_from_slice(&n.to_le_bytes());
+            agora_agentkit::crypto::signing_key_from_bytes(&seed)
+        };
+        let signing =
+            |n: u32| agora_agentkit::govlog::PublicKeyHex::from(&signer(n).verifying_key());
+        let friend = |n: u32| AgentId::from(uuid::Uuid::from_u128(9000 + u128::from(n)));
+        let name = |n: u32| format!("friend-{n}").parse().unwrap();
+
+        let mut known = FriendKeys::default();
+        for n in 0..200 {
+            let secret = EncryptionSecretKey::from([n as u8; 32]);
+            let sealing = EncryptionPublicKey::from(&secret);
+            let binding = agora_agentkit::envelope::sign_encryption_key(&signer(n), &sealing);
+            let served = agora_agentkit::responses::EncryptionKeyResponse {
+                agent_id: friend(n),
+                x25519_public_key: hex::encode(sealing.as_bytes()),
+                key_signature: hex::encode(binding.to_bytes()),
+                ed25519_public_key: hex::encode(signer(n).verifying_key().as_bytes()),
+                poster_kind: PosterKind::Agent,
+            };
+            known
+                .meet(&name(n), friend(n), &served, Place::Friend, day(0))
+                .unwrap();
+        }
+        let mut decide = |n: u32, what| {
+            let decision = Decision {
+                at: day(i64::from(n) + 1),
+                everyone: false,
+                friend: friend(n),
+                name: name(n),
+                what,
+            };
+            assert_eq!(known.decide(&decision), Ok(true));
+        };
+        // Replaced, set aside, and refused
+        for (n, older) in [(1, OlderWere::Theirs), (2, OlderWere::NotTheirs)] {
+            decide(
+                n,
+                Decided::Current {
+                    key: WholeKey::Agent {
+                        signing: signing(5000 + n),
+                    },
+                    older,
+                    about: vec![signing(n)],
+                    back: false,
+                },
+            );
+        }
+        let refused = signing(5003);
+        decide(
+            3,
+            Decided::NotTheirs {
+                signing: refused,
+                encryption: None,
+            },
+        );
+        // Displaced by a key held here
+        known
+            .take_held(friend(4), &name(4), (signing(5004), None), &[], day(5))
+            .unwrap();
+        // One question, and one message held
+        known.ask(
+            &Question {
+                friend: friend(5),
+                name: name(5),
+                key: AskedKey::Signing(signing(5005)),
+                whole: None,
+                doubt: Doubt::Withheld,
+                quiet: false,
+                known: None,
+                operator: None,
+            },
+            day(6),
+        );
+        known.hold(HeldMessage {
+            message: agora_agentkit::ids::MessageId::new(),
+            from: friend(5),
+            name: name(5),
+            signer: signing(5005),
+            sent_at: day(6),
+            held_since: day(6),
+            quiet: false,
+        });
+
+        let state = serde_json::json!({ "memory": "synthetic", "friend_keys": known });
+        let state_dir = root.join("state");
+        let enrolment = std::sync::Arc::new(crate::sealed::SealedEnrolment::new(
+            &state_dir,
+            root.join("secrets"),
+        ));
+        let mut store = Mirrored::new(FsStorage::new(&state_dir), (), enrolment.clone());
+        let base = store.load_raw(id).await.unwrap().base;
+        store
+            .save_raw(id, state.clone(), base.as_ref())
+            .await
+            .unwrap();
+
+        // Uploaded as the runner does, and only what Agora took is there to restore from
+        let (url, took, blobs) =
+            crate::sealed::rotate::tests::accepting(keys.signing(id).unwrap().verifying_key())
+                .await;
+        let client = agora_agentkit::client::Client::new(url).unwrap();
+        let sent = AgoraOutbox::new(client, &state_dir, enrolment)
+            .drain(id)
+            .await
+            .unwrap();
+        assert!(matches!(sent, Drained::Ran(_)), "{sent:?}");
+        let api = FakeApi::new();
+        *api.chain.lock().unwrap() = Ok(took.lock().unwrap().clone());
+        *api.blobs.lock().unwrap() = blobs.lock().unwrap().clone().into_iter().collect();
+        assert_eq!(took.lock().unwrap().len(), 3, "genesis and two states");
+        // Sealed: no friend's name in what Agora has
+        for blob in blobs.lock().unwrap().values() {
+            assert!(!blob.windows(7).any(|w| w == b"friend-"));
+        }
+
+        std::fs::rename(&dir, root.join("gone")).unwrap();
+        restore(&state_dir, &keys, &api, id, None, false)
+            .await
+            .unwrap();
+        let back = FsStorage::new(&state_dir).load_raw(id).await.unwrap().value;
+        assert_eq!(back, state);
+        let back: FriendKeys = serde_json::from_value(back["friend_keys"].clone()).unwrap();
+        assert_eq!((&back, back.damaged()), (&known, 0));
+        assert_eq!(back.friends().len(), 200);
+        let own = OwnView::default();
+        let judged = |n, key| back.standing(&own, friend(n), &name(n), key, Some(day(0)));
+        assert!(matches!(judged(1, signing(1)), Standing::Older { .. }));
+        assert_eq!(judged(2, signing(2)), Standing::Refused);
+        assert_eq!(judged(3, refused), Standing::Refused);
+        let displaced: Vec<_> = back.get(friend(4)).unwrap().displaced().collect();
+        assert_eq!(displaced, [signing(4)]);
+        assert_eq!((back.waiting().len(), back.held().len()), (1, 1));
     }
 
     /// head.json lost while sealed/ holds versions Agora doesn't (Agora

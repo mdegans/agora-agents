@@ -45,6 +45,9 @@
 //! refused.
 
 pub mod accept;
+pub mod acts;
+#[cfg(test)]
+mod acts_tests;
 pub mod anchors;
 pub mod api;
 pub mod auto;
@@ -70,6 +73,7 @@ pub mod notice;
 #[cfg(test)]
 pub(crate) mod props;
 pub mod receipts;
+pub mod records;
 pub mod restore;
 #[cfg(test)]
 mod review_tests;
@@ -327,7 +331,8 @@ impl api::UploadGate for SealedEnrolment {
 /// items ([`backlog`]). Counts, a date and a size only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Backlog {
-    /// Snapshots, as the `memory` tool counts versions.
+    /// Snapshots, as the `memory` tool counts versions: not one its operator
+    /// erased, whose content is never sent.
     pub versions: usize,
     /// The earliest snapshot's `state_at`.
     pub earliest: chrono::NaiveDate,
@@ -345,7 +350,7 @@ pub fn backlog(agent_dir: &Path) -> Option<Backlog> {
     let sealed = agent_dir.join(SEALED_DIR);
     let head: HeadFile =
         serde_json::from_slice(&std::fs::read(sealed.join("head.json")).ok()?).ok()?;
-    let (mut versions, mut earliest, mut bytes) = (0usize, None::<i64>, 0u64);
+    let mut entries = Vec::new();
     for e in std::fs::read_dir(sealed.join("outbox")).ok()? {
         let path = e.ok()?.path();
         if path.extension().and_then(|x| x.to_str()) != Some("json") {
@@ -355,7 +360,25 @@ pub fn backlog(agent_dir: &Path) -> Option<Backlog> {
         if item.ord >= head.next_ord {
             continue;
         }
-        let entry = &item.entry.entry;
+        entries.push(item.entry);
+    }
+    let erased: std::collections::HashSet<_> = entries
+        .iter()
+        .filter(|e| e.entry.kind == StateEntryKind::Deleted)
+        .filter_map(|e| e.entry.target)
+        .collect();
+    let (mut versions, mut earliest, mut bytes) = (0usize, None::<i64>, 0u64);
+    for signed in &entries {
+        let entry = &signed.entry;
+        // Nor where it was stored again
+        let version = match entry.kind {
+            _ if erased.is_empty() => None,
+            StateEntryKind::Reencoded => entry.target,
+            _ => Some(signed.entry_hash()),
+        };
+        if version.is_some_and(|v| erased.contains(&v)) {
+            continue;
+        }
         bytes += entry.blob.as_ref().map_or(0, |b| b.size_bytes);
         if entry.kind == StateEntryKind::Snapshot {
             versions += 1;

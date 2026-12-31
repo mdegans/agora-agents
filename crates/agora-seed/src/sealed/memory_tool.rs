@@ -14,7 +14,10 @@
 //! twin's content or an empty one; one off the main line or with no date
 //! is labelled so (agentkit's labels). When the main line can't be
 //! checked, only the runner's own copies are rows, and agentkit says why
-//! there are no heads ([`SealCheck::Unchecked`]).
+//! there are no heads ([`SealCheck::Unchecked`]). A version its operator
+//! erased is a row that says when, by whom and why (agentkit's `Tombstone`),
+//! never one to ask for again later; its lines leave the search index, and a
+//! copy of its state still here is not shown.
 //!
 //! **Read-only but for the index.** Nothing here writes agent state; the
 //! one file it writes is the search index, at the first `search` and when
@@ -143,7 +146,7 @@ pub fn enrollment_sentence(earliest: &str, began: Option<&str>) -> String {
 /// dated before it was sealed by that enrolment too (set aside later). The
 /// pre-loss copy is not a "version" here: [`prior_line`] says when it was
 /// added. The start check's verdict says it in the same words
-/// ([`super::check::verdict_line`]'s `began`).
+/// ([`super::check::began_day`]).
 pub fn chain_began_line(began: chrono::NaiveDate) -> String {
     let began = began.format(super::text::DATE);
     format!(
@@ -477,7 +480,7 @@ impl MemoryReader {
                 return Answer::refused(UNREADABLE);
             }
         };
-        let (anchors, judged) = anchored(&self.agent_dir()).await;
+        let (anchors, judged) = anchored(&self.agent_dir(), &history).await;
         let view = View::new(history, ids, self.id, &anchors);
         let current = view.current(current_id, &current);
         let text = match action {
@@ -543,6 +546,8 @@ impl MemoryReader {
                     out.push_str(UNCHECKED);
                 }
                 push_block(&mut out, &found.result.render(found.state));
+                let erased = view.rows.iter().filter(|v| is_erased(v)).count();
+                push_block(&mut out, &not_searched(erased));
                 adjusted(limit.note, out)
             }
         };
@@ -551,7 +556,8 @@ impl MemoryReader {
             agent_id = %self.id,
             action = what,
             versions = view.rows.len(),
-            unopened = view.rows.iter().filter(|v| v.content().is_none()).count(),
+            unopened = view.rows.iter().filter(|v| matches!(v.text, VersionText::Unopened { .. })).count(),
+            erased = view.rows.iter().filter(|v| is_erased(v)).count(),
             unchecked = view.seal == SealCheck::Unchecked,
             cached_sealed = self.cache.sizes().0,
             cached_files = self.cache.sizes().1,
@@ -570,8 +576,14 @@ impl MemoryReader {
 /// the record's anchors as `log` needs them ([`render::AnchorRecord`]'s
 /// `judged`); `None` for the second when the record couldn't be read, so
 /// `log` claims nothing that needs it.
+///
+/// An anchor holds the last entry Agora had of the agent's line, which can
+/// be a mark ([`super::acts::is_mark`]): it is then given as holding the
+/// version that was the agent's state at that entry, which the entry
+/// follows on the line.
 async fn anchored(
     agent_dir: &Path,
+    history: &History,
 ) -> (
     HashMap<Sha256Hex, GovernanceLogId>,
     Option<Vec<render::JudgedAnchor>>,
@@ -593,7 +605,19 @@ async fn anchored(
             return (HashMap::new(), None);
         }
     };
-    let judged: Vec<render::JudgedAnchor> = file.checked.iter().map(judged_anchor).collect();
+    let mut judged: Vec<render::JudgedAnchor> = file.checked.iter().map(judged_anchor).collect();
+    let stands: HashMap<Sha256Hex, Sha256Hex> = history
+        .marks
+        .iter()
+        .filter_map(|m| Some((m.head.entry_hash, m.stands?)))
+        .collect();
+    for j in &mut judged {
+        if let render::AnchorLeaf::Head(head) | render::AnchorLeaf::Missing(head) = &mut j.leaf
+            && let Some(version) = stands.get(head)
+        {
+            *head = *version;
+        }
+    }
     // Every head a proof shows an anchor holds, whatever the finding (a
     // `Later` or `Older` one holds its head too: review of agentkit
     // 0.192.0); the first, as the record is oldest first
@@ -775,6 +799,52 @@ fn head_note(source: &Source, short: &str, its: &str) -> Option<String> {
     })
 }
 
+/// What `search` ends with when versions were erased: "no line contains"
+/// is said of the rest only.
+fn not_searched(erased: usize) -> String {
+    match erased {
+        0 => String::new(),
+        1 => "1 erased version was not searched.".into(),
+        n => format!("{n} erased versions were not searched."),
+    }
+}
+
+/// What `diff` says first when versions between the two were erased.
+fn erased_between(n: usize) -> Option<String> {
+    Some(match n {
+        0 => return None,
+        1 => "1 version between them was erased: what changed in it is part of \
+              this."
+            .into(),
+        n => format!(
+            "{n} versions between them were erased: what changed in them is part \
+             of this."
+        ),
+    })
+}
+
+/// Whether a row is a version its operator erased.
+fn is_erased(v: &MemoryVersion) -> bool {
+    matches!(v.text, VersionText::Erased(_))
+}
+
+/// What is said of a head that names a mark, not a version
+/// ([`super::history::Mark`]): what the mark is, before the version it is
+/// about. `version`: that version's number.
+fn mark_note(kind: agora_agentkit::enums::StateEntryKind, short: &str, version: u64) -> String {
+    use agora_agentkit::enums::StateEntryKind;
+    match kind {
+        StateEntryKind::Deleted => format!(
+            "Head {short} is not a version: it is the mark left in your sealed history when \
+             version {version} was erased."
+        ),
+        _ => format!(
+            "Head {short} is not a version of its own: it is where version {version} was stored \
+             again."
+        ),
+    }
+}
+
 /// Where a ref led: a row, with notes, or only words.
 enum Pick {
     At(usize, Vec<String>),
@@ -829,6 +899,18 @@ impl View {
             }
             let source = version_source(primary);
             let (mut row, named) = match &v.unopened {
+                _ if let Some(tombstone) = &v.erased => (
+                    MemoryVersion {
+                        head: None,
+                        at: v.at,
+                        source,
+                        anchored: None,
+                        text: VersionText::Erased(tombstone.clone()),
+                        brought_back: None,
+                        stored_again: None,
+                    },
+                    None,
+                ),
                 None => {
                     let content = v.memory_str();
                     (
@@ -862,12 +944,16 @@ impl View {
                                 id: twin.map(|t| MemoryId::of(&keys.current, agent, t)),
                                 reason: reason.into(),
                             },
+                            brought_back: None,
+                            stored_again: None,
                         },
                         twin,
                     )
                 }
             };
             row.head = primary.head().map(|h| h.entry_hash);
+            row.brought_back = v.brought_back.clone();
+            row.stored_again = v.stored_again;
             row.anchored = v.heads().find_map(|h| anchors.get(&h.entry_hash).cloned());
             rows.push((i, row, named));
         }
@@ -929,7 +1015,16 @@ impl View {
             .uploads
             .and_then(|u| uploads_line(u, uploading));
         let counted = count.is_some();
-        said.extend(count);
+        said.extend(count.map(|mut count| {
+            // The rows of those erased would make it look wrong
+            let erased = self.history.versions.iter().filter(|v| v.erased.is_some());
+            match erased.count() {
+                0 => {}
+                1 => count.push_str(" That leaves out the 1 erased."),
+                n => count.push_str(&format!(" That leaves out the {n} erased.")),
+            }
+            count
+        }));
         let side = self
             .history
             .versions
@@ -972,7 +1067,7 @@ impl View {
         })
     }
 
-    /// Every head held here: each version's and each left out.
+    /// Every head held here: each version's, each left out and each mark's.
     fn heads(&self) -> Vec<Sha256Hex> {
         self.history
             .versions
@@ -982,6 +1077,7 @@ impl View {
                 Held::Entry { head, .. } => Some(*head),
                 _ => None,
             }))
+            .chain(self.history.marks.iter().map(|m| m.head))
             .map(|h| h.entry_hash)
             .collect()
     }
@@ -1014,6 +1110,26 @@ impl View {
     /// why not, for one held but not shown.
     fn at_head(&self, head: &Sha256Hex, mut notes: Vec<String>) -> Pick {
         let short = short_head(head);
+        if let Some(mark) = self
+            .history
+            .marks
+            .iter()
+            .find(|m| m.head.entry_hash == *head)
+        {
+            let about = self
+                .history
+                .versions
+                .iter()
+                .flat_map(Version::heads)
+                .find(|h| h.entry_hash == mark.target);
+            return match about {
+                Some(about) => {
+                    notes.push(mark_note(mark.kind, &short, about.seq));
+                    self.at_head(&about.entry_hash, notes)
+                }
+                None => Pick::Say(format!("Head {short} {HELD_NOT_SHOWN}")),
+            };
+        }
         match self.history.find_head(&head.to_hex()) {
             HeadMatch::Found { version, source } => {
                 let i = self
@@ -1127,6 +1243,13 @@ impl View {
         let (Some(a), Some(b)) = (a, b) else {
             return compose(&notes, "");
         };
+        let to = b.or(current.position).unwrap_or(a);
+        let between = &self.rows[a.min(to)..a.max(to)];
+        if !is_erased(&self.rows[a]) && !is_erased(&self.rows[to]) {
+            notes.extend(erased_between(
+                between.iter().filter(|v| is_erased(v)).count(),
+            ));
+        }
         let body = render::diff(&self.rows[a], b.map(|b| &self.rows[b]), current);
         compose(&notes, &body)
     }
@@ -1181,8 +1304,9 @@ struct Found {
 
 /// Search the index, building it on the first search, adding the versions
 /// it lacks, and building it again when it can't be read or names a memory
-/// no longer held. Only opened, dated versions are indexed. Written only
-/// when it changed. A write that fails is logged; the search is still
+/// no longer held. Only opened, dated versions are indexed: an index that
+/// still names one its operator erased is built again without it, whatever
+/// else couldn't be opened. Written only when it changed. A write that fails is logged; the search is still
 /// answered.
 async fn search(
     agent_dir: &Path,
@@ -1240,13 +1364,44 @@ async fn search(
     // nothing is dropped for it: an Agora blip never costs a rebuild
     let held: HashSet<MemoryId> = rows.iter().filter_map(MemoryVersion::id).collect();
     let all_named = rows.iter().all(|v| v.id().is_some());
-    let (mut index, state) = if all_named && index.ids().any(|m| !held.contains(m)) {
+    // An erased version has no id left either, but nothing of it may stay:
+    // neither its lines nor, where another version has the same memory, its
+    // date
+    let erased = rows.iter().any(is_erased);
+    let unheld = index.ids().any(|m| !held.contains(m));
+    let erased_dates = rows
+        .iter()
+        .filter(|v| is_erased(v))
+        .filter_map(|v| v.at)
+        .any(|at| {
+            held.iter().any(|m| {
+                index.contains_version(m, at)
+                    && !rows.iter().any(|v| v.id() == Some(*m) && v.at == Some(at))
+            })
+        });
+    let (mut index, state) = if (unheld && (all_named || erased)) || erased_dates {
         tracing::info!(
             event_type = "memory_index_rebuilt",
             agent_id = %id,
-            reason = "stale",
+            reason = if erased { "erased" } else { "stale" },
             "the memory search index names memories no longer held; rebuilt"
         );
+        // The file goes now: the one written below may have to wait
+        if erased {
+            let dir = agent_dir.to_path_buf();
+            let removed = tokio::task::spawn_blocking(move || super::history_index::remove(&dir))
+                .await
+                .map_err(std::io::Error::other)
+                .and_then(|r| r);
+            if let Err(e) = removed {
+                tracing::error!(
+                    event_type = "memory_index_not_removed",
+                    agent_id = %id,
+                    error = %e,
+                    "a search index that may hold lines of an erased version couldn't be removed"
+                );
+            }
+        }
         let state = match state {
             IndexState::Loaded => IndexState::Rebuilt,
             other => other,
@@ -1437,6 +1592,20 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
                     .map(|l| Text::new("at_head notes", To::Any, l)),
             );
         }
+    }
+    for n in [1, 3] {
+        out.push(Text::new("not_searched", To::Any, not_searched(n)));
+        out.extend(erased_between(n).map(|l| Text::new("erased_between", To::Any, l)));
+    }
+    for kind in [
+        agora_agentkit::enums::StateEntryKind::Deleted,
+        agora_agentkit::enums::StateEntryKind::Reencoded,
+    ] {
+        out.push(Text::new(
+            "mark_note",
+            To::Any,
+            mark_note(kind, "030303030303", 398),
+        ));
     }
     for (r, sealed) in [("mem-3f9a1c07be", false), ("030303030303", true)] {
         out.extend(
@@ -1915,6 +2084,7 @@ mod tests {
             at: Utc::now(),
             told: true,
             alerted: false,
+            marks: Vec::new(),
         };
         InclusionFile {
             through: Some("ANC-2026-0004".parse().unwrap()),
@@ -1979,6 +2149,7 @@ mod tests {
                 at: Utc::now(),
                 told: true,
                 alerted: false,
+                marks: Vec::new(),
             })
         };
         let every = [
@@ -2282,6 +2453,7 @@ mod tests {
                 uploaded: 0,
                 local: 2,
             }),
+            marks: Vec::new(),
         };
         let view = View::new(h, &k, agent, &HashMap::new());
         let now = "two\n";
@@ -2374,6 +2546,9 @@ mod tests {
             state_hash: None,
             memory: memory.map(|m| Zeroizing::new(m.to_string())),
             twin_memory: None,
+            erased: None,
+            brought_back: None,
+            stored_again: None,
             unopened: memory
                 .is_none()
                 .then(|| "couldn't be opened just now: GET /blob 503".into()),
@@ -2410,6 +2585,7 @@ mod tests {
             ],
             left_out: Vec::new(),
             uploads: None,
+            marks: Vec::new(),
         }
     }
 
@@ -2438,6 +2614,7 @@ mod tests {
             ],
             left_out: Vec::new(),
             uploads: None,
+            marks: Vec::new(),
         };
         let view = View::new(h, &k, agent, &HashMap::new());
         let now = "first\n";

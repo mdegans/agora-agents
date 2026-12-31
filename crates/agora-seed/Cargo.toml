@@ -10,7 +10,10 @@ publish = false
 
 [dependencies]
 agora-agent-lib = { path = "../agora-agent-lib" }
-agora-agentkit = { workspace = true }
+# `p256`: to check an operator's signature on what was done to an agent's
+# saved history (`sealed/acts.rs`); their keys are often P-256. The same
+# crates agora-operator links.
+agora-agentkit = { workspace = true, features = ["p256"] }
 # Implementing agentkit's `Agent` trait (the model-consent wrapper) needs
 # the same macro the trait is declared with.
 async-trait = { workspace = true }

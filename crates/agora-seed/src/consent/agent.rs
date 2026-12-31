@@ -8521,6 +8521,7 @@ mod tests {
                     client: agora_agentkit::client::Client::new(h.agora.url.clone()).unwrap(),
                     keys: Arc::new(OneKey(h.id, h.key.clone())),
                     config,
+                    friend_keys: Default::default(),
                 },
                 consent: h.rt.clone(),
             },
@@ -9170,6 +9171,7 @@ mod tests {
                 at: chrono::Utc::now(),
                 told: false,
                 alerted: true,
+                marks: Vec::new(),
             }],
         }
         .save(&dir)

@@ -202,6 +202,12 @@ pub enum Command {
         #[arg(long)]
         against_answer: bool,
     },
+    /// The keys of agents' friends: those that wait for your decision, and the
+    /// decisions. Works while a runner runs
+    FriendKeys {
+        #[command(subcommand)]
+        what: crate::friend_keys::Command,
+    },
     /// Rotate an agent's keys: new ones written first, then Agora told of
     /// the new public keys (the agent's identity there), the state key
     /// re-wrapped (posted to Agora only for an agent that uploads; for one
@@ -248,6 +254,13 @@ pub async fn run(
     server_url: url::Url,
     restore: Option<crate::consent::memory_restore::RestoreOffer>,
 ) -> anyhow::Result<()> {
+    // Before anything of an agent's is opened: it needs none of it
+    let command = match command {
+        Command::FriendKeys { what } => {
+            return crate::friend_keys::run(what, data_dir, &mut std::io::stdout().lock());
+        }
+        command => command,
+    };
     let state_dir = data_dir.join("state");
     let secrets_dir = data_dir.join("secrets");
     let keys = KeyStore::new(&secrets_dir);
@@ -282,6 +295,7 @@ pub async fn run(
             ..
         }
         | Command::SealedStop { .. }
+        | Command::FriendKeys { .. }
         | Command::RotateKeys { status: true, .. } => None,
         Command::SealedEnroll { .. }
         | Command::SealedReoffer { .. }
@@ -298,6 +312,7 @@ pub async fn run(
         super::uploading::start_pass(&state_dir, &keys, &crate::alerts::Alerter::off()).await;
     }
     match command {
+        Command::FriendKeys { .. } => unreachable!("run above"),
         Command::SealedEnroll {
             agents,
             opt_in,
@@ -368,7 +383,14 @@ pub async fn run(
                 let outbox = AgoraOutbox::new(client.clone(), &state_dir, enrolment.clone());
                 opt_in_pass(&enroller, &api, &outbox, agents, yes, expect, as_runner).await?;
             } else if resume {
-                resume_pass(&enroller, agents, dry_run, note.as_deref()).await?;
+                resume_pass(
+                    &enroller,
+                    agents,
+                    dry_run,
+                    note.as_deref(),
+                    &super::acts::site_or_none(super::api::SealedApi::passkey_site(api.as_ref())),
+                )
+                .await?;
             } else {
                 let jobs = jobs.map_or_else(default_jobs, usize::from);
                 // Before anything is chained: a roster the start would
@@ -1260,6 +1282,7 @@ async fn resume_pass(
     ids: Vec<AgentId>,
     dry_run: bool,
     note: Option<&str>,
+    site: &agora_agentkit::state::acts::PasskeySite,
 ) -> anyhow::Result<()> {
     let mut tally = Tally::default();
     for id in ids {
@@ -1269,7 +1292,7 @@ async fn resume_pass(
             tally.add("would_resume");
             continue;
         }
-        match enroller.resume(id, note).await {
+        match enroller.resume(id, note, site).await {
             Ok(report) => {
                 tally.add("resumed");
                 let uploads = super::uploads(&dir, &enroller.keys, id);

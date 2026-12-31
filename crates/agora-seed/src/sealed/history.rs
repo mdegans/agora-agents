@@ -31,6 +31,15 @@
 //! [`History::left_out`]: the archives then show as local copies, and the
 //! renderer should say the sealed history couldn't be checked.
 //!
+//! **A version its operator erased** ([`super::acts`]) is listed where it
+//! was, with its tombstone ([`Version::erased`]) and no memory. Its content
+//! is never looked for, here or on Agora; a local copy of the same state
+//! that is still here is listed with it as a source, its memory dropped,
+//! and logged for the operator. **One brought back** is a version of its
+//! own ([`Version::brought_back`]), though its state is the earlier one's.
+//! **One stored again** is the version it was, opened from where it is now
+//! ([`Version::stored_again`]).
+//!
 //! **Any head the agent was shown** is answered ([`History::find_head`]):
 //! with the version that holds it (a side line's or a set-aside one's
 //! source says so), or with why it is held but not shown ([`LeftOut`]),
@@ -55,9 +64,12 @@ use std::path::{Path, PathBuf};
 use agora_agentkit::enums::StateEntryKind;
 use agora_agentkit::govlog::Sha256Hex;
 use agora_agentkit::ids::AgentId;
+use agora_agentkit::reactor::seed::memory::{BroughtBack, OperatorReason, SameAsBefore, Tombstone};
 use agora_agentkit::state::SignedStateEntry;
+use agora_agentkit::state::acts::{ActError, SealedStateAct};
 use agora_agentkit::state::storage::{AgentSeal, OutboxItem, plaintext_hash};
 use agora_agentkit::state::verify::{HeadRef, TrustedKeys, verify_chain};
+use agora_agentkit::state::versions::Versions;
 use chrono::{DateTime, Utc};
 use zeroize::Zeroizing;
 
@@ -189,6 +201,29 @@ pub struct Version {
     /// sealed it): unsigned, so never shown as the version's memory, only
     /// used to name it by its memory id. Never logged.
     pub twin_memory: Option<Zeroizing<String>>,
+    /// Its tombstone, if its operator erased it: no memory, then, and no
+    /// `unopened`.
+    pub erased: Option<Tombstone>,
+    /// Set when its operator brought it back from an earlier version.
+    pub brought_back: Option<BroughtBack>,
+    /// The number of the entry it is read from, where that isn't its own:
+    /// it was stored again there, and what its own was a difference against
+    /// has been erased since.
+    pub stored_again: Option<u64>,
+}
+
+/// An entry that is no version but a mark about one
+/// ([`super::acts::is_mark`]), for an agent that asks for its head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    pub head: HeadRef,
+    /// `deleted` or `reencoded`.
+    pub kind: StateEntryKind,
+    /// The version it is about.
+    pub target: Sha256Hex,
+    /// The agent's state when it was written: the newest snapshot before it
+    /// on the main line. `None` off it.
+    pub stands: Option<Sha256Hex>,
 }
 
 impl std::fmt::Debug for Version {
@@ -206,6 +241,9 @@ impl std::fmt::Debug for Version {
             )
             .field("unopened", &self.unopened)
             .field("twin_memory", &self.twin_memory.as_ref().map(|_| "[held]"))
+            .field("erased", &self.erased)
+            .field("brought_back", &self.brought_back)
+            .field("stored_again", &self.stored_again)
             .finish()
     }
 }
@@ -259,9 +297,11 @@ pub struct History {
     /// The main line's snapshots by where they are, when the line was
     /// verified and the outbox read; `None` otherwise.
     pub uploads: Option<Uploads>,
+    /// The marks held here, on the main line and off it.
+    pub marks: Vec<Mark>,
 }
 
-/// The main line's snapshots: on Agora, or only here. One on Agora is
+/// The main line's snapshots, but those erased: on Agora, or only here. One on Agora is
 /// filed in `sent/` (Agora acknowledged it) or came from Agora's chain;
 /// one only here waits in `outbox/` (never uploaded, or not yet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +376,19 @@ impl History {
 struct Opened {
     state_hash: Sha256Hex,
     memory: Option<Zeroizing<String>>,
+    /// For a version brought back: why.
+    why_back: Option<OperatorReason>,
+    /// And whether it is the version it came from, once that is known.
+    same: Option<SameAsBefore>,
+    /// The entry it was read from, where that isn't its own.
+    stored_again: Option<u64>,
+}
+
+/// What a version is besides its state, read from its line.
+#[derive(Default)]
+struct About {
+    brought_back: Option<BroughtBack>,
+    stored_again: Option<u64>,
 }
 
 /// What [`resolve`] opened and read, kept for the next call: sealed
@@ -348,6 +401,8 @@ struct Opened {
 #[derive(Default)]
 pub struct HistoryCache {
     sealed: HashMap<Sha256Hex, Opened>,
+    /// What the tombstones that opened hold, by their hashes.
+    acts: HashMap<Sha256Hex, Result<SealedStateAct, ActError>>,
     files: HashMap<(PathBuf, u64, std::time::SystemTime), Opened>,
     /// Agora's chain, asked once a session.
     chain: ChainCache,
@@ -381,15 +436,29 @@ struct Builder {
 }
 
 impl Builder {
-    fn add(&mut self, source: Source, at: Option<DateTime<Utc>>, opened: Opened) {
-        if let Some(&i) = self.by_hash.get(&opened.state_hash) {
+    /// `about.brought_back`: a version of its own, whatever else holds the
+    /// same state; the local copies of that state then go with it, the
+    /// newest.
+    fn add(&mut self, source: Source, at: Option<DateTime<Utc>>, opened: Opened, about: About) {
+        let sealed = source.head().is_some();
+        let same = self
+            .by_hash
+            .get(&opened.state_hash)
+            .copied()
+            .filter(|_| about.brought_back.is_none())
+            // An erased version lends its place to no sealed one that still
+            // opens, nor to the state the agent runs on
+            .filter(|&i| {
+                self.history.versions[i].erased.is_none() || !(sealed || source == Source::Current)
+            });
+        if let Some(i) = same {
             let v = &mut self.history.versions[i];
             if !v.sources.contains(&source) {
                 v.sources.push(source);
             }
             // A sealed twin that couldn't be opened gets no content from a
             // local copy: it stays as sealed, unopened, named by the copy's
-            // memory only
+            // memory only. An erased one gets nothing of it
             if v.unopened.is_some() && v.twin_memory.is_none() {
                 v.twin_memory = opened.memory;
             }
@@ -404,6 +473,9 @@ impl Builder {
             memory: opened.memory,
             unopened: None,
             twin_memory: None,
+            erased: None,
+            brought_back: about.brought_back,
+            stored_again: about.stored_again,
         });
     }
 
@@ -415,8 +487,12 @@ impl Builder {
         at: Option<DateTime<Utc>>,
         recorded: Option<Sha256Hex>,
         why: String,
+        about: About,
     ) {
-        if let Some(i) = recorded.and_then(|h| self.by_hash.get(&h).copied()) {
+        if about.brought_back.is_none()
+            && let Some(i) = recorded.and_then(|h| self.by_hash.get(&h).copied())
+            && self.history.versions[i].erased.is_none()
+        {
             let v = &mut self.history.versions[i];
             if !v.sources.contains(&source) {
                 v.sources.push(source);
@@ -433,6 +509,37 @@ impl Builder {
             memory: None,
             unopened: Some(why),
             twin_memory: None,
+            erased: None,
+            brought_back: about.brought_back,
+            stored_again: about.stored_again,
+        });
+    }
+
+    /// An erased version: always a row of its own. A local copy of its state
+    /// is found by the hash the runner recorded when it sealed it, unless a
+    /// version that still opens holds the same state.
+    fn add_erased(
+        &mut self,
+        source: Source,
+        at: Option<DateTime<Utc>>,
+        recorded: Option<Sha256Hex>,
+        tombstone: Tombstone,
+        brought_back: Option<BroughtBack>,
+    ) {
+        if let Some(h) = recorded {
+            let n = self.history.versions.len();
+            self.by_hash.entry(h).or_insert(n);
+        }
+        self.history.versions.push(Version {
+            at,
+            sources: vec![source],
+            state_hash: recorded,
+            memory: None,
+            unopened: None,
+            twin_memory: None,
+            erased: Some(tombstone),
+            brought_back,
+            stored_again: None,
         });
     }
 
@@ -503,9 +610,25 @@ pub async fn resolve(
     cache.files = files;
     for found in local? {
         match found {
-            Ok((source, at, opened)) => b.add(source, at, opened),
+            Ok((source, at, opened)) => b.add(source, at, opened, About::default()),
             Err(left) => b.history.left_out.push(left),
         }
+    }
+    let copies = b
+        .history
+        .versions
+        .iter()
+        .filter(|v| v.erased.is_some())
+        .flat_map(|v| &v.sources)
+        .filter(|s| s.head().is_none())
+        .count();
+    if copies > 0 {
+        tracing::warn!(
+            event_type = "memory_history_erased_copy_here",
+            agent_id = %id,
+            copies,
+            "local copies of versions the operator erased are still here; not shown to the agent"
+        );
     }
     Ok(b.finish())
 }
@@ -742,13 +865,29 @@ async fn sealed(
         .collect();
     let mut seals = vec![&seal];
     seals.extend(lost_seals.iter());
+    // Tombstones set aside with a line: what they erased here is gone, on
+    // whichever line it is asked for
+    let known = super::check::known_keys(keys, id);
+    let erased_aside = super::acts::erasures(
+        files
+            .displaced
+            .iter()
+            .chain(files.lost.iter().map(|(i, _)| i))
+            .chain(files.resolutions.iter().flat_map(|(_, i)| i.items.iter()))
+            .chain(files.items.iter())
+            .map(|i| &i.entry),
+        &known,
+    );
     let mut opener = Opener::new(seals, api, &k);
     opener.failed = std::mem::take(&mut cache.failed);
+    opener.erased_aside = erased_aside.keys().copied().collect();
     let mut ctx = Ctx {
         b,
         opener: &mut opener,
         cache,
         recorded: &recorded,
+        erased_aside: &erased_aside,
+        agent_dir,
         deadline,
     };
 
@@ -769,12 +908,14 @@ async fn sealed(
             }
         }
     }
+    let versions = Versions::of(&main);
     if let Some(waiting) = &waiting
         && !main.is_empty()
     {
         let (local, uploaded) = main
             .iter()
             .filter(|e| e.entry.kind == StateEntryKind::Snapshot)
+            .filter(|e| !versions.is_erased(&e.entry_hash()))
             .fold((0, 0), |(l, u), e| {
                 if waiting.contains(&e.entry_hash()) {
                     (l + 1, u)
@@ -784,18 +925,25 @@ async fn sealed(
             });
         ctx.b.history.uploads = Some(Uploads { uploaded, local });
     }
+    let mut newest = None;
     for entry in &main {
         let source = match entry.entry.kind {
-            StateEntryKind::Snapshot => Source::Sealed {
-                head: head_of(entry),
-            },
+            StateEntryKind::Snapshot => {
+                newest = Some(entry.entry_hash());
+                Source::Sealed {
+                    head: head_of(entry),
+                }
+            }
             StateEntryKind::ArchivedPrior => Source::ArchivedPrior {
                 head: head_of(entry),
                 added: DateTime::from_timestamp_micros(entry.entry.created_at),
             },
-            _ => continue,
+            _ => {
+                ctx.b.history.marks.extend(mark_of(entry, newest));
+                continue;
+            }
         };
-        ctx.open(&main, entry, source).await;
+        ctx.open(&main, &versions, entry, source).await;
     }
 
     // The side lines: what is held here off the main line
@@ -854,6 +1002,9 @@ async fn sealed(
             entry.entry.kind,
             StateEntryKind::Snapshot | StateEntryKind::ArchivedPrior
         ) {
+            if known.iter().any(|k| entry.verify(k)) {
+                ctx.b.history.marks.extend(mark_of(&entry, None));
+            }
             continue;
         }
         let head = head_of(&entry);
@@ -884,9 +1035,20 @@ async fn sealed(
             Aside::Lost(on, by) => Source::SetAside { head, on, by },
             Aside::Off => Source::OffLine { head },
         };
-        ctx.open(&line, &entry, source).await;
+        ctx.open(&line, &Versions::of(&line), &entry, source).await;
     }
     ctx.cache.failed = std::mem::take(&mut ctx.opener.failed);
+}
+
+/// `entry` as a [`Mark`], if it is one. `stands`: the newest snapshot before
+/// it.
+fn mark_of(entry: &SignedStateEntry, stands: Option<Sha256Hex>) -> Option<Mark> {
+    super::acts::is_mark(entry.entry.kind).then_some(Mark {
+        head: head_of(entry),
+        kind: entry.entry.kind,
+        target: entry.entry.target?,
+        stands,
+    })
 }
 
 /// `entry`'s line from the genesis, verified with the runner's trust:
@@ -920,42 +1082,189 @@ struct Ctx<'b, 'o, 'a> {
     opener: &'o mut Opener<'a>,
     cache: &'b mut HistoryCache,
     recorded: &'b HashMap<Sha256Hex, Sha256Hex>,
+    /// Tombstones held off the main line ([`super::acts::erasures`]).
+    erased_aside: &'b HashMap<Sha256Hex, SignedStateEntry>,
+    /// For the sizes the runner recorded, which an erased version still has.
+    agent_dir: &'b Path,
     /// Past it, nothing more is fetched ([`RESOLVE_DEADLINE`]).
     deadline: tokio::time::Instant,
 }
 
 impl Ctx<'_, '_, '_> {
-    /// Open `entry` (verified on `line`) into the history: from the cache,
-    /// else its blob; listed unopened if that fails.
-    async fn open(&mut self, line: &[SignedStateEntry], entry: &SignedStateEntry, source: Source) {
+    /// `work`, cut off at the deadline.
+    async fn by_deadline<T>(
+        deadline: tokio::time::Instant,
+        work: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("{PAST_DEADLINE}");
+        }
+        tokio::time::timeout_at(deadline, work)
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("{PAST_DEADLINE}")))
+    }
+
+    /// Open `entry` (verified on `line`, whose versions are `versions`) into
+    /// the history: from the cache, else its blob; listed unopened if that
+    /// fails, and by its tombstone if it was erased.
+    async fn open(
+        &mut self,
+        line: &[SignedStateEntry],
+        versions: &Versions,
+        entry: &SignedStateEntry,
+        source: Source,
+    ) {
         let at = DateTime::from_timestamp_micros(entry.entry.state_at);
         let hash = entry.entry_hash();
-        if let Some(opened) = self.cache.sealed.get(&hash) {
-            self.b.add(source, at, opened.clone());
+        let recorded = self.recorded.get(&hash).copied();
+        // What the entry itself says of a version brought back, in the clear
+        let back = |reason: OperatorReason, same: SameAsBefore| {
+            let from = versions.get(&entry.entry.target?)?.head;
+            Some(BroughtBack {
+                from: from.seq,
+                from_head: from.entry_hash,
+                on: DateTime::from_timestamp_micros(entry.entry.created_at)?,
+                reason,
+                same,
+            })
+        };
+        let not_read = |why: &str| OperatorReason::Unread { why: why.into() };
+        let not_checked = |why: &str| SameAsBefore::Unchecked { why: why.into() };
+        // Before the cache: it may have opened earlier in the session
+        let tombstone = match versions.get(&hash).and_then(|v| v.erased_by) {
+            Some(t) => line.iter().find(|e| e.entry_hash() == t.entry_hash),
+            None => self.erased_aside.get(&hash),
+        };
+        if let Some(t) = tombstone {
+            self.cache.sealed.remove(&hash);
+            let act = self.act_of(t).await;
+            let tombstone = Tombstone {
+                version: entry.entry.seq,
+                on: DateTime::from_timestamp_micros(t.entry.created_at).unwrap_or_default(),
+                chars: super::sizes::SizeLog::load(self.agent_dir)
+                    .latest_among(&[hash])
+                    .map(|r| r.sizes.memory_chars),
+                act: act
+                    .as_ref()
+                    .ok()
+                    .and_then(|a| a.as_ref().ok())
+                    .map(|a| Box::new(a.signed().clone())),
+                reason: match &act {
+                    Ok(act) => super::acts::reason(act, self.opener.site().as_ref()),
+                    Err(unopened) => unopened.clone(),
+                },
+            };
+            let back = back(
+                not_read(super::acts::REASON_ERASED),
+                not_checked(super::acts::THIS_ERASED),
+            );
+            self.b.add_erased(source, at, recorded, tombstone, back);
             return;
         }
-        let opened = if tokio::time::Instant::now() >= self.deadline {
-            Err(anyhow::anyhow!("{PAST_DEADLINE}"))
-        } else {
-            tokio::time::timeout_at(self.deadline, self.opener.open(line, &entry.entry))
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("{PAST_DEADLINE}")))
+        let opened = match self.cache.sealed.get(&hash) {
+            Some(opened) => Ok(opened.clone()),
+            None => self.open_new(line, versions, entry).await,
         };
         match opened {
-            Ok(value) => {
-                let opened = Opened {
-                    state_hash: plaintext_hash(&value),
-                    memory: memory_of(entry.entry.kind, &value),
+            Ok(opened) => {
+                let same = match &opened.same {
+                    Some(same) => same.clone(),
+                    None if entry.entry.target.is_some_and(|t| versions.is_erased(&t)) => {
+                        not_checked(super::acts::SOURCE_ERASED)
+                    }
+                    None => not_checked(super::acts::SOURCE_UNOPENED),
                 };
-                self.cache.sealed.insert(hash, opened.clone());
-                self.b.add(source, at, opened);
+                let about = About {
+                    brought_back: opened.why_back.clone().and_then(|why| back(why, same)),
+                    stored_again: opened.stored_again,
+                };
+                self.b.add(source, at, opened, about);
             }
             Err(e) => self.b.add_unopened(
                 source,
                 at,
-                self.recorded.get(&hash).copied(),
+                recorded,
                 format!("couldn't be opened just now: {e:#}"),
+                About {
+                    brought_back: back(
+                        not_read(super::acts::REASON_UNOPENED),
+                        not_checked(super::acts::THIS_UNOPENED),
+                    ),
+                    stored_again: None,
+                },
             ),
+        }
+    }
+
+    /// Open a version not in the cache, and keep it there: a version brought
+    /// back whose earlier one couldn't be opened is kept only for this call,
+    /// so it is compared the next time.
+    async fn open_new(
+        &mut self,
+        line: &[SignedStateEntry],
+        versions: &Versions,
+        entry: &SignedStateEntry,
+    ) -> anyhow::Result<Opened> {
+        let value = Self::by_deadline(
+            self.deadline,
+            self.opener.open(line, versions, &entry.entry),
+        )
+        .await?;
+        let same = match &value.brought_back {
+            None => None,
+            Some(_) => {
+                let compare =
+                    self.opener
+                        .same_as_before(line, versions, &entry.entry, &value.state);
+                Self::by_deadline(self.deadline, async { Ok(compare.await) })
+                    .await
+                    .ok()
+                    .filter(|s| !matches!(s, SameAsBefore::Unchecked { .. }))
+            }
+        };
+        let opened = Opened {
+            state_hash: plaintext_hash(&value.state),
+            memory: memory_of(entry.entry.kind, &value.state),
+            why_back: value
+                .brought_back
+                .map(|act| super::acts::reason(&act, self.opener.site().as_ref())),
+            same,
+            stored_again: value.stored_again.map(|e| e.seq),
+        };
+        let known =
+            opened.same.is_some() || entry.entry.target.is_none_or(|t| versions.is_erased(&t));
+        if known {
+            self.cache.sealed.insert(entry.entry_hash(), opened.clone());
+        }
+        Ok(opened)
+    }
+
+    /// What a tombstone holds; `Err` with what the agent is told where that
+    /// couldn't be opened.
+    async fn act_of(
+        &mut self,
+        tombstone: &SignedStateEntry,
+    ) -> Result<Result<SealedStateAct, ActError>, OperatorReason> {
+        let hash = tombstone.entry_hash();
+        if let Some(act) = self.cache.acts.get(&hash) {
+            return Ok(act.clone());
+        }
+        match Self::by_deadline(self.deadline, self.opener.act(&tombstone.entry)).await {
+            Ok(act) => {
+                self.cache.acts.insert(hash, act.clone());
+                Ok(act)
+            }
+            Err(e) => {
+                let error = format!("{e:#}");
+                tracing::warn!(
+                    event_type = "memory_history_reason_unopened",
+                    agent_id = %tombstone.entry.agent_id,
+                    seq = tombstone.entry.seq,
+                    error = %error,
+                    "the reason given for erasing a version couldn't be opened"
+                );
+                Err(super::acts::unopened(&error))
+            }
         }
     }
 }
@@ -1029,6 +1338,9 @@ fn local_files(agent_dir: &Path, mut cache: Files) -> (anyhow::Result<Vec<Found>
                     let opened = Opened {
                         state_hash: plaintext_hash(&state),
                         memory: memory_of(StateEntryKind::Snapshot, &state),
+                        why_back: None,
+                        same: None,
+                        stored_again: None,
                     };
                     if let Some(k) = key {
                         kept.insert(k, opened.clone());
@@ -1254,6 +1566,7 @@ mod tests {
             versions: Vec::new(),
             left_out: vec![left(head(1)), left(head(2))],
             uploads: None,
+            marks: Vec::new(),
         };
         let HeadMatch::Ambiguous(both) = h.find_head("abababab") else {
             panic!()
