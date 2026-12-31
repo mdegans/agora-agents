@@ -8,6 +8,7 @@ mod group;
 mod keygen;
 mod render;
 mod send;
+mod sign_act;
 #[cfg(feature = "yubikey")]
 mod yubikey;
 
@@ -62,6 +63,21 @@ async fn run(cli: Cli) -> Result<()> {
         #[cfg(feature = "yubikey")]
         Command::Yubikey(command) => {
             yubikey::run(command, &path, &mut config, cli.server.as_ref()).await
+        }
+        Command::SignAct => {
+            let signer = match sudo {
+                true => config.sudo().await?.1,
+                false => config.signer().await?,
+            };
+            println!(
+                "{}",
+                sign_act::run(std::io::stdin().lock(), signer.as_ref(), sudo).await?
+            );
+            Ok(())
+        }
+        Command::PublicKeys => {
+            print!("{}", keygen::public_keys(&path, &config).await?);
+            Ok(())
         }
         Command::Prove { operator } => {
             let signer = config.signer().await?;
@@ -366,14 +382,16 @@ async fn run(cli: Cli) -> Result<()> {
 /// takes it for a suspended sudo key, which contests only for itself
 fn check_sudo_flag(command: &Command, sudo: bool) -> Result<()> {
     match (command, sudo) {
-        (Command::Send(_) | Command::Contest { .. }, _) | (Command::BulkSudo { .. }, true) => {
-            Ok(())
-        }
+        (Command::Send(_) | Command::SignAct | Command::Contest { .. }, _)
+        | (Command::BulkSudo { .. }, true) => Ok(()),
         (Command::BulkSudo { .. }, false) => {
             bail!("bulk-sudo needs --sudo: only a tap on the sudo key changes it")
         }
         (_, true) => {
-            bail!("--sudo is for `send`, `bulk-sudo` and `contest` only: nothing else needs a tap")
+            bail!(
+                "--sudo is for `send`, `sign-act`, `bulk-sudo` and `contest` only: nothing else needs \
+                 a tap"
+            )
         }
         (_, false) => Ok(()),
     }
@@ -454,6 +472,7 @@ mod tests {
         for ok in [
             "contest".to_owned(),
             "contest --sudo".to_owned(),
+            "sign-act --sudo".to_owned(),
             "bulk-sudo on --sudo".to_owned(),
             "send --to all --body x --sudo".to_owned(),
             "agents".to_owned(),

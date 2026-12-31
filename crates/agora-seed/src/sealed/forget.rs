@@ -610,7 +610,7 @@ mod tests {
                 // Uploaded: nothing waits
                 let seal = agora_agentkit::state::storage::AgentSeal::new(&dir, id);
                 for item in seal.outbox().await.unwrap() {
-                    seal.mark_sent(item.ord).await.unwrap();
+                    seal.mark_sent(&item).await.unwrap();
                 }
                 if stopped {
                     crate::sealed::stop::stop(&state_dir, &keys, id, "It asked")

@@ -291,6 +291,13 @@ impl ConsentRuntime {
         })
     }
 
+    /// The run's own guarded calls for the `memory` tool, which also know the
+    /// operator's keys, where the configuration lists them.
+    pub fn with_memory_api(mut self, api: Arc<dyn crate::sealed::api::SealedApi>) -> Self {
+        self.memory_api = api;
+        self
+    }
+
     /// Mail the operator on the events [`crate::alerts`] covers.
     /// The run's stop and the registry its signal task reads
     pub fn with_stop(

@@ -727,7 +727,7 @@ pub(crate) mod tests {
     async fn all_sent(dir: &Path, id: AgentId) {
         let seal = AgentSeal::new(dir, id);
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
     }
 

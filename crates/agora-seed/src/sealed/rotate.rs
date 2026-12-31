@@ -386,6 +386,12 @@ pub async fn rotate_keys(
          marker): a rotation now would strand the entries already sealed. Finish it first with \
          `agora-seed sealed-enroll --agent {id}`, then rotate. Nothing was written or sent"
     );
+    if let Some(command) = super::memory::under_way(&AgentSeal::new(&agent_dir, id)).await? {
+        anyhow::bail!(
+            "agent {id} has an erase or a restore that isn't finished, whose entries are signed \
+             with the keys it has now: finish that (`{command}`) first. Nothing was written or sent"
+        );
+    }
     // The session lock either way (`take_idle` holds it and `sealed/lock`
     // for a chained one)
     let _lock = if enrolled {
@@ -890,7 +896,7 @@ pub(crate) mod tests {
         let seal = agora_agentkit::state::storage::AgentSeal::new(dir, id);
         let chain = check::local_entries(&seal).await.unwrap();
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         *api.chain.lock().unwrap() = Ok(chain);
     }
@@ -1143,7 +1149,7 @@ pub(crate) mod tests {
         assert!(keys.rotations(id).unwrap().is_empty());
         let chain = crate::sealed::check::local_entries(&seal).await.unwrap();
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         *api.chain.lock().unwrap() = Ok(chain.clone());
         *api.fail.lock().unwrap() = Some("rotate_key_conflict");

@@ -134,6 +134,7 @@ is sent.
 model, in pages.";
 
 /// The bridge's MCP service, running
+#[derive(Clone)]
 pub struct Served {
     gone: watch::Receiver<bool>,
 }

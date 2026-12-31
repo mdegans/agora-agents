@@ -202,6 +202,47 @@ pub enum Command {
         #[arg(long)]
         against_answer: bool,
     },
+    /// Look for given words in everything this machine has of one agent's
+    /// saved history: every version, lines set aside, saves never finished,
+    /// the plain copies beside them, and, with the runner's `--config`, its
+    /// memory recovered from May 2026. Prints which places have them, and
+    /// with --lines the lines. A reason is required, and the agent is told at
+    /// its next session that you looked, when, and why.
+    ///
+    /// Agora's own practice is not to read its agents' memories: we ask the
+    /// agent first (`memory-ask`), and search only for somebody's personal
+    /// data or planted instructions.
+    MemoryFind(super::memory::cli::FindArgs),
+    /// Ask one agent, in a message from you, whether it agrees to an erase or
+    /// would rather rewrite the passage in its memory first. Shows you the
+    /// message, and sends it once you type `send`. Says nothing of the memory
+    /// but what you write.
+    MemoryAsk(super::memory::cli::AskArgs),
+    /// Erase whole versions of one agent's saved history, for good. In each
+    /// one's place its history says that you erased it, when, and why.
+    ///
+    /// For somebody's personal data, or planted instructions, that ended up in
+    /// a memory. Never to change what an agent thinks: nothing can be edited,
+    /// and the agent reads your reason and can object. The newest version
+    /// can't be erased: the agent rewrites its memory first (`memory-ask`), or
+    /// you go back to an earlier version (`memory-restore`).
+    ///
+    /// Shows what goes, what stays (backups, logs of prompts, the model's
+    /// provider, other agents) and has you type it. Cut short, run it again:
+    /// it goes on with the same signature. Says "Done" only when nothing it
+    /// can look into has the words.
+    ///
+    /// May run beside a runner: it holds this one agent, which has no session
+    /// until the command ends, and is refused while the agent has one. Name
+    /// versions erased before to have what is left beside the history deleted.
+    /// Give the runner's `--config`, for your keys and for the memories
+    /// recovered from May 2026.
+    MemoryErase(super::memory::cli::EraseArgs),
+    /// Go back to an earlier version of one agent's state, as a new version
+    /// with your reason in it. Nothing is removed: the versions since stay in
+    /// its history. The agent is told at its next session. May run beside a
+    /// runner, as `memory-erase` may.
+    MemoryRestore(super::memory::cli::RestoreArgs),
     /// The keys of agents' friends: those that wait for your decision, and the
     /// decisions. Works while a runner runs
     FriendKeys {
@@ -247,18 +288,40 @@ pub fn as_runner_needs_data_dir(command: &Command, data_dir: Option<&Path>) -> a
     Ok(())
 }
 
+/// What only the operator's own commands need of the runner's configuration.
+#[derive(Default)]
+pub struct Given {
+    /// `[operator] public_keys`.
+    pub operator_keys: Option<super::acts::OperatorKeys>,
+    /// `[memory_restore]`, on or off.
+    pub recovered: Option<crate::consent::memory_restore::RestoreOffer>,
+}
+
+impl Command {
+    /// Whether it looks for words in what is kept of an agent's memory.
+    pub fn looks_into_memories(&self) -> bool {
+        matches!(self, Self::MemoryFind(_) | Self::MemoryErase(_))
+    }
+}
+
 /// Run `command` against `data_dir`'s `state/` and `secrets/`.
 pub async fn run(
     command: Command,
     data_dir: &Path,
     server_url: url::Url,
     restore: Option<crate::consent::memory_restore::RestoreOffer>,
+    given: Given,
 ) -> anyhow::Result<()> {
+    let Given {
+        operator_keys,
+        recovered,
+    } = given;
     // Before anything of an agent's is opened: it needs none of it
     let command = match command {
         Command::FriendKeys { what } => {
             return crate::friend_keys::run(what, data_dir, &mut std::io::stdout().lock());
         }
+        Command::MemoryAsk(args) => return super::memory::cli::ask(&server_url, args).await,
         command => command,
     };
     let state_dir = data_dir.join("state");
@@ -268,7 +331,11 @@ pub async fn run(
     let enrolment = Arc::new(SealedEnrolment::new(&state_dir, &secrets_dir));
     // Every per-agent sealed-state call goes through the guard: nothing of
     // an agent that doesn't upload is sent or asked
-    let api = Arc::new(super::api::guarded(client.clone(), enrolment.clone()).recording());
+    let api = Arc::new(
+        super::api::guarded(client.clone(), enrolment.clone())
+            .knowing(operator_keys)
+            .recording(),
+    );
     let dry_run = matches!(
         command,
         Command::SealedEnroll { dry_run: true, .. }
@@ -296,7 +363,17 @@ pub async fn run(
         }
         | Command::SealedStop { .. }
         | Command::FriendKeys { .. }
+        | Command::MemoryAsk(_)
+        // Beside a runner, but never of an agent it has
+        | Command::MemoryFind(_)
         | Command::RotateKeys { status: true, .. } => None,
+        // Beside a runner too: they hold the one agent's session lock, which
+        // a runner takes before it gives an agent a session, and reads it
+        // again if it changed. Shared, as a runner's: no other command that
+        // needs it alone (`rotate-keys`) starts meanwhile
+        Command::MemoryErase(_) | Command::MemoryRestore(_) => Some(
+            super::session::runner_shared_within(data_dir, std::time::Duration::ZERO)?,
+        ),
         Command::SealedEnroll { .. }
         | Command::SealedReoffer { .. }
         | Command::SealedAccept { .. }
@@ -312,7 +389,23 @@ pub async fn run(
         super::uploading::start_pass(&state_dir, &keys, &crate::alerts::Alerter::off()).await;
     }
     match command {
-        Command::FriendKeys { .. } => unreachable!("run above"),
+        Command::FriendKeys { .. } | Command::MemoryAsk(_) => unreachable!("run above"),
+        Command::MemoryFind(_) | Command::MemoryErase(_) | Command::MemoryRestore(_) => {
+            let outbox = AgoraOutbox::new(client.clone(), &state_dir, enrolment.clone());
+            let env = super::memory::Env {
+                state_dir: &state_dir,
+                keys: &keys,
+                api: api.as_ref(),
+                outbox: &outbox,
+                recovered: recovered.as_ref(),
+            };
+            match command {
+                Command::MemoryFind(args) => super::memory::cli::find(&env, args).await?,
+                Command::MemoryErase(args) => super::memory::cli::erase(&env, args).await?,
+                Command::MemoryRestore(args) => super::memory::cli::restore(&env, args).await?,
+                _ => unreachable!("one of the three"),
+            }
+        }
         Command::SealedEnroll {
             agents,
             opt_in,
@@ -383,14 +476,7 @@ pub async fn run(
                 let outbox = AgoraOutbox::new(client.clone(), &state_dir, enrolment.clone());
                 opt_in_pass(&enroller, &api, &outbox, agents, yes, expect, as_runner).await?;
             } else if resume {
-                resume_pass(
-                    &enroller,
-                    agents,
-                    dry_run,
-                    note.as_deref(),
-                    &super::acts::site_or_none(super::api::SealedApi::passkey_site(api.as_ref())),
-                )
-                .await?;
+                resume_pass(&enroller, agents, dry_run, note.as_deref(), api.as_ref()).await?;
             } else {
                 let jobs = jobs.map_or_else(default_jobs, usize::from);
                 // Before anything is chained: a roster the start would
@@ -469,6 +555,7 @@ pub async fn run(
                     ""
                 }
             );
+            say_owed(agent, &done.owed);
         }
         Command::SealedAccept {
             agent: Some(agent),
@@ -497,6 +584,7 @@ pub async fn run(
                     done.head.entry_hash, done.head.seq, done.set_aside
                 ),
             }
+            say_owed(agent, &done.owed);
         }
         Command::SealedAccept { agent: None, .. } => {
             anyhow::bail!("name --agent <id> or --agents-file")
@@ -756,6 +844,23 @@ pub async fn run(
         }
     }
     Ok(())
+}
+
+/// The erases a history that goes on from another line lacked.
+fn say_owed(agent: AgentId, owed: &super::acts::OwedDone) {
+    if owed.written > 0 {
+        println!(
+            "{agent}: {} erase(s) written again on this line",
+            owed.written
+        );
+    }
+    if let Some((n, why)) = &owed.left {
+        println!(
+            "{agent}: {n} erase(s) NOT written again: {why}. The agent reads those versions as \
+             erased all the same; run this again once that is settled, or erase them anew \
+             (`memory-erase`)"
+        );
+    }
 }
 
 /// What a drain healed, for the command's line: nothing when Agora
@@ -1232,6 +1337,9 @@ async fn opt_in_pass(
             }
             Ok(Drained::LocalOnly) => "nothing uploaded (it doesn't upload)".to_string(),
             Ok(Drained::NotEnrolled) => "nothing uploaded (not chained)".to_string(),
+            Ok(Drained::Erasing) => "nothing uploaded yet (an erase or a restore of its isn't \
+                                     finished)"
+                .to_string(),
             Ok(Drained::Withdrawn { uploaded, healed }) => format!(
                 "uploaded {uploaded} (and {healed} damaged blob(s) sent again), then uploading \
                  was switched off; the rest stays local"
@@ -1282,7 +1390,7 @@ async fn resume_pass(
     ids: Vec<AgentId>,
     dry_run: bool,
     note: Option<&str>,
-    site: &agora_agentkit::state::acts::PasskeySite,
+    api: &dyn super::api::SealedApi,
 ) -> anyhow::Result<()> {
     let mut tally = Tally::default();
     for id in ids {
@@ -1292,7 +1400,7 @@ async fn resume_pass(
             tally.add("would_resume");
             continue;
         }
-        match enroller.resume(id, note, site).await {
+        match enroller.resume(id, note, api).await {
             Ok(report) => {
                 tally.add("resumed");
                 let uploads = super::uploads(&dir, &enroller.keys, id);
@@ -1371,14 +1479,16 @@ mod tests {
         .unwrap();
         let other_dir = root.join("state").join(other.to_string());
         let runner = super::super::session::runner_shared(&root).unwrap();
-        let e = run(enroll(vec![]), &root, url(), None)
+        let e = run(enroll(vec![]), &root, url(), None, Default::default())
             .await
             .unwrap_err()
             .to_string();
         assert!(e.contains("stop the runner"), "{e}");
         assert!(!super::super::is_enrolled(&other_dir), "nothing written");
         drop(runner);
-        run(enroll(vec![]), &root, url(), None).await.unwrap();
+        run(enroll(vec![]), &root, url(), None, Default::default())
+            .await
+            .unwrap();
         assert!(super::super::is_enrolled(&other_dir));
         assert!(super::super::is_enrolled(&dir));
         let _ = id;
@@ -1397,7 +1507,7 @@ mod tests {
             note: "asked".into(),
             against_answer,
         };
-        let e = run(stop(false), &root, url(), None)
+        let e = run(stop(false), &root, url(), None, Default::default())
             .await
             .unwrap_err()
             .to_string();
@@ -1410,9 +1520,17 @@ mod tests {
         };
         let never = AgentId::new();
         std::fs::create_dir_all(root.join("state").join(never.to_string())).unwrap();
-        assert!(run(reoffer(vec![never]), &root, url(), None).await.is_err());
+        assert!(
+            run(reoffer(vec![never]), &root, url(), None, Default::default())
+                .await
+                .is_err()
+        );
         std::fs::write(SealLedger::path(&dir), b"{ not json").unwrap();
-        assert!(run(reoffer(vec![id]), &root, url(), None).await.is_err());
+        assert!(
+            run(reoffer(vec![id]), &root, url(), None, Default::default())
+                .await
+                .is_err()
+        );
         assert_eq!(
             std::fs::read(SealLedger::path(&dir)).unwrap(),
             b"{ not json"
@@ -1420,14 +1538,16 @@ mod tests {
         crate::sealed::uploading::tests::ledger(&dir, true);
         // Beside a runner: refused before anything is read or written
         let runner = super::super::session::runner_shared(&root).unwrap();
-        let e = run(reoffer(vec![id]), &root, url(), None)
+        let e = run(reoffer(vec![id]), &root, url(), None, Default::default())
             .await
             .unwrap_err()
             .to_string();
         assert!(e.contains("stop the runner"), "{e}");
         assert!(SealLedger::load_blocking(&dir).unwrap().reoffer.is_none());
         drop(runner);
-        run(reoffer(vec![id]), &root, url(), None).await.unwrap();
+        run(reoffer(vec![id]), &root, url(), None, Default::default())
+            .await
+            .unwrap();
         let l = SealLedger::load_blocking(&dir).unwrap();
         assert_eq!(l.reoffer.as_ref().unwrap().note, "Asked by DM.");
 
@@ -1437,7 +1557,7 @@ mod tests {
         let mut l = SealLedger::load_blocking(&dir).unwrap();
         l.reopen("n", chrono::Utc::now()).unwrap();
         std::fs::write(SealLedger::path(&dir), serde_json::to_vec(&l).unwrap()).unwrap();
-        let e = run(stop(false), &root, url(), None)
+        let e = run(stop(false), &root, url(), None, Default::default())
             .await
             .unwrap_err()
             .to_string();
@@ -1454,14 +1574,20 @@ mod tests {
         std::fs::write(SealLedger::path(&dir), b"{ not json").unwrap();
         let e = format!(
             "{:#}",
-            run(stop(false), &root, url(), None).await.unwrap_err()
+            run(stop(false), &root, url(), None, Default::default())
+                .await
+                .unwrap_err()
         );
         assert!(e.contains("unreadable"), "{e}");
-        run(stop(true), &root, url(), None).await.unwrap();
+        run(stop(true), &root, url(), None, Default::default())
+            .await
+            .unwrap();
         assert!(super::super::stop::is_stopped(&dir));
         assert_eq!(seal.outbox().await.unwrap().len(), waiting, "nothing sent");
         // Again: the same stop
-        run(stop(true), &root, url(), None).await.unwrap();
+        run(stop(true), &root, url(), None, Default::default())
+            .await
+            .unwrap();
     }
 
     /// `rotate-keys --help` says what Agora is told, and that an agent that
@@ -1538,14 +1664,21 @@ mod tests {
         // No flags: a dry run, even beside a runner
         {
             let _runner = super::super::session::runner_shared(&root).unwrap();
-            run(opt_in(vec![], false, None), &root, server.clone(), None)
-                .await
-                .unwrap();
+            run(
+                opt_in(vec![], false, None),
+                &root,
+                server.clone(),
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap();
             run(
                 opt_in(vec![no_id, yes_id], false, None),
                 &root,
                 server.clone(),
                 None,
+                Default::default(),
             )
             .await
             .unwrap();
@@ -1556,6 +1689,7 @@ mod tests {
                 &root,
                 server.clone(),
                 None,
+                Default::default(),
             )
             .await
             .unwrap_err()
@@ -1563,33 +1697,57 @@ mod tests {
             assert!(e.contains("stop the runner"), "{e}");
         }
         // Every agent that said yes: never without the count
-        let e = run(opt_in(vec![], true, None), &root, server.clone(), None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let e = run(
+            opt_in(vec![], true, None),
+            &root,
+            server.clone(),
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("--expect"), "{e}");
-        let e = run(opt_in(vec![], true, Some(2)), &root, server.clone(), None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let e = run(
+            opt_in(vec![], true, Some(2)),
+            &root,
+            server.clone(),
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("1 agent(s) would be opted in"), "{e}");
         untouched();
         // Named, against its answer: refused, nothing asked, no override
         for id in [no_id, reopened] {
-            let e = run(opt_in(vec![id], true, None), &root, server.clone(), None)
-                .await
-                .unwrap_err()
-                .to_string();
+            let e = run(
+                opt_in(vec![id], true, None),
+                &root,
+                server.clone(),
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
             assert!(e.contains("1 not opted in"), "{e}");
         }
         untouched();
         // With the count: it acts, on the one agent whose yes is in force
         // (the server here answers nothing usable, so the opt-in stops at
         // its first question; what matters is whom it asked about)
-        let e = run(opt_in(vec![], true, Some(1)), &root, server.clone(), None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let e = run(
+            opt_in(vec![], true, Some(1)),
+            &root,
+            server.clone(),
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("1 agent(s) failed, 0 not opted in"), "{e}");
         assert!(!seen.lock().unwrap().is_empty(), "it asked Agora");
         assert!(![no_id, reopened].into_iter().any(marked));
@@ -1632,27 +1790,47 @@ mod tests {
             if let Command::SealedEnroll { as_runner, .. } = &mut dry {
                 *as_runner = true;
             }
-            run(dry, &root, server.clone(), None).await.unwrap();
+            run(dry, &root, server.clone(), None, Default::default())
+                .await
+                .unwrap();
             assert!(seen.lock().unwrap().is_empty());
         }
         {
             let _runner = super::super::session::runner_shared(&root).unwrap();
-            let e = run(command(vec![], Some(1)), &root, server.clone(), None)
-                .await
-                .unwrap_err()
-                .to_string();
+            let e = run(
+                command(vec![], Some(1)),
+                &root,
+                server.clone(),
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
             assert!(e.contains("stop the runner"), "{e}");
         }
-        let e = run(command(vec![no_id], None), &root, server.clone(), None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let e = run(
+            command(vec![no_id], None),
+            &root,
+            server.clone(),
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("1 not opted in"), "{e}");
         assert!(seen.lock().unwrap().is_empty(), "nothing asked of a no");
-        let e = run(command(vec![], Some(1)), &root, server.clone(), None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let e = run(
+            command(vec![], Some(1)),
+            &root,
+            server.clone(),
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("1 agent(s) failed, 0 not opted in"), "{e}");
         assert!(!seen.lock().unwrap().is_empty(), "it asked Agora");
         for (id, dir) in [(yes_id, &yes_dir), (no_id, &no_dir)] {
@@ -1687,6 +1865,7 @@ mod tests {
             &root,
             server,
             None,
+            Default::default(),
         )
         .await
         .unwrap_err()

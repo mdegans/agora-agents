@@ -53,6 +53,7 @@ pub mod api;
 pub mod auto;
 pub mod check;
 pub mod cli;
+// `memory-erase` will be its only caller
 pub mod crash;
 #[cfg(test)]
 mod crash_tests;
@@ -68,6 +69,7 @@ pub mod history_index;
 pub mod inclusion;
 pub mod keys;
 pub mod lost;
+pub mod memory;
 pub mod memory_tool;
 pub mod notice;
 #[cfg(test)]

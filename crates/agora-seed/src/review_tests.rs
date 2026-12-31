@@ -32,6 +32,7 @@ async fn enroll(root: &std::path::Path, dry_run: bool) -> anyhow::Result<()> {
         root,
         url::Url::parse("http://127.0.0.1:9").unwrap(),
         None,
+        Default::default(),
     )
     .await
 }
@@ -417,6 +418,7 @@ async fn a_start_never_begins_a_roster_over_chained_agents() {
         &root,
         url::Url::parse("http://127.0.0.1:9").unwrap(),
         None,
+        Default::default(),
     )
     .await
     .unwrap();
@@ -512,7 +514,7 @@ async fn an_agent_uploading_under_the_old_build_upgrades_by_the_documented_steps
     let seal = agora_agentkit::state::storage::AgentSeal::new(&dir, id);
     // As the old build left it: everything uploaded, then the old marker
     for item in seal.outbox().await.unwrap() {
-        seal.mark_sent(item.ord).await.unwrap();
+        seal.mark_sent(&item).await.unwrap();
     }
     sealed::uploading::tests::old_marker(&dir);
     sealed::uploading::tests::ledger(&dir, true);
@@ -575,6 +577,7 @@ async fn an_agent_uploading_under_the_old_build_upgrades_by_the_documented_steps
         &root,
         url::Url::parse("http://127.0.0.1:9").unwrap(),
         None,
+        Default::default(),
     )
     .await
     .unwrap();

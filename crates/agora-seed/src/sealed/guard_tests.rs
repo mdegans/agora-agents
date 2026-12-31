@@ -30,7 +30,7 @@ async fn on_agora(api: &FakeApi, dir: &Path, id: AgentId) {
     let seal = AgentSeal::new(dir, id);
     *api.chain.lock().unwrap() = Ok(check::local_entries(&seal).await.unwrap());
     for item in seal.outbox().await.unwrap() {
-        seal.mark_sent(item.ord).await.unwrap();
+        seal.mark_sent(&item).await.unwrap();
     }
     for f in std::fs::read_dir(dir.join("sealed/blobs")).unwrap() {
         let f = f.unwrap();

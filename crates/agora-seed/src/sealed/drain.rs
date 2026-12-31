@@ -96,6 +96,8 @@ pub enum DrainOutcome {
     /// Uploading was switched off mid-drain, after `uploaded`, and after
     /// `healed` damaged blobs were sent again.
     Withdrawn { uploaded: usize, healed: usize },
+    /// An operator's erase or restore isn't finished: nothing sent until it is.
+    Erasing,
     /// The upload failed (retried at the next wake, or held after a 422).
     Failed,
 }
@@ -596,6 +598,14 @@ impl Drainer {
                 return self.record(id, DrainOutcome::LocalOnly);
             }
             Ok(Drained::NotEnrolled) => return self.record(id, DrainOutcome::NotEnrolled),
+            Ok(Drained::Erasing) => {
+                tracing::warn!(
+                    event_type = "sealed_state_upload_waits_for_erase",
+                    agent_id = %id,
+                    "an erase or a restore of the agent's isn't finished: nothing sent until it is"
+                );
+                return self.record(id, DrainOutcome::Erasing);
+            }
             Ok(Drained::Withdrawn { uploaded, healed }) => {
                 tracing::info!(
                     event_type = "sealed_state_upload_withdrawn",
@@ -648,13 +658,15 @@ impl Drainer {
                 .detail(
                     "why",
                     match why {
-                        ActWaits::NotTaken => {
-                            "Agora doesn't take erased or brought-back versions yet; nothing to do here"
-                        }
-                        ActWaits::NotAuthorised => {
-                            "the key that signed the act isn't one of the operator's in effect: it \
-                             has to be signed again with one that is"
-                        }
+                        ActWaits::NotAuthorised => format!(
+                            "{}. `sealed-accept --rebase` lets its history go on from Agora's, and \
+                             then it can be done again with a key in effect",
+                            super::acts::no_words(why)
+                        ),
+                        why => format!(
+                            "{}. Nothing to do here: a later upload sends it",
+                            super::acts::no_words(why)
+                        ),
                     },
                 ),
             );
@@ -926,7 +938,7 @@ mod tests {
         let (stopped, _, stopped_dir) = crate::sealed::check::tests::enrolled(&root).await;
         let seal = AgentSeal::new(&stopped_dir, stopped);
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         crate::sealed::stop::stop(&state_dir, &keys, stopped, "asked")
             .await
@@ -1567,14 +1579,19 @@ mod tests {
     async fn an_act_agora_does_not_take_is_alerted_and_tried_again() {
         for (status, code, why) in [
             (
+                "403 Forbidden",
+                "act_key_too_new",
+                "only after 2027-01-02 03:04 UTC. Nothing to do here",
+            ),
+            (
                 "428 Precondition Required",
                 "acts_not_taken",
-                "nothing to do here",
+                "Nothing to do here",
             ),
             (
                 "403 Forbidden",
                 "act_not_authorised",
-                "it has to be signed again",
+                "done again with a key in effect",
             ),
         ] {
             let root = crate::sealed::TestDir::new("drain-act-waits");
@@ -1620,7 +1637,12 @@ mod tests {
                             }
                             (
                                 status,
-                                serde_json::json!({ "error": "not yet", "code": code }),
+                                match code {
+                                    "act_key_too_new" => serde_json::json!({
+                                    "error": "not yet", "code": code, "until": "2027-01-02T03:04:05Z",
+                                    }),
+                                    _ => serde_json::json!({ "error": "not yet", "code": code }),
+                                },
                             )
                         };
                         let body = body.to_string();

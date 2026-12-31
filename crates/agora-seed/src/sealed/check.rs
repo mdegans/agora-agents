@@ -39,7 +39,7 @@ use agora_agentkit::ids::{AgentId, GovernanceLogId};
 use agora_agentkit::state::SignedStateEntry;
 use agora_agentkit::state::storage::{AgentSeal, Recovery};
 use agora_agentkit::state::verify::{HeadRef, HeadStatus, head_status, verify_chain};
-use agora_agentkit::state::versions::Versions;
+use agora_agentkit::state::versions::{SealedCopy, Versions};
 
 use super::KeyStore;
 use super::api::SealedApi;
@@ -51,7 +51,7 @@ use agora_agentkit::reactor::seed::memory::short_head;
 
 /// What checked it, as the verdict line names it. Pinned to the agentkit
 /// in `Cargo.lock` by `the_verifier_is_the_locked_agentkit`.
-pub const VERIFIER: &str = "git:agora-agentkit:v0.211.0:src/state/verify.rs";
+pub const VERIFIER: &str = "git:agora-agentkit:v0.212.0:src/state/verify.rs";
 
 /// Why uploads are held this run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,6 +392,35 @@ pub async fn local_entries(seal: &AgentSeal) -> Result<Vec<SignedStateEntry>, St
     let mut items = seal.sent().await.map_err(|e| e.to_string())?;
     items.extend(seal.outbox().await.map_err(|e| e.to_string())?);
     Ok(items.into_iter().map(|i| i.entry).collect())
+}
+
+/// agentkit's file of [`FromAgora`], in `sealed/`.
+pub const FROM_AGORA: &str = "from_agora.json";
+
+/// What another machine wrote on Agora's line, as agentkit keeps it here.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct FromAgora {
+    pub entries: Vec<SignedStateEntry>,
+}
+
+/// [`local_entries`], and those another machine wrote that agentkit kept here
+/// from Agora's line (`sealed/from_agora.json`, `AgentSeal::rebase_onto`).
+pub async fn known_entries(seal: &AgentSeal) -> Result<Vec<SignedStateEntry>, String> {
+    let mut out = local_entries(seal).await?;
+    let path = seal.dir().join(FROM_AGORA);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let kept: FromAgora = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("{} doesn't parse ({:?})", path.display(), e.classify()))?;
+            let have: std::collections::HashSet<Sha256Hex> =
+                out.iter().map(|e| e.entry_hash()).collect();
+            let more = kept.entries.into_iter();
+            out.extend(more.filter(|e| !have.contains(&e.entry_hash())));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    Ok(out)
 }
 
 /// `1234567` as `1,234,567`: agentkit's one copy.
@@ -1493,6 +1522,9 @@ pub struct Found {
     pub unopenable: Option<Unopenable>,
     /// An erase cut short ([`Unfinished`]); only a full check looks.
     pub unfinished: Option<Unfinished>,
+    /// An erase on the line that nobody saw to here: another machine's
+    /// ([`super::memory::erase::has_unsettled`]); only a full check looks.
+    pub unsettled: bool,
 }
 
 /// [`check_with`], given the roster's last full verification of the agent
@@ -1955,11 +1987,12 @@ async fn check_chain(
         if upload == Upload::Never {
             found.vouch = vouch_of(&seal, &line, found.unopenable).await;
         }
-        let unfinished = unfinished(&seal, &line).await;
+        let unfinished = unfinished(&seal, &line, keys, &super::acts::Signers::of(server)).await;
         let mut summary = LineSummary::of(&line);
         // Read as erased, so counted as that
         summary.erased += unfinished.owed;
         found.unfinished = (unfinished != Unfinished::default()).then_some(unfinished);
+        found.unsettled = super::memory::erase::has_unsettled(&seal, &line);
         (line, entries, fetched, summary)
     };
 
@@ -1971,6 +2004,21 @@ async fn check_chain(
     {
         seat.push(text);
         notice = true;
+    }
+    match super::memory::told::load(agent_dir) {
+        Ok(told) => {
+            if let Some(text) = super::memory::told::line(&told) {
+                seat.push(text);
+                notice = true;
+            }
+        }
+        Err(e) => tracing::error!(
+            event_type = "operator_told_unread",
+            agent_id = %id,
+            error = %e,
+            "what an operator did to the agent's saved history couldn't be read, so the agent \
+             isn't told of it"
+        ),
     }
     // Against the head when this state isn't it (a failed seal), else
     // against the version before it
@@ -2389,6 +2437,9 @@ pub struct Unfinished {
     pub owed: usize,
     /// Sealed files of erased versions that are still here.
     pub left: usize,
+    /// Entries of an erase whose content the line needs and this machine
+    /// lacks: a version stored again, or a reason. A start fetches them.
+    pub to_fetch: usize,
     /// A record that has to be read to tell couldn't be. Alone, no sign of an
     /// erase at all ([`unread_summary`]).
     pub unread: bool,
@@ -2397,47 +2448,26 @@ pub struct Unfinished {
 impl Unfinished {
     /// Whether an erase was found to be unfinished.
     pub fn found(self) -> bool {
-        self.owed + self.left > 0
+        self.owed + self.left + self.to_fetch > 0
     }
 }
 
 /// What is [`Unfinished`] of the erases in `line`. Reads only names and
 /// entries, and nothing more than the set-aside ones where no version was
 /// ever erased.
-async fn unfinished(seal: &AgentSeal, line: &[SignedStateEntry]) -> Unfinished {
-    // With what a rebase cut short had fetched ([`super::acts::FETCHED`])
+async fn unfinished(
+    seal: &AgentSeal,
+    line: &[SignedStateEntry],
+    keys: &KeyStore,
+    signers: &super::acts::Signers,
+) -> Unfinished {
     let mut unread = false;
-    let fetched = super::acts::fetched(seal).unwrap_or_else(|e| {
-        tracing::error!(
-            event_type = "sealed_state_fetched_unread",
-            agent_id = %seal.agent_id(),
-            error = %e,
-            "what a rebase had fetched of an erased version couldn't be read"
-        );
-        unread = true;
-        Vec::new()
-    });
     let left = Versions::of(line)
         .erased_blobs()
         .into_iter()
-        .chain(fetched)
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
         .filter(|sha| std::fs::exists(seal.dir().join("blobs").join(sha.to_hex())).unwrap_or(false))
         .count();
-    let aside = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
-    let erased_aside =
-        ["outbox", "sent"]
-            .iter()
-            .any(|sub| match std::fs::read_dir(seal.dir().join(sub)) {
-                Ok(files) => files.flatten().any(|f| {
-                    f.path()
-                        .extension()
-                        .is_some_and(|x| x == "displaced" || x == "lost")
-                }),
-                Err(e) => !aside(&e),
-            });
-    let owed = match erased_aside {
+    let owed = match has_set_aside(seal) {
         false => 0,
         true => match seal.owed_tombstones(line).await {
             Ok(owed) => owed.len(),
@@ -2455,7 +2485,44 @@ async fn unfinished(seal: &AgentSeal, line: &[SignedStateEntry]) -> Unfinished {
             }
         },
     };
-    Unfinished { owed, left, unread }
+    let to_fetch = to_fetch(seal, line, keys, signers).await;
+    Unfinished {
+        owed,
+        left,
+        to_fetch,
+        unread,
+    }
+}
+
+/// [`Unfinished::to_fetch`]. Asked only of a line with a mark on it.
+async fn to_fetch(
+    seal: &AgentSeal,
+    line: &[SignedStateEntry],
+    keys: &KeyStore,
+    signers: &super::acts::Signers,
+) -> usize {
+    let id = seal.agent_id();
+    if !line.iter().any(|e| super::acts::is_mark(e.entry.kind)) {
+        return 0;
+    }
+    let (Some(k), Ok(Some(trusted))) = (keys.seal_keys(id), keys.trusted(id)) else {
+        return 0;
+    };
+    match seal
+        .check_erase(&k, line, &trusted, signers.operator(), &[], &[])
+        .await
+    {
+        Ok(check) => check.to_fetch.len(),
+        Err(e) => {
+            tracing::warn!(
+                event_type = "sealed_state_erase_unchecked",
+                agent_id = %id,
+                error = %e,
+                "whether everything an erase needs is on this machine couldn't be told"
+            );
+            0
+        }
+    }
 }
 
 /// The run's one alert for agents with a record of their sealed history that
@@ -2505,9 +2572,16 @@ pub fn unfinished_summary(agents: &[(AgentId, String, Unfinished)]) -> Option<Al
             "agent",
             format!(
                 "{name} ({id}): {} tombstone(s) to write again, {} sealed file(s) of erased \
-                 versions still here{}",
+                 versions still here{}{}",
                 u.owed,
                 u.left,
+                match u.to_fetch {
+                    0 => String::new(),
+                    n => format!(
+                        ", {n} version(s) stored again or reason(s) that aren't here and couldn't \
+                         be fetched from Agora"
+                    ),
+                },
                 if u.unread {
                     "; a record of its history couldn't be read, so there may be more (the \
                      run log names it)"
@@ -2556,12 +2630,32 @@ async fn openable(
     use sha2::Digest as _;
     let here: std::collections::HashSet<Sha256Hex> = held.iter().map(|e| e.entry_hash()).collect();
     let versions = Versions::of(line);
-    // The entries the versions open from: where each is stored now, and
-    // the keyframe it is a difference against
-    let needed: std::collections::HashSet<Sha256Hex> = versions
+    // Versions erased on a line set aside since: they, and what hangs on
+    // them, are read as the `memory` tool reads them
+    let aside: std::collections::HashSet<Sha256Hex> = if has_set_aside(seal) {
+        let records = super::records::Records::all(seal);
+        records.log_unread(seal.agent_id(), "telling which versions can be opened");
+        super::acts::erasures(records.items.iter().map(|i| &i.entry), known)
+            .into_keys()
+            .collect()
+    } else {
+        Default::default()
+    };
+    // Each version still there, and where it is stored now
+    let stored: Vec<(Sha256Hex, SealedCopy)> = versions
         .iter()
-        .filter_map(|v| versions.copy_of(&v.head.entry_hash))
-        .flat_map(|c| std::iter::once(c.entry.entry_hash).chain(c.base))
+        .filter(|v| !aside.contains(&v.head.entry_hash))
+        .filter_map(|v| {
+            let copy = super::version::copy_past_erased(line, &versions, v, &aside)
+                .filter(|_| v.erased_by.is_none())?;
+            Some((v.head.entry_hash, *copy))
+        })
+        .collect();
+    // The entries they open from, with the keyframe each is a difference
+    // against
+    let needed: std::collections::HashSet<Sha256Hex> = stored
+        .iter()
+        .flat_map(|(_, c)| std::iter::once(c.entry.entry_hash).chain(c.base))
         .collect();
     let (mut missing, mut damaged, mut reasons) = (0, 0, 0);
     let mut bad: std::collections::HashSet<Sha256Hex> = Default::default();
@@ -2594,60 +2688,40 @@ async fn openable(
     if bad.is_empty() {
         return None;
     }
-    // Something is missing: was it erased on a line set aside since?
-    let aside = match held_aside(seal) {
-        Ok(entries) => super::acts::erasures(&entries, known),
-        Err(e) => {
-            tracing::warn!(
-                agent_id = %seal.agent_id(),
-                error = %format!("{e:#}"),
-                "the entries set aside couldn't be read; a version erased there counts as missing"
-            );
-            HashMap::new()
-        }
-    };
     let state_at: HashMap<Sha256Hex, i64> = line
         .iter()
         .map(|e| (e.entry_hash(), e.entry.state_at))
         .collect();
-    let cant: Vec<i64> = versions
+    let cant: Vec<i64> = stored
         .iter()
-        .filter_map(|v| Some((v, versions.copy_of(&v.head.entry_hash)?)))
         .filter(|(_, c)| !sent.contains(&c.entry.entry_hash))
         .filter(|(_, c)| {
             bad.contains(&c.entry.entry_hash) || c.base.is_some_and(|b| bad.contains(&b))
         })
-        .filter(|(v, _)| !aside.contains_key(&v.head.entry_hash))
-        .filter_map(|(v, _)| state_at.get(&v.head.entry_hash).copied())
+        .filter_map(|(version, _)| state_at.get(version).copied())
         .collect();
-    let erased_aside = versions
-        .iter()
-        .filter(|v| aside.contains_key(&v.head.entry_hash))
-        .filter_map(|v| versions.copy_of(&v.head.entry_hash))
-        .filter(|c| bad.contains(&c.entry.entry_hash))
-        .count();
-    if cant.is_empty() && reasons == 0 {
-        return None;
-    }
     Some(Unopenable {
         versions: cant.len(),
         earliest: cant.iter().copied().min().unwrap_or_default(),
-        missing: missing - erased_aside.min(missing),
+        missing,
         damaged,
         reasons,
     })
 }
 
-/// Every entry a fork, a rebase or a resolution set aside here.
-fn held_aside(seal: &AgentSeal) -> anyhow::Result<Vec<SignedStateEntry>> {
-    let mut out: Vec<SignedStateEntry> = super::lost::displaced_items(seal)?
-        .into_iter()
-        .map(|i| i.entry)
-        .collect();
-    for (_, intent) in super::lost::resolutions(seal)? {
-        out.extend(intent.items.into_iter().map(|i| i.entry));
-    }
-    Ok(out)
+/// Whether a fork, a rebase or a loss set anything aside in `sealed/`. A
+/// directory that can't be listed may hold some.
+fn has_set_aside(seal: &AgentSeal) -> bool {
+    ["outbox", "sent"]
+        .iter()
+        .any(|sub| match std::fs::read_dir(seal.dir().join(sub)) {
+            Ok(files) => files.flatten().any(|f| {
+                f.path()
+                    .extension()
+                    .is_some_and(|x| x == "displaced" || x == "lost")
+            }),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        })
 }
 
 /// The run's one alert for agents with versions that can't be opened
@@ -4322,7 +4396,7 @@ pub(crate) mod tests {
         // last version: the head is missing there
         let seal = AgentSeal::new(&dir, id);
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         *server.chain.lock().unwrap() = Ok(vec![mine[0].clone()]);
         let out = check(
@@ -4691,7 +4765,7 @@ pub(crate) mod tests {
         let seal = AgentSeal::new(&dir, id);
         let items = seal.outbox().await.unwrap();
         // Genesis uploaded; the snapshot (the head) waits
-        seal.mark_sent(items[0].ord).await.unwrap();
+        seal.mark_sent(&items[0]).await.unwrap();
         let sent = local_entries(&seal).await.unwrap();
         let api = server(vec![sent[0].clone()]);
         for e in std::fs::read_dir(dir.join("sealed/outbox")).unwrap() {
@@ -5636,7 +5710,7 @@ pub(crate) mod tests {
         let (id, keys, dir) = enrolled_local(&root).await;
         let seal = AgentSeal::new(&dir, id);
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         assert_eq!(Upload::of(&dir, &keys, id), Upload::Never);
         let api = crate::sealed::api::fake::guarded(&root);
@@ -5671,7 +5745,7 @@ pub(crate) mod tests {
         let (id, keys, dir) = enrolled(&root).await;
         let seal = AgentSeal::new(&dir, id);
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         let api = crate::sealed::api::fake::guarded(&root);
         *api.chain.lock().unwrap() = Ok(sealed_chain(&dir, id).await);
@@ -5719,7 +5793,7 @@ pub(crate) mod tests {
         let (id, keys, dir) = enrolled(&root).await;
         let seal = AgentSeal::new(&dir, id);
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         let api = crate::sealed::api::fake::guarded(&root);
         *api.chain.lock().unwrap() = Ok(sealed_chain(&dir, id).await);
@@ -5864,7 +5938,7 @@ pub(crate) mod tests {
         let (id, keys, dir) = enrolled(&root).await;
         let seal = AgentSeal::new(&dir, id);
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         for f in std::fs::read_dir(dir.join("sealed/blobs")).unwrap() {
             std::fs::remove_file(f.unwrap().path()).unwrap();

@@ -335,6 +335,13 @@ mod tests {
         all.extend(crate::sealed::version::agent_texts());
         all.extend(crate::sealed::acts::agent_texts());
         all.extend(crate::sealed::lost::agent_texts());
+        all.extend(crate::sealed::memory::told::agent_texts());
+        all.extend(crate::sealed::memory::recovered::agent_texts());
+        all.push(Text::new(
+            "memory::ask::message",
+            To::Any,
+            crate::sealed::memory::ask::message("A post of 12 December quoted a person's address."),
+        ));
         all.extend(crate::sealed::stop::agent_texts());
         all.extend(crate::sealed::sizes::agent_texts());
         all.push(Text::new(
@@ -559,6 +566,9 @@ mod tests {
             "not_found",
             "version::UNREACHABLE",
             "lost::kept_text",
+            "told::line",
+            "recovered::line",
+            "memory::ask::message",
             "Stopped::line",
             "sizes::drop_lines",
             "alerts::told",
@@ -587,7 +597,28 @@ mod tests {
     #[test]
     fn every_string_constant_is_classified() {
         // (file, its source, agent-facing constants, the rest)
-        let files: [(&str, &str, &[&str], &[&str]); 16] = [
+        let files: [(&str, &str, &[&str], &[&str]); 19] = [
+            (
+                "sealed/memory/told.rs",
+                include_str!("memory/told.rs"),
+                &["OBJECT", "OBJECT_TO_ERASE", "REST_STAYS"],
+                &["FILE"],
+            ),
+            (
+                "sealed/memory/ask.rs",
+                include_str!("memory/ask.rs"),
+                &[],
+                &["PHRASE"],
+            ),
+            (
+                "sealed/memory/erase.rs",
+                include_str!("memory/erase.rs"),
+                &[],
+                // The operator's
+                &[
+                    "DIR", "PENDING", "STAYS", "OFF", "STOPPED", "CURRENT", "SETTLED",
+                ],
+            ),
             (
                 "consent/sealed_state/prompt.rs",
                 include_str!("../consent/sealed_state/prompt.rs"),
@@ -641,7 +672,7 @@ mod tests {
                     // Named in every verdict: the file and commit
                     "VERIFIER",
                 ],
-                &[],
+                &["FROM_AGORA"],
             ),
             (
                 "sealed/notice.rs",
@@ -664,6 +695,7 @@ mod tests {
                     "UNREADABLE",
                     "NOT_FETCHED",
                     "NOT_HERE",
+                    "ERASE_DAMAGED",
                     "NOT_HELD",
                     "HELD_NOT_SHOWN",
                     "HELD_UNCHECKED",
@@ -692,6 +724,7 @@ mod tests {
                     "BACK_SET_ASIDE",
                     "BACK_SET_ASIDE_CHECKED",
                     "KEY_NOT_KNOWN",
+                    "KEY_NOT_LISTED",
                     "NOT_SIGNED",
                     "PASSKEY_NOT_GOOD",
                     "NO_SITE",
@@ -705,7 +738,8 @@ mod tests {
                     "THIS_ERASED",
                     "THIS_UNOPENED",
                 ],
-                &["FETCHED"],
+                // The operator's
+                &["KEYS_NOT_LISTED", "KEYS_NEEDED"],
             ),
             (
                 "sealed/lost.rs",
@@ -739,7 +773,12 @@ mod tests {
                 &[],
                 // Reasons kept for the log; the `memory` tool maps them
                 // to its own words (`held_not_shown`)
-                &["PAST_DEADLINE", "LEFT_UNCHECKED", "LEFT_UNVERIFIED"],
+                &[
+                    "PAST_DEADLINE",
+                    "LEFT_UNCHECKED",
+                    "LEFT_UNVERIFIED",
+                    "DAMAGED_RECORD",
+                ],
             ),
         ];
         for (file, source, facing, rest) in files {

@@ -22,7 +22,7 @@ use agora_agentkit::enums::StateEntryKind;
 use agora_agentkit::govlog::Sha256Hex;
 use agora_agentkit::ids::AgentId;
 use agora_agentkit::reactor::seed::memory::SameAsBefore;
-use agora_agentkit::state::acts::{ActError, PasskeySite, SealedStateAct};
+use agora_agentkit::state::acts::{ActError, SealedStateAct};
 use agora_agentkit::state::codec;
 use agora_agentkit::state::crypto::open_entry_blob;
 use agora_agentkit::state::storage::{
@@ -364,6 +364,36 @@ pub async fn open_reach(
         .map(|o| o.state)
 }
 
+/// Where to open `version` of `line`. agentkit's rule
+/// ([`Versions::copy_of`]), but with tombstones held off the line
+/// (`erased_aside`): the version's own place, or else the last it was stored
+/// in, that depends on nothing erased by one either.
+pub fn copy_past_erased<'v>(
+    line: &[SignedStateEntry],
+    versions: &'v Versions,
+    version: &'v Version,
+    erased_aside: &std::collections::HashSet<Sha256Hex>,
+) -> Option<&'v SealedCopy> {
+    let by_rule = versions.copy_of(&version.head.entry_hash);
+    if erased_aside.is_empty() {
+        return by_rule;
+    }
+    let opens = |c: &&SealedCopy| {
+        c.base.is_none_or(|base| {
+            let holds = line
+                .iter()
+                .find(|e| e.entry_hash() == base)
+                .filter(|e| super::acts::is_mark(e.entry.kind))
+                .and_then(|e| e.entry.target)
+                .unwrap_or(base);
+            !erased_aside.contains(&holds) && !versions.is_erased(&holds)
+        })
+    };
+    let own = version.copies().first().filter(opens);
+    own.or_else(|| version.copies().iter().rfind(opens))
+        .or(by_rule)
+}
+
 /// Opens one agent's sealed versions, one after another: blobs looked for
 /// in each of its seals in turn, then on Agora, and the last keyframe
 /// opened kept for the deltas after it (consecutive versions mostly share
@@ -424,9 +454,7 @@ impl<'a> Opener<'a> {
                 tombstone.seq
             );
         }
-        let copy = *self
-            .copy_past_erased(line, versions, version)
-            .or_else(|| versions.copy_of(&entry.entry_hash()))
+        let copy = *copy_past_erased(line, versions, version, &self.erased_aside)
             .context("nothing it was stored in opens")?;
         let stored = line
             .iter()
@@ -451,33 +479,6 @@ impl<'a> Opener<'a> {
         })
         .await
         .context("the parsing task failed")?
-    }
-
-    /// With tombstones off the line ([`Self::erased_aside`]): the version's
-    /// own place, or else the last it was stored in, that depends on nothing
-    /// erased by one.
-    fn copy_past_erased<'v>(
-        &self,
-        line: &[SignedStateEntry],
-        versions: &Versions,
-        version: &'v Version,
-    ) -> Option<&'v SealedCopy> {
-        if self.erased_aside.is_empty() {
-            return None;
-        }
-        let opens = |c: &&SealedCopy| {
-            c.base.is_none_or(|base| {
-                let holds = line
-                    .iter()
-                    .find(|e| e.entry_hash() == base)
-                    .filter(|e| super::acts::is_mark(e.entry.kind))
-                    .and_then(|e| e.entry.target)
-                    .unwrap_or(base);
-                !self.erased_aside.contains(&holds) && !versions.is_erased(&holds)
-            })
-        };
-        let own = version.copies().first().filter(opens);
-        own.or_else(|| version.copies().iter().rfind(opens))
     }
 
     /// The act a tombstone holds, if it is about that tombstone's version.
@@ -535,9 +536,9 @@ impl<'a> Opener<'a> {
         }
     }
 
-    /// Where a passkey must have signed for this Agora.
-    pub fn site(&self) -> Option<PasskeySite> {
-        self.api.passkey_site()
+    /// Whose acts count here.
+    pub fn signers(&self) -> super::acts::Signers {
+        super::acts::Signers::of(self.api)
     }
 
     async fn plaintext(
@@ -603,7 +604,21 @@ pub async fn verified_line_cached(
     chain: &mut ChainCache,
 ) -> anyhow::Result<Vec<SignedStateEntry>> {
     let entries = local_entries(seal).await.map_err(anyhow::Error::msg)?;
-    let line = match main_line(&entries, &head.head.entry_hash) {
+    let mut line = main_line(&entries, &head.head.entry_hash);
+    if line.is_none() {
+        // Through what another machine wrote, kept here since a rebase. A
+        // damaged copy of that stops nothing: Agora has those entries
+        match super::check::known_entries(seal).await {
+            Ok(known) => line = main_line(&known, &head.head.entry_hash),
+            Err(e) => tracing::warn!(
+                event_type = "sealed_elsewhere_unread",
+                agent_id = %id,
+                error = %e,
+                "the entries another machine wrote couldn't be read here; asking Agora"
+            ),
+        }
+    }
+    let line = match line {
         Some(line) => line,
         None if !reach(seal.dir().parent().unwrap_or(seal.dir()), keys, id).on_agora() => {
             anyhow::bail!(
@@ -641,6 +656,60 @@ pub async fn verified_line_cached(
         report.problems
     );
     Ok(line)
+}
+
+/// `sealed/from_agora.json`, which agentkit keeps after a rebase or an erase,
+/// and which every one of its readers stops at if it is damaged: the damaged
+/// one is kept beside, and it is written again from the verified line. Where
+/// that can't be had now, it is left for the next time, and logged. `true`: it
+/// was written again. Takes the agent's `sealed/lock`.
+pub async fn mend_elsewhere(
+    seal: &AgentSeal,
+    keys: &KeyStore,
+    api: &dyn SealedApi,
+    id: AgentId,
+) -> bool {
+    let path = seal.dir().join(super::check::FROM_AGORA);
+    let damaged = |bytes: &[u8]| serde_json::from_slice::<super::check::FromAgora>(bytes).is_err();
+    if !std::fs::read(&path).is_ok_and(|b| damaged(&b)) {
+        return false;
+    }
+    let work = async || -> anyhow::Result<std::path::PathBuf> {
+        let head = seal.head().await?.context("sealed/head.json is missing")?;
+        let line = verified_line(seal, keys, api, id, &head).await?;
+        let here = local_entries(seal).await.map_err(anyhow::Error::msg)?;
+        let entries = line.into_iter().filter(|e| !here.contains(e)).collect();
+        let _lock = seal.lock().await?;
+        let bytes = std::fs::read(&path)?;
+        anyhow::ensure!(damaged(&bytes), "another process wrote it again");
+        let at = chrono::Utc::now().format(super::STAMP_FORMAT);
+        let beside = path.with_file_name(format!("from_agora.damaged.{at}.json"));
+        super::write_private(&beside, &bytes)?;
+        let again = super::check::FromAgora { entries };
+        super::write_private(&path, &serde_json::to_vec_pretty(&again)?)?;
+        Ok(beside)
+    };
+    match work().await {
+        Ok(beside) => {
+            tracing::warn!(
+                event_type = "sealed_elsewhere_written_again",
+                agent_id = %id,
+                damaged = %beside.display(),
+                "sealed/from_agora.json was damaged; written again from the verified line"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::error!(
+                event_type = "sealed_elsewhere_damaged",
+                agent_id = %id,
+                error = %format!("{e:#}"),
+                "sealed/from_agora.json is damaged and couldn't be written again; the next start \
+                 tries again"
+            );
+            false
+        }
+    }
 }
 
 /// The main line to `head.json`'s head, verified, and its newest snapshot
@@ -738,7 +807,7 @@ mod tests {
             // Uploaded: nothing waits
             let seal = AgentSeal::new(&dir, id);
             for item in seal.outbox().await.unwrap() {
-                seal.mark_sent(item.ord).await.unwrap();
+                seal.mark_sent(&item).await.unwrap();
             }
             (id, keys, dir)
         };

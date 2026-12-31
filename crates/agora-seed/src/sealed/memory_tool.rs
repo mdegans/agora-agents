@@ -701,6 +701,10 @@ const NOT_FETCHED: &str = "its sealed files couldn't be fetched";
 /// be opened: its blob isn't here whole, and nothing is asked of Agora.
 const NOT_HERE: &str = "its sealed files on your operator's machine are missing or damaged";
 
+/// Why one couldn't be opened, where a record of an erase is damaged.
+const ERASE_DAMAGED: &str = "it seems to have been erased, or stored with one that was, but the \
+     record that says so on your operator's machine is damaged";
+
 /// What `show` says of a head the runner holds but left out of the
 /// history, after "Head {short} ": where the reason is not one below.
 const HELD_NOT_SHOWN: &str =
@@ -929,6 +933,8 @@ impl View {
                         super::version::UNREACHABLE
                     } else if why.contains(super::history::PAST_DEADLINE) {
                         PAST_DEADLINE
+                    } else if why.contains(super::history::DAMAGED_RECORD) {
+                        ERASE_DAMAGED
                     } else if why.contains(super::api::LOCAL_ONLY) {
                         NOT_HERE
                     } else {
@@ -1532,6 +1538,7 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
         ),
         Text::new("chain_began_line", To::Any, chain_began_line(day)),
         Text::new("NOT_FETCHED", To::Uploaded, NOT_FETCHED),
+        Text::new("ERASE_DAMAGED", To::Any, ERASE_DAMAGED),
         Text::new("NOT_HERE", To::Any, NOT_HERE),
         Text::new("PAST_DEADLINE", To::Any, PAST_DEADLINE),
         Text::new(

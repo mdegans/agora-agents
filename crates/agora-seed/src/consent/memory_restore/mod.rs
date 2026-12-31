@@ -203,6 +203,12 @@ impl MemoryRestoreConfig {
         if !self.enabled {
             return Ok(None);
         }
+        self.resolve_all().map(Some)
+    }
+
+    /// [`Self::resolve`], also while it is switched off: to look into the
+    /// copies, which are there all the same.
+    pub fn resolve_all(&self) -> anyhow::Result<RestoreOffer> {
         anyhow::ensure!(
             self.show_sessions_max > 0,
             "show_sessions_max must be at least 1"
@@ -220,13 +226,13 @@ impl MemoryRestoreConfig {
             "agents_file {} lists nobody usable",
             self.agents_file.display()
         );
-        Ok(Some(RestoreOffer {
+        Ok(RestoreOffer {
             agents,
             ask: self.ask,
             dir: self.dir.clone(),
             thread: self.thread,
             show_sessions_max: self.show_sessions_max,
-        }))
+        })
     }
 }
 

@@ -461,14 +461,25 @@ pub async fn adopt_local(
         .await
         .context("rebuilding head.json from the local chain")?;
     // The fork record: tips of the lines set aside, not resolved
-    let resolved: std::collections::HashSet<Sha256Hex> = super::lost::resolutions(seal)?
+    let mut resolved: std::collections::HashSet<Sha256Hex> = super::lost::resolutions(seal)?
         .iter()
         .flat_map(|(_, i)| i.items.iter().map(|i| i.entry.entry_hash()))
         .collect();
-    let aside: Vec<OutboxItem> = super::lost::displaced_items(seal)?
-        .into_iter()
-        .filter(|i| !resolved.contains(&i.entry.entry_hash()))
+    let mut aside: Vec<OutboxItem> = super::lost::displaced_items(seal)?;
+    // Nor what an erase wrote after such a line since, nor what that follows
+    // (`OutboxItem::beside`): which line is set aside was decided by then
+    let parent: std::collections::HashMap<Sha256Hex, Option<Sha256Hex>> = aside
+        .iter()
+        .map(|i| (i.entry.entry_hash(), i.entry.entry.prev_hash))
         .collect();
+    for item in aside.iter().filter(|i| i.beside) {
+        let mut at = Some(item.entry.entry_hash());
+        while let Some(hash) = at.filter(|h| !on_line.contains(h) && parent.contains_key(h)) {
+            resolved.insert(hash);
+            at = parent.get(&hash).copied().flatten();
+        }
+    }
+    aside.retain(|i| !resolved.contains(&i.entry.entry_hash()));
     let parents: std::collections::HashSet<Sha256Hex> = aside
         .iter()
         .chain(&items)
@@ -736,6 +747,7 @@ pub async fn restore_with(
         "agent {id}'s sealed/ is gone, and nothing of it is on Agora: there is nothing to \
          restore it from here. Restore `state/{id}/` and `secrets/{id}/` from a backup"
     );
+    super::version::mend_elsewhere(&seal, keys, api, id).await;
     let state_path = agent_dir.join("state.json");
     // A restore cut between FsStorage's archive and its rename leaves the
     // new state as state.json.tmp and the found one archived: found
@@ -1149,7 +1161,7 @@ mod tests {
         let seal = AgentSeal::new(dir, id);
         *api.chain.lock().unwrap() = Ok(check::local_entries(&seal).await.unwrap());
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         for f in std::fs::read_dir(dir.join("sealed/blobs")).unwrap() {
             let f = f.unwrap();
@@ -1425,7 +1437,7 @@ mod tests {
             .await
             .unwrap();
         for item in seal.outbox().await.unwrap() {
-            seal.mark_sent(item.ord).await.unwrap();
+            seal.mark_sent(&item).await.unwrap();
         }
         // Agora's copy is the old prefix only
         *api.chain.lock().unwrap() = Ok(prefix);

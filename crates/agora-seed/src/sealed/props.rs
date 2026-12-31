@@ -174,7 +174,7 @@ async fn upload(b: &Built, n: usize) {
     let before = super::receipts::before(&b.dir, b.id, 0).await.unwrap();
     let mut server = b.server();
     for item in seal.outbox().await.unwrap().into_iter().take(n) {
-        seal.mark_sent(item.ord).await.unwrap();
+        seal.mark_sent(&item).await.unwrap();
         server.push(item.entry);
     }
     b.set_server(server);

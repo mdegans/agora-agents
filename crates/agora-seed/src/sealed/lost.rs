@@ -285,6 +285,25 @@ pub async fn begin(
     Ok((dir, intent))
 }
 
+/// The committed items in `dir`, with the file each is in; one that doesn't
+/// parse stops it.
+fn committed_in(dir: &Path) -> anyhow::Result<Vec<(PathBuf, OutboxItem)>> {
+    let files = match std::fs::read_dir(dir) {
+        Ok(files) => files.collect::<Result<Vec<_>, _>>()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+    };
+    let mut out = Vec::new();
+    for path in files.into_iter().map(|f| f.path()) {
+        if path.extension().is_some_and(|x| x == "json") {
+            let item = serde_json::from_slice(&std::fs::read(&path)?)
+                .with_context(|| format!("{} isn't an outbox item", path.display()))?;
+            out.push((path, item));
+        }
+    }
+    Ok(out)
+}
+
 /// Finish the resolution `intent` describes: each step is skipped once
 /// done, so a rerun after a cut finishes it. Returns the new head.
 #[allow(clippy::too_many_arguments)]
@@ -297,8 +316,6 @@ pub async fn finish(
     current: &serde_json::Value,
     // Agora's line, read and verified by the caller just now
     server: &[SignedStateEntry],
-    // Where a passkey must have signed what is written again
-    site: &agora_agentkit::state::acts::PasskeySite,
 ) -> anyhow::Result<HeadRef> {
     let kept = dir.join("sealed");
     copy_aside(seal, dir, intent).await?;
@@ -307,30 +324,24 @@ pub async fn finish(
     // 2. Set aside
     let sent = seal.dir().join("sent");
     let outbox = seal.dir().join("outbox");
-    for item in &intent.items {
-        let plain = format!("{:020}.json", item.ord);
-        for from in [sent.join(&plain), outbox.join(&plain)] {
-            // That item, not a new one under the same number (a new chain
-            // numbers from 0 again, so a rerun finds its own items here)
-            let same = std::fs::read(&from)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<OutboxItem>(&b).ok())
-                .is_some_and(|i| i.entry.entry_hash() == item.entry.entry_hash());
-            if !same {
+    // By the entry each file holds, not by its name: a number can be taken (a
+    // new chain numbers from 0 again, so a rerun finds its own items here),
+    // and a rebase files an entry under its hash too
+    for dir in [&sent, &outbox] {
+        for (from, item) in committed_in(dir)? {
+            let hash = item.entry.entry_hash();
+            if !intent.items.iter().any(|i| i.entry.entry_hash() == hash) {
                 continue;
             }
-            match intent.onto {
-                // Numbering goes on: kept in sent/ under its number
-                Some(_) => std::fs::rename(
-                    &from,
-                    sent.join(format!("{:020}-{}.lost", item.ord, item.entry.entry_hash())),
-                )?,
+            let to = match intent.onto {
+                // Numbering goes on: kept under its number. `.lost` says that
+                // Agora once took it, so only for what was in `sent/`
+                Some(_) if dir == &sent => sent.join(format!("{:020}-{hash}.lost", item.ord)),
+                Some(_) => outbox.join(format!("{:020}-{hash}.displaced", item.ord)),
                 // A new chain numbers from 0: moved out
-                None => std::fs::rename(
-                    &from,
-                    records.join(format!("{:020}-{}.json", item.ord, item.entry.entry_hash())),
-                )?,
-            }
+                None => records.join(format!("{:020}-{hash}.json", item.ord)),
+            };
+            std::fs::rename(&from, to)?;
         }
     }
     for d in [&sent, &outbox, &records] {
@@ -343,27 +354,21 @@ pub async fn finish(
     let head = match intent.onto {
         Some(onto) => {
             // Done when the head stands on a new keyframe child of Agora's
-            // head, with every tombstone owed written after it: never the
-            // old head (which may be one too: Agora lost only it)
+            // head: never the old head (which may be one too: Agora lost
+            // only it)
             let old: Option<agora_agentkit::state::storage::HeadFile> =
                 std::fs::read(kept.join("head.json"))
                     .ok()
                     .and_then(|b| serde_json::from_slice(&b).ok());
-            // Agora may have taken the new versions since
-            let upto = server
-                .iter()
-                .position(|e| e.entry_hash() == onto.entry_hash)
-                .map(|at| &server[..=at]);
             let set_aside = |h: &agora_agentkit::govlog::Sha256Hex| {
                 intent.items.iter().any(|i| i.entry.entry_hash() == *h)
             };
-            let done = match upto {
-                Some(line) => super::acts::rebased(seal, line).await?,
-                None => None,
-            }
-            .filter(|(head, snapshot)| {
-                old.as_ref().is_none_or(|o| o.head != *head) && !set_aside(snapshot)
-            });
+            let done =
+                super::acts::rebased(seal, onto.entry_hash)
+                    .await?
+                    .filter(|(head, snapshot)| {
+                        old.as_ref().is_none_or(|o| o.head != *head) && !set_aside(snapshot)
+                    });
             match done {
                 Some((head, _)) => head,
                 None => {
@@ -371,9 +376,10 @@ pub async fn finish(
                         server.last().map(SignedStateEntry::entry_hash) == Some(onto.entry_hash),
                         "Agora's head is no longer the one this resolution began on"
                     );
-                    seal.rebase_onto(lock, keys, server, current, site)
+                    seal.rebase_onto(lock, keys, server, current)
                         .await
                         .context(super::accept::REBASE_FAILED)?
+                        .head
                 }
             }
         }
@@ -521,7 +527,18 @@ pub async fn finish_fork(seal: &AgentSeal, dir: &Path, intent: &Intent) -> anyho
     super::crash::point("fork:aside")?;
     // 3. head.json: the kept tip, its forks resolved
     let old = seal.head().await?.context("head.json is missing")?;
-    if old.head != keep.keep || !old.displaced.is_empty() {
+    // A run cut after this may have written marks after the kept tip
+    // (`AgentSeal::write_owed`): the head past them stays
+    let entries = super::check::local_entries(seal)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let past = super::check::main_line(&entries, &old.head.entry_hash).is_some_and(|line| {
+        line.iter()
+            .rev()
+            .find(|e| e.entry_hash() == keep.keep.entry_hash || !super::acts::is_mark(e.entry.kind))
+            .is_some_and(|e| e.entry_hash() == keep.keep.entry_hash)
+    });
+    if !past || !old.displaced.is_empty() {
         let file = match tip {
             None => agora_agentkit::state::storage::HeadFile {
                 displaced: Vec::new(),
