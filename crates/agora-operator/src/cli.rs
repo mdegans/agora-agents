@@ -73,6 +73,14 @@ pub enum Command {
     /// `--sudo` the tap signs it. Asks the server nothing
     SignAct,
 
+    /// Print your public keys as the runner's configuration takes them
+    /// (`agora-seed --config`): with them, the runner takes an erase or a
+    /// restore only from one of these. The config's key, its sudo key, and
+    /// every other `.key` file beside the config, old ones included. Asks the
+    /// server nothing
+    #[command(name = "public-keys")]
+    PublicKeys,
+
     /// Print the configured key's proof of possession for the portal's
     /// "Add signing key" page: its signature over the page's challenge
     Prove {

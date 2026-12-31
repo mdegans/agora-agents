@@ -75,6 +75,10 @@ async fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
+        Command::PublicKeys => {
+            print!("{}", keygen::public_keys(&path, &config).await?);
+            Ok(())
+        }
         Command::Prove { operator } => {
             let signer = config.signer().await?;
             println!("{}", keygen::proof(signer.as_ref(), operator).await?);

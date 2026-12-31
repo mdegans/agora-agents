@@ -71,7 +71,75 @@ pub async fn run(
         "Then save the credential id the portal shows: \
          `agora-operator config --credential <id>`."
     );
+    println!(
+        "If your runner's configuration lists your keys (`[operator] public_keys`), add this one \
+         there too: `agora-operator public-keys`."
+    );
     Ok(())
+}
+
+/// The operator's public keys, for the runner's configuration: the config's,
+/// its sudo key's, and those of the other key files beside it. One that can't
+/// be read (a YubiKey that isn't there) is named in the text, never left out
+/// in silence.
+pub async fn public_keys(config_path: &Path, config: &OperatorConfig) -> Result<String> {
+    let dir = config_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut all: Vec<(String, SignerConfig)> = Vec::new();
+    if let Some(signer) = &config.signer {
+        all.push(("the config's key".into(), signer.clone()));
+    }
+    if let Some(sudo) = &config.sudo {
+        all.push(("the sudo key".into(), sudo.signer.clone()));
+    }
+    let mut files: Vec<PathBuf> = match std::fs::read_dir(dir) {
+        Ok(files) => files.map(|f| Ok(f?.path())).collect::<Result<_>>()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+    };
+    files.retain(|f| f.extension().is_some_and(|x| x == "key"));
+    files.sort();
+    for file in files {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        all.push((name.into_owned(), SignerConfig::SoftwareKey(file.clone())));
+    }
+    let (mut keys, mut missing) = (Vec::<(String, String)>::new(), Vec::new());
+    for (what, signer) in all {
+        match signer.open().await {
+            Ok(opened) => {
+                let hex = opened.public_key().to_hex();
+                if !keys.iter().any(|(known, _)| *known == hex) {
+                    keys.push((hex, what));
+                }
+            }
+            Err(e) => missing.push(format!("{what}: {e:#}")),
+        }
+    }
+    if keys.is_empty() {
+        bail!(
+            "no key could be read{}{}",
+            if missing.is_empty() { "" } else { ": " },
+            missing.join("; ")
+        );
+    }
+    let mut out = String::from(
+        "# In the runner's configuration (`agora-seed --config`). Keep the lines of keys you no \
+         longer use:\n# what they signed stands.\n[operator]\npublic_keys = [\n",
+    );
+    for (hex, what) in keys {
+        writeln!(out, "    \"{hex}\", # {}", what.replace('\n', " "))?;
+    }
+    for why in missing {
+        writeln!(
+            out,
+            "    # NOT READ, add it yourself: {}",
+            why.replace('\n', " ")
+        )?;
+    }
+    out.push_str("]\n");
+    Ok(out)
 }
 
 /// A new key at `<dir>/<label>.key` (an absolute path), never over an
@@ -302,6 +370,52 @@ mod tests {
             page("https://example.org/"),
             "https://example.org/agora/account/credentials"
         );
+    }
+
+    /// Every key, old ones too, each once, in the form the runner reads.
+    #[tokio::test]
+    async fn the_public_keys_are_printed_for_the_runner() {
+        #[derive(serde::Deserialize)]
+        struct Runner {
+            operator: Keys,
+        }
+        #[derive(serde::Deserialize)]
+        struct Keys {
+            public_keys: Vec<String>,
+        }
+        let dir = scratch("public-keys");
+        let config_path = dir.join("config.toml");
+        let nothing = public_keys(&config_path, &OperatorConfig::default()).await;
+        assert!(nothing.is_err());
+        let now = write_key(&dir, "now", false).unwrap();
+        let old = write_key(&dir, "old", false).unwrap();
+        let gone = dir.join("elsewhere/gone.key");
+        let config = OperatorConfig {
+            signer: Some(SignerConfig::SoftwareKey(now.clone())),
+            sudo: Some(config::SudoConfig {
+                credential: agora_agentkit::ids::OperatorCredentialId::new(),
+                signer: SignerConfig::SoftwareKey(gone),
+            }),
+            ..OperatorConfig::default()
+        };
+        let text = public_keys(&config_path, &config).await.unwrap();
+        let read: Runner = toml::from_str(&text).unwrap();
+        let mut expected = Vec::new();
+        for file in [now, old] {
+            let signer = SignerConfig::SoftwareKey(file.clone())
+                .open()
+                .await
+                .unwrap();
+            expected.push(signer.public_key().to_hex());
+            let secret = std::fs::read_to_string(&file).unwrap();
+            assert!(!text.contains(secret.trim()));
+        }
+        assert_eq!(read.operator.public_keys, expected);
+        assert!(
+            text.contains("NOT READ, add it yourself: the sudo key"),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
