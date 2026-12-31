@@ -328,7 +328,7 @@ class World:
         self.root, self.bin = root, pathlib.Path(args.bin).resolve()
         self.data, self.home = root / "data", root / "home"
         self.home.mkdir(mode=0o700)
-        self.server, self.sessions, self.listed = None, [], ""
+        self.server, self.sessions, self.listed, self.recovered = None, [], "", ""
         self.db = Db(pathlib.Path(args.agora).resolve(), root)
         try:
             self.set_up(args, root)
@@ -395,10 +395,10 @@ class World:
         """An `agora-seed` command line, whose Agora is this run's."""
         url = loopback(self.relay.url, self.relay.port)
         config = []
-        if self.listed and "--config" not in map(str, args):
+        if (self.listed or self.recovered) and "--config" not in map(str, args):
             path = self.root / "keys.toml"
             path.write_text(f'server_url = "{url}"\ndata_dir = "{self.data}"\nreactor = []\n'
-                            + self.listed)
+                            + self.listed + self.recovered)
             config = ["--config", str(path)]
         return [str(self.bin / "agora-seed"), "--server-url", url,
                 "--data-dir", str(self.data), "--no-prompt-log", *config, *map(str, args)]
@@ -468,7 +468,7 @@ class Session:
             "[sealed_state]\nenabled = true\nall = true\n"
             "[seed]\nmax_rounds = 4\nmutation_chance = 0\n"
             "evolution_chance = 0\nsurvey_chance = 0\n"
-            '[[reactor]]\nendpoint = "bridge://e2e"\n' + world.listed)
+            '[[reactor]]\nendpoint = "bridge://e2e"\n' + world.listed + world.recovered)
         self.child = subprocess.Popen(
             world.command("--config", config),
             env=world.env(), cwd=world.home, stdin=subprocess.PIPE,
@@ -547,6 +547,8 @@ class Session:
                 return
             if "It's time to update your `## Your Memory`" in asked:
                 asked = self.reply(json.dumps({"content": memory}))
+            elif "**Your memory from before 5 May 2026.**" in asked:
+                asked = self.reply(json.dumps({"choice": "show", "note": "", "memory_note": ""}))
             elif "A backup of your sealed history on Agora" in asked:
                 asked = self.reply(json.dumps(
                     {"choice": backup, "note": "", "memory_note": ""}))
@@ -670,9 +672,11 @@ class Agent:
             env=self.world.env(), capture_output=True, text=True)
         ensure(done.returncode == 0, done.stdout + done.stderr)
 
-    def erase(self, versions, key=None, kill_when=None, phrase=True, only=None):
+    def erase(self, versions, key=None, kill_when=None, phrase=True, only=None,
+              answers=()):
         """`versions`: `None` to go on with one that was cut."""
-        world, answers = self.world, [(r"words to look for", NAME.lower())]
+        world, more = self.world, answers
+        answers = [(r"words to look for", NAME.lower())]
         args = ["memory-erase", "--agent", self.id, "--operator", world.operator,
                 "--operator-config", (key or world.old)["config"]]
         if versions:
@@ -680,6 +684,7 @@ class Agent:
             answers.append((r"reads this", WHY))
             if only:
                 answers.append((r"Type `delete [^\n]*\n> $", only))
+            answers += more
             if phrase:
                 numbers = phrase if isinstance(phrase, list) else versions
                 answers.append((r"\n> $", "erase " + ", ".join(numbers)))
@@ -779,8 +784,9 @@ def one_by_one(w, step):
     a.nothing_left(2)
 
     def look(s, read):
-        for says in (f"your operator erased version {found[0]} (head", WHY,
-                     f"your operator erased version {found[1]} (head", "searched your saved"):
+        for says in (f"version {found[0]} (head", WHY, f"version {found[1]} (head",
+                     "of your sealed history was erased", "that couldn't be checked",
+                     "your saved history was searched"):
             ensure(says in read, f"the agent doesn't read {says!r}")
         log = s.call("memory", {"request": {"action": "log"}})
         ensure(log.count("ERASED") == 2 and WHY in log, log)
@@ -792,7 +798,7 @@ def one_by_one(w, step):
     print("\n".join("      " + l for l in log.splitlines()[:12]))
     a.same_as_agora()
     a.session(Agent.PLAIN, lambda s, read: ensure(
-        "your operator erased version" not in read, "told twice"))
+        "of your sealed history was erased" not in read, "told twice"))
     step("the next session reads who erased what and why, its history shows it, and it saves")
 
 
@@ -899,7 +905,7 @@ def uploads_stopped(w, step):
     ensure(done.returncode == 0, done.stdout + done.stderr)
     there = a.count("snapshot")
     a.session(Agent.PLAIN, lambda s, read: ensure(
-        "your operator erased version" in read, "the agent isn't told"))
+        "of your sealed history was erased" in read, "the agent isn't told"))
     ensure(not (a.dir / "sealed/erasing.json").exists(), "not settled")
     ensure((a.count("snapshot"), a.count("deleted")) == (there, 1), "something was sent")
     ensure(len(a.erased_blobs()) >= 1, "nothing erased at Agora")
@@ -949,7 +955,8 @@ def restoring(w, step):
     a.same_as_agora()
 
     def look(s, read):
-        for says in (f"your operator brought back version {back} (head", BACK, "Before."):
+        for says in (f"version {back} (head", "of your sealed history was brought back", BACK,
+                     "Before."):
             ensure(says in read, f"the agent doesn't read {says!r}")
         log = s.call("memory", {"request": {"action": "log"}})
         ensure("brought back" in log, log)
@@ -967,7 +974,7 @@ def restoring(w, step):
     ensure(a.head()[0] == now, "recorded here already")
     w.relay.back()
     a.session("Going on.", lambda s, read: ensure(
-        f"your operator brought back version {back} (head" in read and "Before." in read,
+        "of your sealed history was brought back" in read and "Before." in read,
         "the agent isn't told, or hasn't that state"))
     a.same_as_agora()
     step("a restore Agora took, killed before anything was written here: the runner's start "
@@ -1012,7 +1019,7 @@ def another_machine(w, step):
 
     def look(s, read):
         for version in found:
-            ensure(f"(head {version}" in read[read.index("your operator erased"):][:300], read)
+            ensure(f"(head {version}" in read and "of your sealed history were erased" in read, read)
         log = s.call("memory", {"request": {"action": "log"}})
         ensure("ERASED" in log and "555-0100" not in log, log)
 
@@ -1024,6 +1031,8 @@ def another_machine(w, step):
 
 def kept_here(w, step):
     a = Agent(w, "e2e-jan", HISTORY, backup="decline")
+    said(a.erase(["3"], phrase=False), None, "kept only here", "public-keys")
+    w.list_keys(w.old)
     asked = len(w.relay.seen)
     found, _ = a.find()
     said(a.erase(found), 0, "Done: erased " + found[0])
@@ -1036,12 +1045,13 @@ def kept_here(w, step):
 
     def look(s, read):
         ensure("your operator erased versions" in read, "not told of the erase")
-        ensure("your state is that version's again" in read, "not told of the restore")
+        ensure("Your state is that version's again" in read, "not told of the restore")
         ensure(s.call("memory", {"request": {"action": "log"}}).count("ERASED") >= 1, "no mark")
 
     a.session(Agent.PLAIN, look)
     a.session(Agent.PLAIN)
-    step("an agent kept only here: erased and brought back, Agora asked nothing")
+    step("an agent kept only here: refused until the operator's keys are listed, then erased and "
+         "brought back, Agora asked nothing")
 
 
 def keys_listed(w, step):
@@ -1077,8 +1087,17 @@ def keys_listed(w, step):
     ensure(any(NAME.encode() in t for t in b.files().values()), "something went")
     ensure(b.count("deleted") == 2, "Agora has them")
     step("an erase on Agora by a key that isn't listed: said, nothing goes here, the agent runs")
+    done = subprocess.run(
+        w.command("sealed-accept", "--agent", b.id, "--rebase", "--note", "Agora is ahead."),
+        env=w.env(), capture_output=True, text=True)
+    ensure(done.returncode == 0, done.stdout + done.stderr)
+    for _ in range(2):
+        b.session(Agent.PLAIN, lambda s, read: ensure(
+            "your operator erased" not in read and "history were erased" not in read,
+            "the agent is told that it was its operator"))
+    ensure(any(NAME.encode() in t for t in b.files().values()), "something went after the rebase")
+    step("rebased onto that line: still nothing goes, and the agent isn't told it was its operator")
     w.list_keys(w.old, w.new)
-    b.put_back(backup)
     b.session(Agent.PLAIN, lambda s, read: ensure(
         "your operator erased versions" in read, "the agent isn't told"))
     b.same_as_agora()
@@ -1111,9 +1130,47 @@ def only_copies(w, step):
          "a state never saved was deleted")
 
 
+def recovered_memory(w, step):
+    """The copy of an agent's memory that the operator recovered."""
+    a = Agent(w, "e2e-ned", HISTORY)
+    found, _ = a.find()
+    folder = w.root / "recovered"
+    for name in (a.name, "e2e-other"):
+        (folder / name).mkdir(parents=True)
+        (folder / name / "MEMORY.json").write_text(json.dumps({"content": f"I met {NAME}."}))
+    copy, other = folder / a.name / "MEMORY.json", folder / "e2e-other/MEMORY.json"
+    listing = w.root / "listing.txt"
+    listing.write_text(f"{a.name}\t2026-02-14\t{a.id}\n"
+                       "e2e-other\t\t00000000-0000-0000-0000-000000000007\n")
+    w.recovered = (f'[memory_restore]\nenabled = true\ndir = "{folder}"\n'
+                   f'agents_file = "{listing}"\n')
+    a.session(Agent.PLAIN)
+    ensure('"show"' in (a.dir / "memory_restore.json").read_text(), "it wasn't asked")
+    _, out = a.find()
+    ensure(str(copy) in out and str(other) not in out and NAME not in out, out)
+    said(a.erase(found, answers=[(r"Type `delete [^\n]*\n> $", "no"),
+                                 (r"Type `show [^\n]*\n> $", "no")]), None,
+         "held back from the agent", "NOT DONE")
+    ensure(copy.exists(), "it went")
+    a.session(Agent.PLAIN, lambda s, read: ensure(
+        "which you asked to see" in read and "held back" in read and NAME not in read,
+        "shown, or not told"))
+    step("a recovered memory with the name: found, stays, isn't shown to the agent, who asked for "
+         "it and reads why")
+    said(a.erase(found[:1], answers=[(r"Type `delete [^\n]*\n> $", f"delete {copy}")]), 0,
+         "Done: deleted")
+    ensure(not copy.exists() and other.exists(), "the wrong one")
+    a.session(Agent.PLAIN, lambda s, read: ensure(
+        "2026-05-03" in read and "was deleted too" in read, "not told"))
+    a.nothing_left(2)
+    step("typed, it goes, another agent's stays, and the agent is told")
+    w.recovered = ""
+
+
 STEPS = {f.__name__: f for f in (refusals, one_by_one, two_in_one, agora_stops, killed,
                                   uploads_stopped, refused_by_agora, restoring,
-                                  another_machine, kept_here, keys_listed, only_copies)}
+                                  another_machine, kept_here, keys_listed, only_copies,
+                                  recovered_memory)}
 
 
 def main():
