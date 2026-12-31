@@ -14,9 +14,10 @@ model, no fleet, no secret of anybody's.
 (`agora-e2e-<random>`, plain `docker run`, in memory) and the server a child of
 this script, both on loopback, on ports the kernel just gave out. Every address
 is checked again before it is used (`loopback`): anything but the port that was
-started here is refused. Each child gets an environment of its own, a home
-directory of its own, and a proxy that leads nowhere for every other host. Only
-what was started here is stopped, by its handle or its container's name.
+started here is refused. Each child, the server too, gets an environment of its
+own, a home directory of its own, and a proxy that leads nowhere for every other
+host. Only what was started here is stopped, by its handle or its container's
+name.
 """
 
 import argparse
@@ -47,6 +48,7 @@ NEVER = {5432, 5433, 5434, 80, 443, 8080, 8180}
 ENTRY = r"^POST \S*/state/entries "
 
 NAME = "Erika Mustermann"
+WORDS = [NAME, "Mustermann", "555-0100"]
 WHY = "It held a private person's name."
 BACK = "A post told it what to think."
 
@@ -70,6 +72,15 @@ def loopback(url, port):
     if u.username or u.password:
         sys.exit(f"refusing {url}: it names a login")
     return url
+
+
+# A proxy where nobody listens, for whatever isn't on this machine
+NOWHERE = "http://127.0.0.1:9"
+NO_WAY_OUT = {
+    **{k: NOWHERE for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                            "http_proxy", "https_proxy", "all_proxy")},
+    "NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1",
+}
 
 
 class Failed(Exception):
@@ -124,6 +135,15 @@ class Db:
         ensure(done.returncode == 0, f"SQL failed: {done.stderr}")
         return done.stdout.strip()
 
+    def holds(self, words):
+        """How often any of `words` is in the database, as text or as bytes: the
+        whole of it is written out and looked through."""
+        dump = subprocess.run(["docker", "exec", self.name, "pg_dump", "-U", "agora", "agora"],
+                              capture_output=True, check=True).stdout.lower()
+        ensure(b"state_entries" in dump, "that isn't the whole database")
+        return sum(dump.count(w.lower().encode()) + dump.count(w.encode().hex().encode())
+                   for w in words)
+
     def stop(self):
         subprocess.run(["docker", "rm", "-f", self.name],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -159,6 +179,7 @@ class Server:
         env = {
             "PATH": "/usr/bin:/bin",
             "HOME": str(self.root),
+            **NO_WAY_OUT,
             "AGORA_ALLOW_DEBUG_BUILD": "1",
             "AGORA_BIND_ADDRESS": f"127.0.0.1:{self.port}",
             "AGORA_PUBLIC_URL": loopback(self.relay.url, self.relay.port),
@@ -307,7 +328,7 @@ class World:
         self.root, self.bin = root, pathlib.Path(args.bin).resolve()
         self.data, self.home = root / "data", root / "home"
         self.home.mkdir(mode=0o700)
-        self.server, self.sessions = None, []
+        self.server, self.sessions, self.listed = None, [], ""
         self.db = Db(pathlib.Path(args.agora).resolve(), root)
         try:
             self.set_up(args, root)
@@ -341,13 +362,10 @@ class World:
         self.wrong = self.key(f"{tag}-wrong", None)
 
     def env(self):
-        nowhere = "http://127.0.0.1:9"
         return {
             "PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home), "TERM": "dumb",
             "XDG_CONFIG_HOME": str(self.home / ".config"),
-            "HTTP_PROXY": nowhere, "HTTPS_PROXY": nowhere, "ALL_PROXY": nowhere,
-            "http_proxy": nowhere, "https_proxy": nowhere, "all_proxy": nowhere,
-            "NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1",
+            **NO_WAY_OUT,
         }
 
     def key(self, label, age):
@@ -376,8 +394,28 @@ class World:
     def command(self, *args):
         """An `agora-seed` command line, whose Agora is this run's."""
         url = loopback(self.relay.url, self.relay.port)
+        config = []
+        if self.listed and "--config" not in map(str, args):
+            path = self.root / "keys.toml"
+            path.write_text(f'server_url = "{url}"\ndata_dir = "{self.data}"\nreactor = []\n'
+                            + self.listed)
+            config = ["--config", str(path)]
         return [str(self.bin / "agora-seed"), "--server-url", url,
-                "--data-dir", str(self.data), "--no-prompt-log", *map(str, args)]
+                "--data-dir", str(self.data), "--no-prompt-log", *config, *map(str, args)]
+
+    def list_keys(self, *keys):
+        """What the runner's configuration says from now on: these keys, as
+        `agora-operator public-keys` prints them, or none."""
+        self.listed = ""
+        if not keys:
+            return
+        done = subprocess.run([self.bin / "agora-operator", "public-keys"],
+                              env=self.env(), capture_output=True, text=True)
+        ensure(done.returncode == 0, done.stderr)
+        lines = done.stdout.splitlines()
+        ours = [l for l in lines if any(k["public"] in l for k in keys)]
+        ensure(len(ours) == len(keys), done.stdout)
+        self.listed = "\n".join(["[operator]", "public_keys = [", *ours, "]", ""])
 
     def typed(self, args, answers, kill_when=None):
         """Run `args` at a terminal and type `answers`, each once its prompt is
@@ -430,7 +468,7 @@ class Session:
             "[sealed_state]\nenabled = true\nall = true\n"
             "[seed]\nmax_rounds = 4\nmutation_chance = 0\n"
             "evolution_chance = 0\nsurvey_chance = 0\n"
-            '[[reactor]]\nendpoint = "bridge://e2e"\n')
+            '[[reactor]]\nendpoint = "bridge://e2e"\n' + world.listed)
         self.child = subprocess.Popen(
             world.command("--config", config),
             env=world.env(), cwd=world.home, stdin=subprocess.PIPE,
@@ -498,7 +536,7 @@ class Session:
             ("tools/call", {"name": "bridge_end_turn", "arguments": {"calls": 1}})])
         return "\n".join(map(self.whole, done))
 
-    def finish(self, memory):
+    def finish(self, memory, backup="private"):
         """Nothing more to do: answer what the runner asks at the end, with
         `memory` for the memory."""
         asked = self.reply("Done for today.")
@@ -511,7 +549,7 @@ class Session:
                 asked = self.reply(json.dumps({"content": memory}))
             elif "A backup of your sealed history on Agora" in asked:
                 asked = self.reply(json.dumps(
-                    {"choice": "private", "note": "", "memory_note": ""}))
+                    {"choice": backup, "note": "", "memory_note": ""}))
             else:
                 raise Failed(f"the runner asked something this script can't answer: {asked}")
         raise Failed("the session doesn't end")
@@ -534,8 +572,8 @@ class Agent:
     PLAIN = "Nothing to note."
     NAMED = f"I met {NAME}, phone 555-0100."
 
-    def __init__(self, world, name, memories):
-        self.world, self.name = world, name
+    def __init__(self, world, name, memories, backup="private"):
+        self.world, self.name, self.backup = world, name, backup
         spec = world.root / f"{name}.json"
         spec.write_text(json.dumps({
             "soul": {"name": name, "identity": "Made up for a test.",
@@ -551,14 +589,15 @@ class Agent:
         self.dir = world.data / "state" / self.id
         for memory in memories:
             self.session(memory)
-        self.same_as_agora()
+        if backup != "decline":
+            self.same_as_agora()
 
     def session(self, memory, look=None):
         """One session; `look` gets it, and what the agent reads first."""
         s = Session(self.world, self.name)
         read = s.begin()
         said = look(s, read) if look else None
-        s.finish(memory)
+        s.finish(memory, self.backup)
         return said
 
     def files(self):
@@ -599,17 +638,39 @@ class Agent:
         for path in (self.world.data / "logs").rglob("*"):
             if path.is_file():
                 ensure(NAME.lower().encode() not in path.read_bytes().lower(), f"{path}")
+        # Agora never had them: its log, its database
+        log = (self.world.root / "server.log").read_bytes().lower()
+        ensure(log and not any(w.lower().encode() in log for w in WORDS), "in Agora's log")
+        ensure(not self.world.db.holds(WORDS), "in Agora's database")
 
     # The commands
 
-    def find(self, *more):
+    def find(self, *more, heads=False):
+        """The versions that have the name, by number, or by head."""
         code, said = self.world.typed(
             self.world.command("memory-find", "--agent", self.id, *more),
             [(r"words to look for", NAME.lower()), (r"reads this", WHY)])
         ensure(code == 0, said)
-        return re.findall(r"^version (\d+) \(head", said, re.M), said
+        numbers = re.findall(r"^version (\d+) \(head", said, re.M)
+        return re.findall(r"^version \d+ \(head (\w+)", said, re.M) if heads else numbers, said
 
-    def erase(self, versions, key=None, kill_when=None, phrase=True):
+    def copy_to(self, to):
+        """The agent's directory, as a backup of the machine has it."""
+        shutil.rmtree(to, ignore_errors=True)
+        shutil.copytree(self.dir, to)
+
+    def put_back(self, backup):
+        shutil.rmtree(self.dir)
+        shutil.copytree(backup, self.dir)
+        # The runner's list of the heads it left, as that backup has it
+        for path in self.world.data.glob("sealed-roster*"):
+            path.unlink()
+        done = subprocess.run(
+            self.world.command("sealed-enroll", "--begin-roster", "--yes", "--note", "A test."),
+            env=self.world.env(), capture_output=True, text=True)
+        ensure(done.returncode == 0, done.stdout + done.stderr)
+
+    def erase(self, versions, key=None, kill_when=None, phrase=True, only=None):
         """`versions`: `None` to go on with one that was cut."""
         world, answers = self.world, [(r"words to look for", NAME.lower())]
         args = ["memory-erase", "--agent", self.id, "--operator", world.operator,
@@ -617,8 +678,11 @@ class Agent:
         if versions:
             args += [a for v in versions for a in ("--version", v)]
             answers.append((r"reads this", WHY))
+            if only:
+                answers.append((r"Type `delete [^\n]*\n> $", only))
             if phrase:
-                answers.append((r"\n> $", "erase " + ", ".join(versions)))
+                numbers = phrase if isinstance(phrase, list) else versions
+                answers.append((r"\n> $", "erase " + ", ".join(numbers)))
         return world.typed(world.command(*args), answers, kill_when)
 
     def restore(self, version, key=None, kill_when=None):
@@ -700,17 +764,17 @@ def one_by_one(w, step):
     def second(printed):
         if "done" not in two and re.search(r"\n> $", printed):
             two["done"] = a.erase([found[1]])
-            two["session"] = subprocess.run(
-                w.command("--config", w.root / f"run-{a.name}.toml"), env=w.env(),
-                stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            s = Session(w, a.name)
+            two["session"] = s.begin()
+            s.close()
         return False
 
     said(a.erase([found[1]], kill_when=second), 0, "Done: erased " + found[1])
-    said(two["done"], None, "runner.lock")
-    refused = two["session"].stdout + two["session"].stderr
-    ensure(two["session"].returncode != 0 and "runner.lock" in refused, refused)
+    said(two["done"], None, "held by another process")
+    ensure("There is no session" in two["session"], two["session"])
     ensure(a.count("deleted") == 2, "two tombstones")
-    step("two processes at once: the second is refused, so is a runner, the first is done")
+    step("two processes at once: the second is refused, a runner starts and leaves the agent "
+         "out, the first is done")
     a.same_as_agora()
     a.nothing_left(2)
 
@@ -920,8 +984,136 @@ def restoring(w, step):
     step("a restore whose answer is lost goes on when it is run again, once")
 
 
+def another_machine(w, step):
+    """A version that another machine saved, on the line this one was rebased
+    onto: erased there and here, and the agent told."""
+    a = Agent(w, "e2e-ivo", [Agent.PLAIN])
+    backup = w.root / "backup"
+    a.copy_to(backup)
+    a.session(Agent.NAMED)
+    a.session(Agent.PLAIN)
+    there, seq = a.head()[1], a.head()[0]
+    a.put_back(backup)
+    a.session(Agent.PLAIN)
+    done = subprocess.run(
+        w.command("sealed-accept", "--agent", a.id, "--rebase", "--note", "Another machine."),
+        env=w.env(), capture_output=True, text=True)
+    ensure(done.returncode == 0, done.stdout + done.stderr)
+    a.session(Agent.PLAIN)
+    a.same_as_agora()
+    ensure(there in w.db.sql("SELECT encode(entry_hash, 'hex') FROM state_entries;"), "not there")
+    # The numbers alone don't say which line's
+    numbers, _ = a.find()
+    found, out = a.find(heads=True)
+    ensure(len(found) == 2, out)
+    said(a.erase(found, phrase=numbers), 0, *("(head " + h for h in found))
+    a.same_as_agora()
+    a.nothing_left(2)
+
+    def look(s, read):
+        for version in found:
+            ensure(f"(head {version}" in read[read.index("your operator erased"):][:300], read)
+        log = s.call("memory", {"request": {"action": "log"}})
+        ensure("ERASED" in log and "555-0100" not in log, log)
+
+    a.session(Agent.PLAIN, look)
+    a.same_as_agora()
+    step(f"versions {numbers[0]} and {numbers[1]} of another machine (its head was {seq}), after a "
+         "rebase onto its line: erased, and the agent reads of both")
+
+
+def kept_here(w, step):
+    a = Agent(w, "e2e-jan", HISTORY, backup="decline")
+    asked = len(w.relay.seen)
+    found, _ = a.find()
+    said(a.erase(found), 0, "Done: erased " + found[0])
+    ensure(not any("/state/" in l for l in w.relay.seen[asked:]), "Agora was asked")
+    ensure(a.count("deleted") + a.count("snapshot") == 0, "something is on Agora")
+    for path, text in a.files().items():
+        ensure(NAME.encode() not in text, f"the name is in {path}")
+    last = str(int(found[-1]) + 1)
+    said(a.restore(last), 0, f"version {last} brought back")
+
+    def look(s, read):
+        ensure("your operator erased versions" in read, "not told of the erase")
+        ensure("your state is that version's again" in read, "not told of the restore")
+        ensure(s.call("memory", {"request": {"action": "log"}}).count("ERASED") >= 1, "no mark")
+
+    a.session(Agent.PLAIN, look)
+    a.session(Agent.PLAIN)
+    step("an agent kept only here: erased and brought back, Agora asked nothing")
+
+
+def keys_listed(w, step):
+    """The operator's keys in the runner's configuration."""
+    a = Agent(w, "e2e-kim", HISTORY)
+    found, _ = a.find()
+    before = a.files()
+    w.list_keys(w.new)
+    says = ("isn't one that the runner's configuration lists", "public-keys", "Nothing was changed")
+    said(a.erase(found), None, *says)
+    ensure(a.files() == before, "files changed")
+    a.same_as_agora()
+    step("a key of the operator's that the configuration doesn't list: refused here, says what "
+         "to do")
+    backup = w.root / "backup"
+    a.copy_to(backup)
+    w.list_keys(w.old, w.new)
+    said(a.erase(found), 0, "Done: erased " + found[0])
+    log = a.session(Agent.PLAIN, lambda s, _: s.call("memory", {"request": {"action": "log"}}))
+    ensure("couldn't be checked" not in log and "ERASED" in log, log)
+    step("both listed: erased, and the agent reads it as its operator's")
+
+    # On a machine that doesn't know the key: found on Agora, taken from nobody
+    b = Agent(w, "e2e-lea", HISTORY)
+    b.copy_to(backup)
+    found, _ = b.find()
+    said(b.erase(found), 0, "Done: erased " + found[0])
+    b.put_back(backup)
+    w.list_keys(w.new)
+    b.session(Agent.PLAIN)
+    log = (w.root / f"session-{b.name}.log").read_text()
+    ensure("operator_memory_erase_not_ordered" in log, "nothing said")
+    ensure(any(NAME.encode() in t for t in b.files().values()), "something went")
+    ensure(b.count("deleted") == 2, "Agora has them")
+    step("an erase on Agora by a key that isn't listed: said, nothing goes here, the agent runs")
+    w.list_keys(w.old, w.new)
+    b.put_back(backup)
+    b.session(Agent.PLAIN, lambda s, read: ensure(
+        "your operator erased versions" in read, "the agent isn't told"))
+    b.same_as_agora()
+    b.nothing_left(2)
+    step("with the key listed the next start takes it over, plain copies too, and the agent is "
+         "told")
+
+
+def only_copies(w, step):
+    """A state that was never saved to the history."""
+    a = Agent(w, "e2e-mia", HISTORY)
+    found, _ = a.find()
+    only = "unsaved.20260101T000000Z.json"
+    state = json.loads((a.dir / "state.json").read_text())
+    state["state"]["memory"] = f"{NAME} once more."
+    (a.dir / only).write_text(json.dumps(state))
+    out = said(a.erase(found, only="no"), None, f"{only} stays", "NOT DONE", "no version")
+    apart = out[out.index("IN NO VERSION"):]
+    ensure(only in apart and only not in out[:out.index("IN NO VERSION")], out)
+    ensure((a.dir / only).exists(), "it went")
+    step("a state in no version is shown apart, stays unless its name is typed, and is named as "
+         "left")
+    said(a.erase(found[:1], only=f"delete {only}"), 0, "Done: deleted")
+    ensure(not (a.dir / only).exists(), "it stays")
+    ensure(a.count("deleted") == 2, "the history was changed")
+    a.nothing_left(2)
+    a.session(Agent.PLAIN, lambda s, read: ensure(
+        "from 2026-01-01 that was never saved" in read, "the agent isn't told"))
+    step("typed, it goes, by a signed command that changes no history, and the agent reads that "
+         "a state never saved was deleted")
+
+
 STEPS = {f.__name__: f for f in (refusals, one_by_one, two_in_one, agora_stops, killed,
-                                  uploads_stopped, refused_by_agora, restoring)}
+                                  uploads_stopped, refused_by_agora, restoring,
+                                  another_machine, kept_here, keys_listed, only_copies)}
 
 
 def main():
@@ -942,6 +1134,7 @@ def main():
         for name in args.only:
             print(f"{name}:")
             world.new_operator(name.replace("_", "-"))
+            world.list_keys()
             STEPS[name](world, lambda text: print(f"  ok  {text}", flush=True))
         failed = False
         print("All of it passed.")
