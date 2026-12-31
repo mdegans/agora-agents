@@ -1792,6 +1792,8 @@ struct Held {
     /// refuses while it is
     runner_lock: Option<std::fs::File>,
     log_guards: Option<logging::Guards>,
+    /// The bridge served, until [`run`] has told its driver how it ended
+    bridge: Option<(bridge::Ending, bridge::Served)>,
     /// A signal stopped the run gracefully: exit [`signals::STOPPED_EXIT`]
     stopped: bool,
 }
@@ -4107,6 +4109,13 @@ async fn main() -> Result<()> {
     // Before the error (if any) ends the process: an alert raised on the
     // way out — `governance_log_refused` above all — is sent, not dropped.
     held.alerts.flush(ALERT_FLUSH).await;
+    // A run that failed before it told the bridge's driver anything: the
+    // driver waits for its first request, and would wait for good
+    if let (Err(e), Some((ending, served))) = (&result, held.bridge.take()) {
+        held.runner_lock = None;
+        ending.ended(format!("the run failed: {e:#}")).await;
+        served.disconnected().await;
+    }
     let stopped = held.stopped && result.is_ok();
     let refused = matches!(&result, Err(e) if e.is::<RefusedRun>());
     drop(held);
@@ -4118,6 +4127,17 @@ async fn main() -> Result<()> {
             eprintln!("Error: {e:#}");
         }
         std::process::exit(sealed::REFUSED_RUN_EXIT);
+    }
+    // Returning would wait for the thread that reads standard input, for as
+    // long as a bridge's driver holds that open
+    if bridge::stdout_taken() {
+        std::process::exit(match result {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("Error: {e:?}");
+                1
+            }
+        });
     }
     result
 }
@@ -4468,6 +4488,7 @@ async fn run(held: &mut Held) -> Result<()> {
         Some((ending, driver)) if !args.dry_run => Some((ending, bridge::serve(driver).await?)),
         _ => None,
     };
+    held.bridge = bridge.clone();
 
     // Which server tools each endpoint runs: for the forks' web tools and
     // the startup print of the display plan
@@ -4747,6 +4768,7 @@ async fn run(held: &mut Held) -> Result<()> {
             wait_secs = (due - chrono::Utc::now()).num_seconds().max(0),
             "the bridge's agent isn't due yet: the bridge counts down, then ends without a session (Ctrl-C ends it sooner)"
         );
+        held.bridge = None;
         ending.not_due(due).await;
         if served.wait_until(due).await {
             ending.ended(bridge::DUE_START_AFRESH).await;
@@ -5155,6 +5177,7 @@ async fn run(held: &mut Held) -> Result<()> {
                 claimed.busy
             );
         }
+        held.bridge = None;
         if let Some((ending, served)) = bridge {
             ending.ended(why.clone()).await;
             served.disconnected().await;
@@ -5388,6 +5411,7 @@ async fn run(held: &mut Held) -> Result<()> {
             tracing::error!(%reactor, %agent, "rejected");
         }
     }
+    held.bridge = None;
     if let Some((ending, served)) = bridge {
         ending
             .ended(format!(

@@ -16,7 +16,7 @@
 mod mcp;
 mod render;
 
-pub use mcp::serve;
+pub use mcp::{Served, serve};
 
 use std::num::NonZeroUsize;
 
