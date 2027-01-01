@@ -32,6 +32,7 @@ use crate::sealed::{KeyStore, SealedEnrolment, TestDir, crash};
 mod before_switch;
 mod eighth;
 mod erasing;
+mod generations;
 mod prompt_logs;
 mod seventh;
 

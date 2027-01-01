@@ -3848,6 +3848,7 @@ pub(crate) mod tests {
             rotate: false,
             mode: Mode::Plain,
             upload_rebased: false,
+            new_generation: false,
         })
         .await;
         // One more save, with a longer memory

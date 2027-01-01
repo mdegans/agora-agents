@@ -1860,6 +1860,7 @@ mod tests {
             rotate: false,
             mode: Mode::Rebase,
             upload_rebased: false,
+            new_generation: false,
         })
         .await;
         let displaced: OutboxItem = std::fs::read_dir(b.dir.join("sealed/outbox"))
@@ -1917,6 +1918,7 @@ mod tests {
             rotate: false,
             mode: Mode::Plain,
             upload_rebased: false,
+            new_generation: false,
         })
         .await;
         // As a runner before agentkit 0.158 left sealed/
@@ -1968,6 +1970,7 @@ mod tests {
             rotate: false,
             mode: Mode::Plain,
             upload_rebased: false,
+            new_generation: false,
         })
         .await;
         // As a runner before agentkit 0.158 left sealed/
@@ -1991,6 +1994,7 @@ mod tests {
             rotate: false,
             mode: Mode::Plain,
             upload_rebased: false,
+            new_generation: false,
         })
         .await;
         // As a runner before agentkit 0.158 left sealed/
@@ -2020,6 +2024,7 @@ mod tests {
             rotate: false,
             mode: Mode::Plain,
             upload_rebased: false,
+            new_generation: false,
         })
         .await;
         let newest = b.seal().outbox().await.unwrap().pop().unwrap();
@@ -2073,6 +2078,7 @@ mod tests {
             rotate: false,
             mode: Mode::Plain,
             upload_rebased: false,
+            new_generation: false,
         })
         .await;
         let line = super::super::check::local_entries(&b.seal()).await.unwrap();
