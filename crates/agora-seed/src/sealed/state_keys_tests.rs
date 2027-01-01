@@ -302,6 +302,34 @@ fn a_file_that_is_not_right_is_refused_and_kept() {
     assert!(e.contains("generation 0") && !e.contains("4455"), "{e}");
 }
 
+/// What a runner does that can't read the keys (an older one, on several):
+/// the agent's state is saved and recorded as not sealed, the sealed history
+/// and the keys stay as they are, and once the keys can be read the agent is
+/// in step again.
+#[tokio::test]
+async fn a_runner_that_cannot_read_the_keys_loses_nothing() {
+    let a = Agent::with_two(true).await;
+    let bytes = std::fs::read(a.path()).unwrap();
+    let unknown = String::from_utf8(bytes.clone())
+        .unwrap()
+        .replace("\"format\": 2", "\"format\": 3");
+    std::fs::write(a.path(), &unknown).unwrap();
+    let line = a.line().await;
+    a.save(5).await;
+    assert!(a.seal().seal_failed().await.unwrap().is_some());
+    assert_eq!(a.line().await, line);
+    assert!(a.recover().await.is_err(), "nor is it taken for missing");
+    assert!(a.add().await.is_err());
+    assert_eq!(std::fs::read(a.path()).unwrap(), unknown.as_bytes());
+
+    std::fs::write(a.path(), &bytes).unwrap();
+    a.save(6).await;
+    a.upload().await;
+    a.starts_intact().await;
+    let opened = a.opened().await;
+    assert_eq!(opened.last().unwrap().as_ref().unwrap(), &version(6));
+}
+
 /// No write loses a key that is there.
 #[test]
 fn a_write_never_drops_a_generation() {
