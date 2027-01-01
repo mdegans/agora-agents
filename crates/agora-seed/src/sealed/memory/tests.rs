@@ -348,6 +348,8 @@ struct Typist {
     deletes: Vec<&'static str>,
     /// Those it has shown to the agent all the same.
     shows: Vec<&'static str>,
+    /// Where whoever types it stops the program instead.
+    stops: Option<&'static str>,
     shown: Mutex<String>,
 }
 
@@ -357,6 +359,7 @@ impl Typist {
             does,
             deletes: Vec::new(),
             shows: Vec::new(),
+            stops: None,
             shown: Mutex::default(),
         }
     }
@@ -368,6 +371,7 @@ impl Hand for Typist {
     }
     fn types(&self, phrase: &str) -> anyhow::Result<bool> {
         Ok(match phrase.strip_prefix("delete ") {
+            Some(file) if self.stops == Some(file) => anyhow::bail!("stopped"),
             Some(file) => self.deletes.contains(&file),
             None => match phrase.strip_prefix("show ") {
                 Some(file) => self.shows.contains(&file),

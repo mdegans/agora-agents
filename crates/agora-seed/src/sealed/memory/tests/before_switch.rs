@@ -1,6 +1,7 @@
 //! What had to be settled before erasing is switched on (2027-01-01).
 
 use super::*;
+use crate::sealed::memory::tests::eighth::with_copy;
 use crate::sealed::memory::tests::seventh::{named, put_back};
 
 /// Another machine of the operator's erased version 2, and this one was
@@ -66,4 +67,77 @@ async fn a_search_goes_on_past_a_damaged_state() {
     std::fs::write(f.dir.join("state.json"), b"{ cut").unwrap();
     let looked = f.find(false).await.unwrap();
     assert_eq!(looked.heads().len(), 2);
+    assert!(looked.report(false).contains("NOT LOOKED INTO: state.json"));
+    assert_eq!(looked.unread.len(), 1);
+    // Nor is it known then whose a recovered copy is
+    let mut f = f;
+    f.recovered = Some(crate::consent::memory_restore::RestoreOffer::for_agents(
+        &[("tarn", None, f.id)],
+        &f.root,
+        None,
+    ));
+    assert_eq!(f.find(false).await.unwrap().unread.len(), 2);
+}
+
+/// What came with the other erase can't be had: it stops before anybody
+/// types or signs, and works once it can.
+#[tokio::test]
+async fn nothing_is_signed_while_that_erase_is_not_all_here() {
+    let f = rebased_onto_an_erase().await;
+    let blobs = std::mem::take(&mut *f.agora.blobs.lock().unwrap());
+    f.hand.shown.lock().unwrap().clear();
+    let e = format!("{:#}", f.erase(&["3"], KEY).await.unwrap_err());
+    assert!(e.contains("Try again later. Nothing was begun"), "{e}");
+    assert!(!f.hand.shown.lock().unwrap().contains("Type `"));
+    *f.agora.blobs.lock().unwrap() = blobs;
+    assert!(f.erase(&["3"], KEY).await.unwrap().done);
+}
+
+/// A start seals the copy recovered from May only on what Agora has, and asks
+/// nobody once it is in the history.
+#[tokio::test]
+async fn a_recovered_copy_waits_for_what_agora_has() {
+    let f = with_copy(Fleet::new(true).await, "I met somebody in April.", None);
+    let ledger = json!({
+        "format": 1,
+        "asks": [{ "at": "2026-10-12T09:00:00Z", "offer_version": 1, "model": "m",
+            "chars": 9, "order": ["show", "decline"], "order_seed": 0,
+            "constrained": true, "attempts": 1,
+            "outcome": { "kind": "answered", "choice": "show", "reason": "",
+                "memory_note_written": false } }],
+    });
+    use crate::consent::offer::Stored as _;
+    let path = crate::consent::memory_restore::ledger::RestoreLedger::path(&f.dir);
+    std::fs::write(path, ledger.to_string()).unwrap();
+    let enroller = crate::sealed::enroll::Enroller {
+        state_dir: f.state_dir(),
+        keys: KeyStore::new(f.root.join("secrets")),
+        restore: f.recovered.clone(),
+    };
+    let name = agora_agentkit::reactor::seed::ShortString::new("tarn").unwrap();
+    let hash = agora_agentkit::state::storage::plaintext_hash(&state(6, false));
+    let step = async || {
+        let asks = (&f.keys, &f.api as &dyn crate::sealed::api::SealedApi);
+        crate::prior_step(&enroller, asks, f.id, &name, &hash).await
+    };
+    let has = async || crate::sealed::enroll::has_prior(&f.seal()).await.unwrap();
+    let backup = f.files();
+    f.erase(&["2"], KEY).await.unwrap();
+    put_back(&f, &backup);
+    assert!(step().await.is_none());
+    assert!(!has().await, "Agora has an erase that isn't known here");
+    f.at_start_with(true).await;
+    // Seen to: held back until somebody looked, and then added
+    assert!(step().await.is_none());
+    use crate::sealed::memory::recovered::{Standing, set};
+    set(&f.dir, &Standing::Free).unwrap();
+    assert!(step().await.is_some());
+    assert!(has().await);
+    let asked = f.agora.calls.lock().unwrap().len();
+    assert!(step().await.is_none());
+    assert_eq!(
+        f.agora.calls.lock().unwrap().len(),
+        asked,
+        "nobody is asked"
+    );
 }

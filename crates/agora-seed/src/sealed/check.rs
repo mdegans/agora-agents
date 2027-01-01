@@ -404,8 +404,8 @@ pub struct FromAgora {
 }
 
 /// Whether Agora holds a version of the agent's that isn't recorded here. In
-/// doubt (it can't be asked, or the records here can't be read), yes. Never of
-/// an agent whose saves stay here.
+/// doubt (it can't be asked, or the records here can't be read), yes, and why
+/// is logged. Never of an agent whose saves stay here.
 pub async fn agora_has_more(
     agent_dir: &Path,
     id: AgentId,
@@ -415,16 +415,25 @@ pub async fn agora_has_more(
     if !super::version::reach(agent_dir, keys, id).on_agora() {
         return false;
     }
+    let doubt = |why: &str| {
+        tracing::warn!(
+            event_type = "sealed_state_agora_unasked",
+            agent_id = %id,
+            error = why,
+            "whether Agora has saves of the agent that aren't here couldn't be told"
+        );
+        true
+    };
     let Some(key) = keys.signing(id) else {
-        return true;
+        return doubt("no signing key");
     };
     match api.head(id, &key).await {
         Ok(None) => false,
         Ok(Some(head)) => match known_entries(&AgentSeal::new(agent_dir, id)).await {
             Ok(known) => !known.iter().any(|e| e.entry_hash() == head),
-            Err(_) => true,
+            Err(e) => doubt(&e),
         },
-        Err(_) => true,
+        Err(e) => doubt(&e),
     }
 }
 
@@ -2520,7 +2529,7 @@ async fn unfinished(
 }
 
 /// [`Unfinished::to_fetch`]. Asked only of a line with a mark on it.
-async fn to_fetch(
+pub async fn to_fetch(
     seal: &AgentSeal,
     line: &[SignedStateEntry],
     keys: &KeyStore,

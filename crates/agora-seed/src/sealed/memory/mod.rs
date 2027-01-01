@@ -723,7 +723,20 @@ impl Agent {
             }
         }
         self.tell(&notes, hand)?;
-        ready().await
+        let now = ready().await?;
+        let signers = super::acts::Signers::of(env.api);
+        let missing = super::check::to_fetch(&self.seal, &now.line, keys, &signers).await;
+        anyhow::ensure!(
+            missing == 0,
+            "its history has an erase made elsewhere, and {missing} of the sealed files that came \
+             with it aren't on this machine and couldn't be had from Agora now. Try again later. \
+             Nothing was begun"
+        );
+        hand.say(
+            "An erase made elsewhere was found in its history, and is seen to here now. Where it \
+             says below that nothing was changed, that is apart from this.",
+        );
+        Ok(now)
     }
 
     /// Send what waits; refuse if any of it still does.

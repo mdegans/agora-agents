@@ -241,7 +241,7 @@ const COPY: &str = "recovered/tarn/MEMORY.json";
 
 /// With a copy of the agent's memory of 3 May that says `text`, listed for the
 /// agent `id`.
-fn with_copy(mut f: Fleet, text: &str, id: Option<AgentId>) -> Fleet {
+pub(super) fn with_copy(mut f: Fleet, text: &str, id: Option<AgentId>) -> Fleet {
     let dir = f.root.join("recovered");
     for name in ["tarn", "wren"] {
         std::fs::create_dir_all(dir.join(name)).unwrap();

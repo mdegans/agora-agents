@@ -112,6 +112,8 @@ pub struct Report {
     pub left: Vec<String>,
     /// To be said beside it: what the operator went on without.
     pub besides: Vec<String>,
+    /// The reason an erase was signed for, where it is known.
+    reason: Option<ActReason>,
 }
 
 /// `sealed/erase/pending.json`: beside agentkit's `erasing.json`, what that
@@ -299,14 +301,26 @@ pub async fn run(
     let agent = Agent::take(env, request.agent).await?;
     let report = erase(env, &agent, request, words, reason, operator, hand).await?;
     if let Some(dirs) = env.logs.filter(|_| report.closed) {
-        let logs = super::prompt_logs::offer(dirs, agent.id, words, hand)
-            .context("the erase itself is finished. The logs of prompts weren't all seen to")?;
-        if !logs.is_none() && !super::told::add_logs(&agent.dir, logs)? {
-            hand.say(
-                "The agent was told of the erase before, so it isn't told of these logs: tell it \
-                 yourself",
-            );
-        }
+        let reason = report.reason.as_ref().or(reason);
+        let reason = reason.context("the erase is finished, and its reason can't be read here")?;
+        let at = Utc::now();
+        let tell = |logs| -> anyhow::Result<()> {
+            let (by, reason) = (crate::sealed::acts::By::Here, reason.clone());
+            let what = What::Logs { logs };
+            Ok(super::told::set_logs(
+                &agent.dir,
+                Told {
+                    at,
+                    reason,
+                    by,
+                    what,
+                },
+            )?)
+        };
+        super::prompt_logs::offer(dirs, agent.id, words, hand, tell).context(
+            "the erase itself is finished. The logs of prompts weren't all seen to: run this again \
+             with the same versions (`--version`) to be asked about them again",
+        )?;
     }
     Ok(report)
 }
@@ -614,11 +628,17 @@ async fn begin(
             // There is none to hold back
             super::recovered::set(&agent.dir, &Standing::Free)?;
         }
-        anyhow::bail!(
-            "{} erased before, and nothing beside the history has the words or is a copy of it. \
-             Nothing was changed",
+        let none = format!(
+            "{} erased before, and nothing beside the history has the words or is a copy of it",
             listed(&before)
         );
+        anyhow::ensure!(env.logs.is_some(), "{none}. Nothing was changed");
+        hand.say(&format!("{none}. What is left is the logs of prompts."));
+        return Ok(Begun::Cleared(Report {
+            done: true,
+            closed: true,
+            ..Report::default()
+        }));
     }
     pending.files = sorted.goes.clone();
     hand.say(&statement(
@@ -659,10 +679,16 @@ async fn begin(
     }
     let before = super::recovered::standing(&agent.dir);
     let stands = pending.recovered.is_some() && pending.recovered != before;
-    anyhow::ensure!(
-        !clears || !pending.files.is_empty() || stands,
-        "nothing is to be deleted. Nothing was changed"
-    );
+    if clears && pending.files.is_empty() && !stands {
+        let none = "nothing is to be deleted beside the history";
+        anyhow::ensure!(env.logs.is_some(), "{none}. Nothing was changed");
+        hand.say(&format!("So {none}. What is left is the logs of prompts."));
+        return Ok(Begun::Cleared(Report {
+            closed: true,
+            left: vec!["files that you chose to keep".into()],
+            ..Report::default()
+        }));
+    }
     typed(hand, &pending.versions)?;
     let deed = Deed::Erase { versions: hashes };
     let act = operator.sign(id, deed, reason, signers).await?;
@@ -1517,7 +1543,11 @@ fn said_at_start(s: &Settled, found: Option<&FoundErases>) -> Vec<Note> {
         true => "An erase that nobody had seen to here was found, and is done here too.".into(),
     };
     if !s.erased.is_empty() {
-        note.push_str(&format!(" Erased: {}.", listed(&s.erased)));
+        note.push_str(&format!(
+            " Erased: {}. The runner's logs of prompts weren't looked into: a `memory-erase` that \
+             names those versions does that, and asks whether those with the words go.",
+            listed(&s.erased)
+        ));
     }
     if !not.is_empty() {
         note.push_str(&format!(
@@ -1619,6 +1649,12 @@ async fn report(
     }
     let closed = check.is_done() && report.left.is_empty();
     report.closed = closed;
+    if let Some(v) = settled.erased.first() {
+        let aside = agent.seal.set_aside(&line, &agent.trusted).await?;
+        if let Erasure::Ordered(order) = agent.erasure(&signers, &line, &aside, v).await {
+            report.reason = Some(order.act.reason().clone());
+        }
+    }
     let before = report.left.len();
     still_there(env, agent, &line, words, &mut report).await?;
     report.done = closed && report.left.len() == before;
@@ -1850,7 +1886,7 @@ async fn sort(
     Ok(out)
 }
 
-fn sha256(bytes: &[u8]) -> Sha256Hex {
+pub(super) fn sha256(bytes: &[u8]) -> Sha256Hex {
     let hash: [u8; 32] = sha2::Sha256::digest(bytes).into();
     Sha256Hex::from(hash)
 }

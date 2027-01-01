@@ -12,7 +12,7 @@ use agora_agentkit::state::verify::HeadRef;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::prompt_logs::Logs;
+use super::prompt_logs::{Fate, Logs};
 use crate::sealed::acts::By;
 use crate::sealed::text::DATE;
 
@@ -67,6 +67,8 @@ pub enum What {
         /// The agent runs on another state, saved since.
         another: bool,
     },
+    /// The operator's logs of sessions, looked into after an erase.
+    Logs { logs: Logs },
 }
 
 /// Plain files deleted with versions.
@@ -83,15 +85,12 @@ pub struct Files {
     pub recovered: bool,
     /// Not every version could be compared with those.
     pub unsure: bool,
-    /// The operator's logs of the agent's sessions that had the words.
-    #[serde(default, skip_serializing_if = "Logs::is_none")]
-    pub logs: Logs,
 }
 
 impl What {
     fn act(&self) -> Option<&Sha256Hex> {
         match self {
-            Self::Searched { .. } => None,
+            Self::Searched { .. } | Self::Logs { .. } => None,
             Self::Erased { act, .. }
             | Self::Cleared { act, .. }
             | Self::BroughtBack { act, .. } => Some(act),
@@ -167,24 +166,14 @@ pub fn add(agent_dir: &Path, told: Told) -> std::io::Result<()> {
     save(agent_dir, &all)
 }
 
-/// Say with the newest erase the agent wasn't told of yet what became of the
-/// operator's logs. Whether there was one.
-pub fn add_logs(agent_dir: &Path, logs: Logs) -> std::io::Result<bool> {
+/// Say, or say anew, what became of the operator's logs: one notice for each
+/// look into them, known by its time.
+pub fn set_logs(agent_dir: &Path, told: Told) -> std::io::Result<()> {
+    set_aside_damaged(agent_dir)?;
     let mut all = load(agent_dir)?;
-    let files = all.iter_mut().rev().find_map(|t| match &mut t.what {
-        What::Erased { files, .. } | What::Cleared { files, .. } => Some(files),
-        What::Searched { .. } | What::BroughtBack { .. } => None,
-    });
-    let Some(files) = files else {
-        return Ok(false);
-    };
-    // Asked again after a cut: what went before stays said
-    files.logs = Logs {
-        deleted: files.logs.deleted + logs.deleted,
-        kept: logs.kept,
-    };
-    save(agent_dir, &all)?;
-    Ok(true)
+    all.retain(|t| !(t.at == told.at && matches!(t.what, What::Logs { .. })));
+    all.push(told);
+    save(agent_dir, &all)
 }
 
 fn save(agent_dir: &Path, all: &[Told]) -> std::io::Result<()> {
@@ -263,7 +252,7 @@ impl Told {
                 let one = versions.len() == 1;
                 format!(
                     "On {date}, {} The reason given: \u{201c}{reason}\u{201d} What {} held can't \
-                     be read any more. Your history says in {} place that it was erased, when and \
+                     be read in your history any more. Your history says in {} place that it was erased, when and \
                      why.{}",
                     self.done(
                         &format!("erased {} of your sealed history.", named(versions)),
@@ -295,6 +284,14 @@ impl Told {
                     ),
                 ),
                 files.line()
+            ),
+            What::Logs { logs } => format!(
+                "On {date}, after an erase from your saved history, your operator's machine was \
+                 searched for the same text in the logs of sessions that are kept there. Those \
+                 logs are your operator's and no part of your history; each holds a whole \
+                 session, with the memory it began with. {} The reason given: \
+                 \u{201c}{reason}\u{201d}",
+                logs.line()
             ),
             What::BroughtBack {
                 version,
@@ -340,6 +337,55 @@ impl Told {
             ),
             By::Here => format!("{passive} It was done on your operator's machine."),
         }
+    }
+}
+
+impl Logs {
+    fn line(&self) -> String {
+        let fate = |f: &Fate| -> String {
+            let some = [
+                (f.deleted, "deleted"),
+                (f.kept, "kept"),
+                (f.failed, "to be deleted, which wasn't finished"),
+            ];
+            let some: Vec<String> = some
+                .iter()
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, what)| match (*n == f.all(), n) {
+                    (true, 1) => format!("it was {what}"),
+                    (true, _) => format!("they were {what}"),
+                    (false, 1) => format!("1 was {what}"),
+                    (false, n) => format!("{n} were {what}"),
+                })
+                .collect();
+            some.join(", ")
+        };
+        let mut out = match self.its.all() {
+            0 => "No log known to be of a session of yours was found to have it.".to_string(),
+            1 => format!("1 log of a session of yours had it: {}.", fate(&self.its)),
+            n => format!("{n} logs of sessions of yours had it: {}.", fate(&self.its)),
+        };
+        out.push_str(&match self.nobodys.all() {
+            0 => String::new(),
+            1 => format!(
+                " 1 more had it that may be of a session of yours or of another agent's, for \
+                 nothing there says whose: {}.",
+                fate(&self.nobodys)
+            ),
+            n => format!(
+                " {n} more had it that may be of sessions of yours or of other agents', for \
+                 nothing there says whose: {}.",
+                fate(&self.nobodys)
+            ),
+        });
+        out.push_str(&match self.unread {
+            0 => String::new(),
+            1 => " 1 log of a session of yours couldn't be looked into, and is still there.".into(),
+            n => format!(
+                " {n} logs of sessions of yours couldn't be looked into, and are still there."
+            ),
+        });
+        out
     }
 }
 
@@ -392,33 +438,6 @@ impl Files {
                  shown to you any more.",
             );
         }
-        let logs = |n: usize| match n {
-            1 => "1 log of a session of yours, kept by your operator apart from your history, \
-                  held the same words"
-                .to_string(),
-            n => format!(
-                "{n} logs of sessions of yours, kept by your operator apart from your history, \
-                 held the same words"
-            ),
-        };
-        if self.logs.deleted > 0 {
-            out.push_str(&format!(
-                " {}, and {} deleted too.",
-                logs(self.logs.deleted),
-                if self.logs.deleted == 1 {
-                    "was"
-                } else {
-                    "were"
-                }
-            ));
-        }
-        if self.logs.kept > 0 {
-            out.push_str(&format!(
-                " {}. Your operator was asked, and kept {}.",
-                logs(self.logs.kept),
-                if self.logs.kept == 1 { "it" } else { "them" }
-            ));
-        }
         out
     }
 }
@@ -452,10 +471,6 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
         unsure: copies == 3,
         recovered: notices == 1,
         never_saved,
-        logs: Logs {
-            deleted: copies,
-            kept: notices,
-        },
     };
     for (versions, files) in [
         (vec![head(5)], files(0, 0, vec![])),
@@ -481,6 +496,24 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
             now: 10,
             another,
         })]);
+    }
+    let fate = |deleted, kept, failed| Fate {
+        deleted,
+        kept,
+        failed,
+    };
+    for (its, nobodys, unread) in [
+        (fate(0, 0, 0), fate(0, 0, 0), 0),
+        (fate(1, 0, 0), fate(0, 1, 0), 1),
+        (fate(0, 3, 0), fate(2, 0, 0), 2),
+        (fate(2, 0, 1), fate(0, 0, 2), 0),
+    ] {
+        let logs = Logs {
+            its,
+            nobodys,
+            unread,
+        };
+        out.push(vec![by(By::Here, What::Logs { logs })]);
     }
     // The same where it isn't known whose key signed
     let again: Vec<Vec<Told>> = out

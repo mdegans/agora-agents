@@ -2602,15 +2602,20 @@ async fn prior_step(
     hash: &agora_agentkit::govlog::Sha256Hex,
 ) -> Option<sealed::enroll::PriorDone> {
     let dir = enroller.state_dir.join(id.to_string());
-    let head = agora_agentkit::state::storage::AgentSeal::new(&dir, id)
-        .head()
-        .await;
+    let seal = agora_agentkit::state::storage::AgentSeal::new(&dir, id);
+    let head = seal.head().await;
     let done = match head {
         Ok(Some(h)) if h.plaintext_sha256.as_ref() != Some(hash) => enroller.finish_prior(id).await,
         _ => Ok(None),
     };
     let done = match done {
         Ok(None) => match sealed::enroll::origin(enroller.restore.as_ref(), name, id, &dir).await {
+            // Added at an earlier start, as for most: nobody is asked
+            Ok(o)
+                if o.prior.is_some() && sealed::enroll::has_prior(&seal).await.unwrap_or(false) =>
+            {
+                Ok(None)
+            }
             // Another machine may have erased what the copy holds: only once
             // this one has what Agora has does `origin` know
             Ok(o)

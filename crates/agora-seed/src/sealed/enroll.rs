@@ -180,6 +180,14 @@ pub async fn origin(
     })
 }
 
+/// Whether the chain holds the pre-loss copy already.
+pub async fn has_prior(seal: &AgentSeal) -> anyhow::Result<bool> {
+    let mut items = seal.sent().await?;
+    items.extend(seal.outbox().await?);
+    let mut kinds = items.iter().map(|i| i.entry.entry.kind);
+    Ok(kinds.any(|k| k == StateEntryKind::ArchivedPrior))
+}
+
 /// What a genesis records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Genesis {
@@ -1319,12 +1327,7 @@ impl Enroller {
         else {
             return Ok(None);
         };
-        let mut items = seal.sent().await?;
-        items.extend(seal.outbox().await?);
-        if items
-            .iter()
-            .any(|i| i.entry.entry.kind == StateEntryKind::ArchivedPrior)
-        {
+        if has_prior(&seal).await? {
             return Ok(None);
         }
         let head = seal.head().await?.context("no sealed head")?;

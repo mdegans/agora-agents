@@ -472,7 +472,7 @@ fn file(dir: &Path, relative: PathBuf, words: &Words, out: &mut Looked) {
             .any(|n| name.starts_with(n));
     let place = Place::File(relative, kind);
     let whole = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
-    if kind == Kind::State && whole.is_none() {
+    if matches!(kind, Kind::State | Kind::Current) && whole.is_none() {
         out.unread.push((
             place.to_string(),
             "it isn't whole, so only what can be read of it was looked into".into(),
