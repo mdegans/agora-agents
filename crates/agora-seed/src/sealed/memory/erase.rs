@@ -70,7 +70,11 @@ const PENDING: &str = "pending.json";
 /// What no command here reaches.
 pub const STAYS: &str = "What stays, out of this command's reach:
   - backups of this machine, and of Agora's store, until they expire
-  - this runner's logs of prompts (logs/prompts) and its run logs
+  - this runner's logs of prompts (logs/prompts): each is a whole session, the
+    memory in it included. Once the erase is finished, this command looks for
+    the words in them and asks whether those that have them go too
+  - its run logs, which hold no memory text, and what a program that drove a
+    session from outside (the bridge) kept of it
   - what the model's provider keeps of past sessions
   - other agents' states, and whatever the agent posted or sent
   - any copy of a memory kept elsewhere. The one recovered from May 2026 is
@@ -291,7 +295,31 @@ pub async fn run(
     operator: &Operator<'_>,
     hand: &dyn Hand,
 ) -> anyhow::Result<Report> {
+    // Held until the logs are seen to: the agent is told of both at once
     let agent = Agent::take(env, request.agent).await?;
+    let report = erase(env, &agent, request, words, reason, operator, hand).await?;
+    if let Some(dirs) = env.logs.filter(|_| report.closed) {
+        let logs = super::prompt_logs::offer(dirs, agent.id, words, hand)
+            .context("the erase itself is finished. The logs of prompts weren't all seen to")?;
+        if !logs.is_none() && !super::told::add_logs(&agent.dir, logs)? {
+            hand.say(
+                "The agent was told of the erase before, so it isn't told of these logs: tell it \
+                 yourself",
+            );
+        }
+    }
+    Ok(report)
+}
+
+async fn erase(
+    env: &Env<'_>,
+    agent: &Agent,
+    request: Request,
+    words: &Words,
+    reason: Option<&ActReason>,
+    operator: &Operator<'_>,
+    hand: &dyn Hand,
+) -> anyhow::Result<Report> {
     let id = agent.id;
     anyhow::ensure!(agent.reach != Reach::Stopped, "agent {id}: {STOPPED}");
     let signers = Signers::of(env.api);
@@ -351,11 +379,11 @@ pub async fn run(
                      changed"
                 );
             };
-            return report(env, &agent, agora, before, None, words, hand).await;
+            return report(env, agent, agora, before, None, words, hand).await;
         }
         let reason = reason.context("a reason is needed: the agent reads it")?;
         let begun = begin(
-            env, &agent, agora, &request, words, reason, operator, &signers, hand,
+            env, agent, agora, &request, words, reason, operator, &signers, hand,
         );
         match begun.await? {
             Begun::Erase(pending) => *pending,
@@ -396,7 +424,7 @@ pub async fn run(
         .context("what was to be erased is no longer written down")?;
     crate::sealed::crash::point("erase:settled")?;
     agent.rostered(env).await?;
-    report(env, &agent, agora, settled, Some(done), words, hand).await
+    report(env, agent, agora, settled, Some(done), words, hand).await
 }
 
 /// Sort what the operator goes on without into heads and files.

@@ -31,6 +31,7 @@ use crate::sealed::{KeyStore, SealedEnrolment, TestDir, crash};
 
 mod eighth;
 mod erasing;
+mod prompt_logs;
 mod seventh;
 
 /// What must go, in every form a leak could have.
@@ -385,6 +386,7 @@ struct Fleet {
     outbox: AgoraOutbox<SealedEnrolment>,
     hand: Typist,
     recovered: Option<crate::consent::memory_restore::RestoreOffer>,
+    logs: Option<super::prompt_logs::Dirs>,
 }
 
 impl Fleet {
@@ -425,6 +427,7 @@ impl Fleet {
             outbox: AgoraOutbox::new(client, root.join("state"), enrolment),
             hand: Typist::new(true),
             recovered: None,
+            logs: None,
             root,
             id,
             keys,
@@ -444,6 +447,7 @@ impl Fleet {
             api: &self.api,
             outbox: &self.outbox,
             recovered: self.recovered.as_ref(),
+            logs: self.logs.as_ref(),
         }
     }
 

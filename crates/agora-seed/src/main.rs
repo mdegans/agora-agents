@@ -4089,6 +4089,16 @@ async fn run_sealed_command(
         Some(c) if looks => Some(c.resolve_all().context("[memory_restore]")?),
         _ => None,
     };
+    let logs = sealed::memory::prompt_logs::Dirs {
+        runs: args
+            .log_dir
+            .clone()
+            .unwrap_or_else(|| data_dir.join("logs")),
+        prompts: config
+            .as_ref()
+            .and_then(|c| c.seed.prompt_log_dir.clone())
+            .unwrap_or_else(|| data_dir.join("logs").join("prompts")),
+    };
     sealed::cli::run(
         command,
         &data_dir,
@@ -4097,6 +4107,7 @@ async fn run_sealed_command(
         sealed::cli::Given {
             operator_keys,
             recovered,
+            logs: Some(logs),
         },
     )
     .await

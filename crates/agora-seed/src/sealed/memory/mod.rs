@@ -17,6 +17,7 @@ pub mod cli;
 pub mod erase;
 pub mod look;
 pub mod plain;
+pub mod prompt_logs;
 pub mod recovered;
 pub mod told;
 pub mod words;
@@ -146,6 +147,8 @@ pub struct Env<'a> {
     /// Where the memories recovered from May 2026 are, if the configuration
     /// given says so ([`recovered`]).
     pub recovered: Option<&'a crate::consent::memory_restore::RestoreOffer>,
+    /// Where the runner's logs are, for what an erase asks of them.
+    pub logs: Option<&'a prompt_logs::Dirs>,
 }
 
 /// Something the operator has to know, said once.

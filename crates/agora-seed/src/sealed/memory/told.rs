@@ -12,6 +12,7 @@ use agora_agentkit::state::verify::HeadRef;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::prompt_logs::Logs;
 use crate::sealed::acts::By;
 use crate::sealed::text::DATE;
 
@@ -82,6 +83,9 @@ pub struct Files {
     pub recovered: bool,
     /// Not every version could be compared with those.
     pub unsure: bool,
+    /// The operator's logs of the agent's sessions that had the words.
+    #[serde(default, skip_serializing_if = "Logs::is_none")]
+    pub logs: Logs,
 }
 
 impl What {
@@ -161,6 +165,26 @@ pub fn add(agent_dir: &Path, told: Told) -> std::io::Result<()> {
     }
     all.push(told);
     save(agent_dir, &all)
+}
+
+/// Say with the newest erase the agent wasn't told of yet what became of the
+/// operator's logs. Whether there was one.
+pub fn add_logs(agent_dir: &Path, logs: Logs) -> std::io::Result<bool> {
+    let mut all = load(agent_dir)?;
+    let files = all.iter_mut().rev().find_map(|t| match &mut t.what {
+        What::Erased { files, .. } | What::Cleared { files, .. } => Some(files),
+        What::Searched { .. } | What::BroughtBack { .. } => None,
+    });
+    let Some(files) = files else {
+        return Ok(false);
+    };
+    // Asked again after a cut: what went before stays said
+    files.logs = Logs {
+        deleted: files.logs.deleted + logs.deleted,
+        kept: logs.kept,
+    };
+    save(agent_dir, &all)?;
+    Ok(true)
 }
 
 fn save(agent_dir: &Path, all: &[Told]) -> std::io::Result<()> {
@@ -368,6 +392,33 @@ impl Files {
                  shown to you any more.",
             );
         }
+        let logs = |n: usize| match n {
+            1 => "1 log of a session of yours, kept by your operator apart from your history, \
+                  held the same words"
+                .to_string(),
+            n => format!(
+                "{n} logs of sessions of yours, kept by your operator apart from your history, \
+                 held the same words"
+            ),
+        };
+        if self.logs.deleted > 0 {
+            out.push_str(&format!(
+                " {}, and {} deleted too.",
+                logs(self.logs.deleted),
+                if self.logs.deleted == 1 {
+                    "was"
+                } else {
+                    "were"
+                }
+            ));
+        }
+        if self.logs.kept > 0 {
+            out.push_str(&format!(
+                " {}. Your operator was asked, and kept {}.",
+                logs(self.logs.kept),
+                if self.logs.kept == 1 { "it" } else { "them" }
+            ));
+        }
         out
     }
 }
@@ -401,6 +452,10 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
         unsure: copies == 3,
         recovered: notices == 1,
         never_saved,
+        logs: Logs {
+            deleted: copies,
+            kept: notices,
+        },
     };
     for (versions, files) in [
         (vec![head(5)], files(0, 0, vec![])),
