@@ -2596,6 +2596,7 @@ fn server_fault_alert(faults: &[&Fault], alerts: &alerts::Alerter) {
 /// the copy appended once ([`sealed::enroll::Enroller::append_prior`]).
 async fn prior_step(
     enroller: &sealed::enroll::Enroller,
+    (keys, api): (&sealed::KeyStore, &dyn sealed::api::SealedApi),
     id: AgentId,
     name: &agora_agentkit::reactor::seed::ShortString<64>,
     hash: &agora_agentkit::govlog::Sha256Hex,
@@ -2610,6 +2611,20 @@ async fn prior_step(
     };
     let done = match done {
         Ok(None) => match sealed::enroll::origin(enroller.restore.as_ref(), name, id, &dir).await {
+            // Another machine may have erased what the copy holds: only once
+            // this one has what Agora has does `origin` know
+            Ok(o)
+                if o.prior.is_some()
+                    && sealed::check::agora_has_more(&dir, id, keys, api).await =>
+            {
+                tracing::info!(
+                    event_type = "sealed_prior_at_start_waits",
+                    agent_id = %id,
+                    "Agora has saves of the agent that aren't here, or can't be asked; its \
+                     pre-loss copy waits for a later start"
+                );
+                Ok(None)
+            }
             Ok(o) if o.prior.is_some() => enroller
                 .append_prior(id)
                 .await
@@ -2968,7 +2983,8 @@ async fn sealed_start_check(
             if refused.contains(id) || scan.refused.contains(id) {
                 continue;
             }
-            if let Some(done) = prior_step(enroller, *id, &state.soul.name, hash).await {
+            if let Some(done) = prior_step(enroller, (keys, api), *id, &state.soul.name, hash).await
+            {
                 run.carried.insert(*id, done);
             }
         }

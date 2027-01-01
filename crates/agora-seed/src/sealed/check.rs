@@ -403,6 +403,31 @@ pub struct FromAgora {
     pub entries: Vec<SignedStateEntry>,
 }
 
+/// Whether Agora holds a version of the agent's that isn't recorded here. In
+/// doubt (it can't be asked, or the records here can't be read), yes. Never of
+/// an agent whose saves stay here.
+pub async fn agora_has_more(
+    agent_dir: &Path,
+    id: AgentId,
+    keys: &KeyStore,
+    api: &dyn SealedApi,
+) -> bool {
+    if !super::version::reach(agent_dir, keys, id).on_agora() {
+        return false;
+    }
+    let Some(key) = keys.signing(id) else {
+        return true;
+    };
+    match api.head(id, &key).await {
+        Ok(None) => false,
+        Ok(Some(head)) => match known_entries(&AgentSeal::new(agent_dir, id)).await {
+            Ok(known) => !known.iter().any(|e| e.entry_hash() == head),
+            Err(_) => true,
+        },
+        Err(_) => true,
+    }
+}
+
 /// [`local_entries`], and those another machine wrote that agentkit kept here
 /// from Agora's line (`sealed/from_agora.json`, `AgentSeal::rebase_onto`).
 pub async fn known_entries(seal: &AgentSeal) -> Result<Vec<SignedStateEntry>, String> {

@@ -29,6 +29,7 @@ use crate::sealed::props::save;
 use crate::sealed::sizes::Sizes;
 use crate::sealed::{KeyStore, SealedEnrolment, TestDir, crash};
 
+mod before_switch;
 mod eighth;
 mod erasing;
 mod prompt_logs;

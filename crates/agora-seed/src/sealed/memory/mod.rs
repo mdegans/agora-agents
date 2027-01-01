@@ -445,8 +445,7 @@ impl Agent {
         super::session::no_session(env.state_dir, id, true)?;
         let session = super::session::agent_lock(env.state_dir, id)?;
         super::session::no_session(env.state_dir, id, true)?;
-        begin_work(&dir)?;
-        Ok(Self {
+        let this = Self {
             keys: env
                 .keys
                 .seal_keys(id)
@@ -464,7 +463,10 @@ impl Agent {
             dir,
             seal,
             _session: session,
-        })
+        };
+        // Last: from here on its end takes the file away
+        begin_work(&this.dir)?;
+        Ok(this)
     }
 
     fn here<'a>(&'a self, env: &Env<'a>) -> Here<'a> {
@@ -681,6 +683,47 @@ impl Agent {
                  first. Nothing was changed",
             )?;
         self.rostered(env).await
+    }
+
+    /// `AgentSeal::erase_ready`, and first what a start does where the line
+    /// has an erase nobody saw to here (another machine's, after a rebase):
+    /// its content is fetched, or nothing could be worked out from the line.
+    async fn ready(
+        &self,
+        env: &Env<'_>,
+        agora: Option<&dyn EraseApi>,
+        hand: &dyn Hand,
+    ) -> anyhow::Result<agora_agentkit::state::storage::EraseReady> {
+        let ready = async || {
+            let ready = self.seal.erase_ready(agora, &self.trusted).await;
+            ready.context("nothing was changed")
+        };
+        let now = ready().await?;
+        if !erase::has_unsettled(&self.seal, &now.line) {
+            return Ok(now);
+        }
+        let mut notes = Vec::new();
+        let (dir, keys) = (env.state_dir, env.keys);
+        let done = erase::at_start(dir, keys, env.api, self.id, true, true, &mut notes).await;
+        // It took the sign of this command for a killed one's
+        begin_work(&self.dir)?;
+        match done {
+            erase::AtStart::Settled(more) | erase::AtStart::HeldUp { notes: more, .. } => {
+                notes.extend(more)
+            }
+            erase::AtStart::Nothing | erase::AtStart::Busy => {}
+            erase::AtStart::Dropped(why)
+            | erase::AtStart::NotOrdered(why)
+            | erase::AtStart::Unfinished(why) => {
+                self.tell(&notes, hand)?;
+                anyhow::bail!(
+                    "its history has an erase made elsewhere, which has to be finished here \
+                     first, and wasn't: {why}"
+                );
+            }
+        }
+        self.tell(&notes, hand)?;
+        ready().await
     }
 
     /// Send what waits; refuse if any of it still does.

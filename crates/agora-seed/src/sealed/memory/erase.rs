@@ -506,11 +506,7 @@ async fn begin(
     if agora.is_some() {
         agent.all_sent(env).await?;
     }
-    let ready = agent
-        .seal
-        .erase_ready(agora, &agent.trusted)
-        .await
-        .context("nothing was changed")?;
+    let ready = agent.ready(env, agora, hand).await?;
     let line = &ready.line;
     let mut pending = Pending {
         at: Utc::now(),
@@ -552,8 +548,11 @@ async fn begin(
             Erasure::Ordered(_) => before.push(*v),
             Erasure::Not => not.push(*v),
             Erasure::NotOrdered { why, .. } => anyhow::bail!(
-                "version {} has an erase on it already that doesn't count here as yours: {why}. \
-                 Nothing was changed",
+                "version {} has an erase on it already that doesn't count here as yours: {why}. A \
+                 version takes only one, so what is left of it on this machine stays. If that \
+                 erase was yours, list the key that signed it (`[operator] public_keys` in the \
+                 runner's configuration, given with `--config`): the next start then finishes it \
+                 here too. Nothing was changed",
                 listed(&[*v])
             ),
         }

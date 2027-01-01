@@ -435,11 +435,7 @@ async fn begin(
     if agora.is_some() {
         agent.all_sent(env).await?;
     }
-    let ready = agent
-        .seal
-        .erase_ready(agora, &agent.trusted)
-        .await
-        .context("nothing was changed")?;
+    let ready = agent.ready(env, agora, hand).await?;
     let line = &ready.line;
     let versions = Versions::of(line);
     let all: Vec<HeadRef> = versions
