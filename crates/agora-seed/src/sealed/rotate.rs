@@ -17,11 +17,12 @@
 //!    next after `rotations.json`'s), recorded in `rotations.json` once
 //!    taken, then the new X25519 key, registered under the current signing
 //!    key;
-//! 3. an enrolled agent's state key is re-wrapped to the new X25519 key
-//!    with the next `wrap_seq`: the record is kept in
-//!    `state_key.wrap.json` **before** it is posted, so a rerun posts the
-//!    same bytes (the server refuses a different record at the same
-//!    `(key_gen, wrap_seq)`), then `state_key.json` names its `wrap_seq`;
+//! 3. an enrolled agent's state key, every generation of it, is re-wrapped
+//!    to the new X25519 key with the next `wrap_seq`: the record is kept in
+//!    `state_key.wrap.json` (or its generation's file) **before** it is
+//!    posted, so a rerun posts the same bytes (the server refuses a
+//!    different record at the same `(key_gen, wrap_seq)`), then
+//!    `state_key.json` names its `wrap_seq`;
 //! 4. every entry kept here that Agora doesn't hold is re-signed with the
 //!    new key ([`resign_local`]): an agent that doesn't upload, and an
 //!    uploader's unsent `.tmp`/`.displaced`/`.abandoned` items alike;
@@ -79,7 +80,7 @@ use chrono::Utc;
 
 use super::KeyStore;
 use super::api::SealedApi;
-use super::keys::{SecretsFile, StateKeyFile};
+use super::keys::SecretsFile;
 use super::version::Reach;
 
 /// What changed.
@@ -87,7 +88,8 @@ use super::version::Reach;
 pub struct Rotated {
     pub signing: bool,
     pub encryption: bool,
-    /// The state key was re-wrapped to the new X25519 key.
+    /// The state key, every generation held, was re-wrapped to the new X25519
+    /// key.
     pub rewrapped: bool,
     /// `secrets.next.json` from an earlier attempt was used.
     pub resumed: bool,
@@ -543,12 +545,17 @@ pub async fn rotate_keys(
             .context("the server refused the new encryption key; secrets.json is unchanged")?;
     }
 
-    // 3. The state key, re-wrapped
+    // 3. The state key, every generation, re-wrapped
     if done.encryption
         && let Some(secret) = &new_encryption
-        && let Some(file) = keys.state_key_file(id)?
+        && let Some(mut file) = keys.state_key_file(id)?
     {
-        done.wrap_kept_local = !rewrap(keys, api, id, &file, secret, &new_signing, reach).await?;
+        let on_agora = reach.on_agora();
+        super::state_keys::Wrapping::new(keys, api, id, secret, &new_signing, on_agora)
+            .again(&mut file)
+            .await
+            .context("re-wrapping the state key; secrets.json is unchanged")?;
+        done.wrap_kept_local = !on_agora;
         done.rewrapped = true;
     }
 
@@ -604,7 +611,7 @@ pub struct Status {
     /// (`rotation.pending.json`), or recorded in `rotations.json`.
     pub signing: &'static str,
     /// The re-wrap: kept in `state_key.wrap.json` for the new X25519 key,
-    /// and whether `state_key.json` names it.
+    /// and whether `state_key.json` names it, for every generation held.
     pub wrap: &'static str,
     /// Entries here, not held by Agora, still signed by the old key.
     pub to_resign: usize,
@@ -669,21 +676,25 @@ pub async fn status(
     } else {
         "not sent yet"
     };
-    let wrap = match (
-        next.encryption()?,
-        keys.wrap_record(id)?,
-        keys.state_key_file(id)?,
-    ) {
-        (Some(secret), Some(r), Some(file))
-            if r.wrapped_to_pub == super::keys::x25519_public_hex(&secret) =>
-        {
-            if file.wrap_seq == r.wrap_seq {
-                "kept, and named by state_key.json"
-            } else {
-                "kept, not yet posted or named"
+    const NOT_MADE: &str = "not made yet (or no encryption rotation)";
+    let wrap = match (next.encryption()?, keys.state_key_file(id)?) {
+        (Some(secret), Some(file)) => {
+            let to = super::keys::x25519_public_hex(&secret);
+            let mut each = Vec::new();
+            for held in file.all() {
+                each.push(match keys.wrap_record(id, held.key_gen)? {
+                    Some(r) if r.wrapped_to_pub != to => NOT_MADE,
+                    Some(r) if r.wrap_seq == held.wrap_seq => "kept, and named by state_key.json",
+                    Some(_) => "kept, not yet posted or named",
+                    None => NOT_MADE,
+                });
+            }
+            match each.iter().all(|e| *e == each[0]) {
+                true => each[0],
+                false => "done for some of the state key's generations, not for all",
             }
         }
-        _ => "not made yet (or no encryption rotation)",
+        _ => NOT_MADE,
     };
     let new_vk = new_signing.verifying_key();
     let mut to_resign = 0;
@@ -721,85 +732,6 @@ pub async fn status(
         to_resign,
         blocked,
     })
-}
-
-/// Re-wrap the state key in `file` to `secret`'s public key, signed by
-/// `signing`: the record kept in `state_key.wrap.json` first (or the one an
-/// earlier attempt kept, reused), then posted unless the agent never
-/// uploaded, then `state_key.json` names its `wrap_seq`. The seq is the
-/// one after the highest Agora holds when Agora may be read (it may be
-/// ahead of `state_key.json`), else after `state_key.json`'s. `Ok(true)`:
-/// posted (or already on Agora); `Ok(false)`: kept locally for the opt-in.
-async fn rewrap(
-    keys: &KeyStore,
-    api: &dyn SealedApi,
-    id: AgentId,
-    file: &StateKeyFile,
-    secret: &agora_agentkit::envelope::EncryptionSecretKey,
-    signing: &SigningKey,
-    reach: Reach,
-) -> anyhow::Result<bool> {
-    let local_only = !reach.on_agora();
-    let state_key = file.state_key()?;
-    // An earlier attempt's: the same key, to this X25519 key, signed by
-    // this signing key, at or past the current wrap
-    let kept = super::keys::kept_wrap(
-        keys,
-        id,
-        file,
-        file.wrap_seq,
-        secret,
-        &signing.verifying_key(),
-    )?;
-    let record = match kept {
-        Some(r) => r,
-        None => {
-            // Past the current wrap and whatever Agora holds of this
-            // generation
-            let held = if local_only {
-                Vec::new()
-            } else {
-                api.state_keys(id, signing)
-                    .await
-                    .map_err(anyhow::Error::msg)
-                    .context("reading the agent's state key records on Agora")?
-            };
-            super::keys::new_wrap(keys, id, file, file.wrap_seq + 1, secret, signing, &held)
-                .context("re-wrapping the state key")?
-        }
-    };
-    super::crash::point("rotate:wrap_kept")?;
-    if file.wrap_seq == record.wrap_seq {
-        // Done by an earlier attempt, state_key.json written after it
-        return Ok(!local_only);
-    }
-    if !local_only {
-        if let Err(e) = api.post_state_key(id, signing, &record).await {
-            // Taken by an earlier attempt whose answer was lost: these bytes
-            let held = api
-                .state_keys(id, signing)
-                .await
-                .map_err(anyhow::Error::msg)
-                .context("asking Agora which state key records it holds")?;
-            anyhow::ensure!(
-                held.contains(&record),
-                "the server refused the re-wrapped state key ({e}); secrets.json is unchanged"
-            );
-            tracing::warn!(
-                event_type = "sealed_rewrap_already_taken",
-                agent_id = %id,
-                key_gen = record.key_gen,
-                wrap_seq = record.wrap_seq,
-                "Agora already holds this re-wrap: an earlier attempt's answer was lost"
-            );
-        }
-        super::crash::point("rotate:wrap_posted")?;
-    }
-    keys.write_state_key(
-        id,
-        &StateKeyFile::new(&state_key, file.key_gen, record.wrap_seq),
-    )?;
-    Ok(!local_only)
 }
 
 /// Every signed entry kept in `seal`'s directory that Agora doesn't hold
@@ -988,10 +920,10 @@ pub(crate) mod tests {
         let record = api.keys.lock().unwrap().last().unwrap().clone();
         assert_eq!(record.wrap_seq, 1);
         let file = keys.state_key_file(id).unwrap().unwrap();
-        assert_eq!(file.wrap_seq, 1);
+        assert_eq!(file.current().wrap_seq, 1);
         assert_eq!(
             StateKey::unwrap(&record, &new_enc).unwrap().expose(),
-            file.state_key().unwrap().expose()
+            file.current().state_key().unwrap().expose()
         );
         // Old keys are still on disk, never deleted; the rotation is ours
         assert_eq!(keys.past_keys(id).unwrap().signing.len(), 1);
@@ -1244,10 +1176,13 @@ pub(crate) mod tests {
         );
         assert_eq!(verifies(&dir, id, &keys).await, before.len());
         // The re-wrap: kept, never posted, named by state_key.json
-        let wrap = keys.wrap_record(id).unwrap().unwrap();
+        let wrap = keys.wrap_record(id, 0).unwrap().unwrap();
         assert_eq!(wrap.wrap_seq, 1);
         assert!(wrap.verify(&new));
-        assert_eq!(keys.state_key_file(id).unwrap().unwrap().wrap_seq, 1);
+        assert_eq!(
+            keys.state_key_file(id).unwrap().unwrap().current().wrap_seq,
+            1
+        );
         assert!(api.keys.lock().unwrap().is_empty());
         let enc = keys.encryption(id).unwrap();
         assert_eq!(
@@ -1255,6 +1190,7 @@ pub(crate) mod tests {
             keys.state_key_file(id)
                 .unwrap()
                 .unwrap()
+                .current()
                 .state_key()
                 .unwrap()
                 .expose()
@@ -1269,7 +1205,7 @@ pub(crate) mod tests {
     async fn a_cut_local_only_rotation_finishes_on_rerun() {
         for point in [
             "rotate:recorded",
-            "rotate:wrap_kept",
+            "wrap:kept",
             "rotate:resigned_one",
             "rotate:resigned",
         ] {
@@ -1325,7 +1261,7 @@ pub(crate) mod tests {
             assert!(keys.next_secrets(id).unwrap().is_none());
             assert_eq!(verifies(&dir, id, &keys).await, n, "{point}");
             assert_eq!(
-                keys.state_key_file(id).unwrap().unwrap().wrap_seq,
+                keys.state_key_file(id).unwrap().unwrap().current().wrap_seq,
                 1,
                 "{point}"
             );
@@ -1378,7 +1314,7 @@ pub(crate) mod tests {
     /// second wrap at the same (key_gen, wrap_seq).
     #[tokio::test]
     async fn a_cut_rewrap_posts_the_same_bytes() {
-        for point in ["rotate:wrap_kept", "rotate:wrap_posted"] {
+        for point in ["wrap:kept", "wrap:posted"] {
             let root = crate::sealed::TestDir::new("rotate-rewrap-cut");
             let (id, keys, dir) = enrolled(&root).await;
             keys.ring().ensure_encryption_key(id).unwrap();
@@ -1391,10 +1327,13 @@ pub(crate) mod tests {
                     .await
                     .is_err()
             );
-            let kept = keys.wrap_record(id).unwrap().unwrap();
-            assert_eq!(keys.state_key_file(id).unwrap().unwrap().wrap_seq, 0);
+            let kept = keys.wrap_record(id, 0).unwrap().unwrap();
+            assert_eq!(
+                keys.state_key_file(id).unwrap().unwrap().current().wrap_seq,
+                0
+            );
             // The real server refuses a second post of a record it holds
-            if point == "rotate:wrap_posted" {
+            if point == "wrap:posted" {
                 *api.fail.lock().unwrap() = Some("post_state_key");
             }
             let done = rotate_keys(&root.join("state"), &keys, &api, id, false, true)
@@ -1406,8 +1345,11 @@ pub(crate) mod tests {
                 !posted.is_empty() && posted.iter().all(|r| *r == kept),
                 "{point}"
             );
-            assert_eq!(keys.state_key_file(id).unwrap().unwrap().wrap_seq, 1);
-            assert_eq!(keys.wrap_record(id).unwrap().unwrap(), kept);
+            assert_eq!(
+                keys.state_key_file(id).unwrap().unwrap().current().wrap_seq,
+                1
+            );
+            assert_eq!(keys.wrap_record(id, 0).unwrap().unwrap(), kept);
         }
     }
 
@@ -1826,6 +1768,7 @@ pub(crate) mod tests {
             .state_key_file(id)
             .unwrap()
             .unwrap()
+            .current()
             .state_key()
             .unwrap();
         let other = agora_agentkit::envelope::EncryptionPublicKey::from(&enc);
@@ -1836,6 +1779,9 @@ pub(crate) mod tests {
         rotate_keys(&root.join("state"), &keys, &api, id, false, true)
             .await
             .unwrap();
-        assert_eq!(keys.state_key_file(id).unwrap().unwrap().wrap_seq, 2);
+        assert_eq!(
+            keys.state_key_file(id).unwrap().unwrap().current().wrap_seq,
+            2
+        );
     }
 }

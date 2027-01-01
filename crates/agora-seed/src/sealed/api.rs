@@ -1226,7 +1226,15 @@ pub mod fake {
             if !record.verify(&key.verifying_key()) {
                 return Err("record not signed by the agent".into());
             }
-            self.keys.lock().unwrap().push(record.clone());
+            // As the real one: the same record again changes nothing, and
+            // another in its place is refused
+            let mut keys = self.keys.lock().unwrap();
+            let at = |r: &StateKeyRecord| (r.agent_id, r.key_gen, r.wrap_seq);
+            match keys.iter().find(|r| at(r) == at(record)) {
+                Some(r) if r == record => {}
+                Some(_) => return Err(format!("{CONFLICT}another wrap is stored already")),
+                None => keys.push(record.clone()),
+            }
             Ok(())
         }
 

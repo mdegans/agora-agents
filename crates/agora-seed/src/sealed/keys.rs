@@ -1,8 +1,8 @@
 //! The runner's own key files, in the secrets tree beside `secrets.json`
 //! (never in the state dir):
 //!
-//! - `<secrets>/<id>/state_key.json`: the agent's state key, its
-//!   generation and which wrap of it the server holds ([`StateKeyFile`]);
+//! - `<secrets>/<id>/state_key.json`: every generation of the agent's state
+//!   key, and which wrap of each the server holds ([`StateKeyFile`]);
 //! - `<secrets>/<id>/past_keys.json`: every key the agent ever retired
 //!   ([`PastKeys`]). Nothing here deletes one: a past X25519 secret opens
 //!   old wraps and messages;
@@ -29,6 +29,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+pub use super::state_keys::{HeldKey, StateKeyFile};
+
 /// The state key cache's file name.
 pub const STATE_KEY_FILE: &str = "state_key.json";
 /// Retired keys' file name.
@@ -44,8 +46,17 @@ pub const PENDING_ROTATION_FILE: &str = "rotation.pending.json";
 /// The key memory ids are made with ([`MemoryIdKeys`]).
 pub const MEMORY_ID_KEY_FILE: &str = "memory_id_key.json";
 /// The newest wrap of the state key `rotate-keys` made: kept before it is
-/// posted, so a rerun posts the same bytes ([`KeyStore::wrap_record`]).
+/// posted, so a rerun posts the same bytes ([`KeyStore::wrap_record`]). Of
+/// generation 0; each other generation has a file of its own ([`wrap_file`]).
 pub const WRAP_FILE: &str = "state_key.wrap.json";
+
+/// Where the newest wrap of state key generation `key_gen` is kept.
+pub fn wrap_file(key_gen: u32) -> String {
+    match key_gen {
+        0 => WRAP_FILE.to_string(),
+        n => format!("state_key.wrap.{n}.json"),
+    }
+}
 
 /// The name of a file `sealed-forget` set aside under a stamp
 /// ([`super::STAMP_FORMAT`]): one place to make and to parse each.
@@ -115,54 +126,6 @@ pub const FORGOTTEN_MEMORY_ID_KEY: SetAsideName = SetAsideName {
     prefix: "memory_id_key.forgotten.",
     suffix: ".json",
 };
-
-/// `state_key.json`.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct StateKeyFile {
-    pub key_gen: u32,
-    /// Which wrap of this generation is current: for an agent that
-    /// uploads, the last posted; for one that doesn't, the one to post at
-    /// its opt-in (kept in [`WRAP_FILE`] when `rotate-keys` made it).
-    pub wrap_seq: u32,
-    /// 64 hex characters.
-    pub key: String,
-}
-
-impl std::fmt::Debug for StateKeyFile {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "StateKeyFile {{ key_gen: {}, wrap_seq: {}, key: [REDACTED] }}",
-            self.key_gen, self.wrap_seq
-        )
-    }
-}
-
-impl Drop for StateKeyFile {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.key.zeroize();
-    }
-}
-
-impl StateKeyFile {
-    pub fn new(key: &StateKey, key_gen: u32, wrap_seq: u32) -> Self {
-        Self {
-            key_gen,
-            wrap_seq,
-            key: hex::encode(key.expose()),
-        }
-    }
-
-    pub fn state_key(&self) -> std::io::Result<StateKey> {
-        let bytes = Zeroizing::new(hex::decode(self.key.trim()).map_err(std::io::Error::other)?);
-        let arr: [u8; 32] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| std::io::Error::other("a state key is 32 bytes"))?;
-        Ok(StateKey::from_bytes(Zeroizing::new(arr)))
-    }
-}
 
 /// One retired key.
 #[derive(Clone, Serialize, Deserialize)]
@@ -239,14 +202,17 @@ impl MemoryIdKeys {
     }
 }
 
-fn memory_id_key_from_hex(hex_key: &str) -> std::io::Result<MemoryIdKey> {
-    let bytes = Zeroizing::new(hex::decode(hex_key.trim()).map_err(std::io::Error::other)?);
+/// The 32 bytes of `what` from their hex, with no copy left behind. An error
+/// never quotes the text.
+pub fn key_from_hex(hex_key: &str, what: &str) -> std::io::Result<Zeroizing<[u8; 32]>> {
     let mut arr = Zeroizing::new([0u8; 32]);
-    if bytes.len() != arr.len() {
-        return Err(std::io::Error::other("a memory-id key is 32 bytes"));
-    }
-    arr.copy_from_slice(&bytes);
-    Ok(MemoryIdKey::from_bytes(arr))
+    hex::decode_to_slice(hex_key.trim(), arr.as_mut_slice())
+        .map_err(|_| std::io::Error::other(format!("{what} is 32 bytes in hex")))?;
+    Ok(arr)
+}
+
+fn memory_id_key_from_hex(hex_key: &str) -> std::io::Result<MemoryIdKey> {
+    key_from_hex(hex_key, "a memory-id key").map(MemoryIdKey::from_bytes)
 }
 
 /// One key in `memory_id_key.json`, hex.
@@ -479,33 +445,59 @@ impl KeyStore {
     }
 
     pub fn state_key_file(&self, id: AgentId) -> std::io::Result<Option<StateKeyFile>> {
-        read_json(&self.agent_dir(id).join(STATE_KEY_FILE))
+        let path = self.agent_dir(id).join(STATE_KEY_FILE);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => Zeroizing::new(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        StateKeyFile::parse(&bytes)
+            .map(Some)
+            .map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))
     }
 
     /// Write the state key cache. Before a key is posted: the server must
-    /// never hold a wrap of a key the runner could lose.
+    /// never hold a wrap of a key the runner could lose. Refused where it
+    /// would lose one: every key in the file there must be in `file`, and a
+    /// file that can't be read is never replaced.
     pub fn write_state_key(&self, id: AgentId, file: &StateKeyFile) -> std::io::Result<()> {
-        write_secret(&self.agent_dir(id).join(STATE_KEY_FILE), &to_json(file)?)
+        let path = self.agent_dir(id).join(STATE_KEY_FILE);
+        if let Some(there) = self.state_key_file(id)?
+            && !file.holds_all_of(&there)
+        {
+            return Err(std::io::Error::other(format!(
+                "{} holds state key generations {:?}, and what would replace it ({:?}) lacks one \
+                 or has another key for it: not written",
+                path.display(),
+                there.generations(),
+                file.generations()
+            )));
+        }
+        write_secret(&path, &file.to_bytes()?)
     }
 
-    /// The wrap record `rotate-keys` made last ([`WRAP_FILE`]), if any.
-    /// Public material, kept 0600 like the rest.
+    /// The wrap record of generation `key_gen` that was made here last
+    /// ([`wrap_file`]), if any. Public material, kept 0600 like the rest.
     pub fn wrap_record(
         &self,
         id: AgentId,
+        key_gen: u32,
     ) -> std::io::Result<Option<agora_agentkit::state::StateKeyRecord>> {
-        read_json(&self.agent_dir(id).join(WRAP_FILE))
+        read_json(&self.agent_dir(id).join(wrap_file(key_gen)))
     }
 
-    /// Keep `record` as the newest wrap, before it is posted (if it ever
-    /// is): a rerun then posts these bytes, never a second wrap at the
-    /// same `(key_gen, wrap_seq)`.
+    /// Keep `record` as the newest wrap of its generation, before it is
+    /// posted (if it ever is): a rerun then posts these bytes, never a second
+    /// wrap at the same `(key_gen, wrap_seq)`.
     pub fn write_wrap_record(
         &self,
         id: AgentId,
         record: &agora_agentkit::state::StateKeyRecord,
     ) -> std::io::Result<()> {
-        write_secret(&self.agent_dir(id).join(WRAP_FILE), &to_json(record)?)
+        write_secret(
+            &self.agent_dir(id).join(wrap_file(record.key_gen)),
+            &to_json(record)?,
+        )
     }
 
     /// Write the state key cache only if there is none: `Ok(false)` when
@@ -513,7 +505,7 @@ impl KeyStore {
     pub fn create_state_key(&self, id: AgentId, file: &StateKeyFile) -> std::io::Result<bool> {
         let dir = self.agent_dir(id);
         std::fs::create_dir_all(&dir)?;
-        create_secret(&dir.join(STATE_KEY_FILE), &to_json(file)?)
+        create_secret(&dir.join(STATE_KEY_FILE), &file.to_bytes()?)
     }
 
     pub fn past_keys(&self, id: AgentId) -> std::io::Result<PastKeys> {
@@ -793,14 +785,13 @@ impl KeyStore {
                 return None;
             }
         };
-        let state_key = file
-            .state_key()
+        let state_keys = file
+            .keyring()
             .map_err(|e| tracing::error!(agent_id = %id, error = %e, "state key cache malformed"))
             .ok()?;
         Some(SealKeys {
             signing,
-            state_key,
-            key_gen: file.key_gen,
+            state_keys,
         })
     }
 
@@ -846,22 +837,86 @@ impl KeyStore {
     }
 }
 
-/// What [`recover_state_key`] wrote: the generation and wrap it took.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecoveredStateKey {
+/// What [`recover_state_key`] wrote, and what it couldn't.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveredStateKeys {
+    /// The generation new versions are sealed with.
+    pub current: u32,
+    /// Each generation recovered and the wrap it was taken from, lowest
+    /// first.
+    pub recovered: Vec<(u32, u32)>,
+    /// Generations that are known of and weren't recovered, lowest first:
+    /// nothing sealed with one can be opened here.
+    pub lost: Vec<LostGeneration>,
+}
+
+/// A state key generation that couldn't be recovered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostGeneration {
     pub key_gen: u32,
-    pub wrap_seq: u32,
+    pub why: String,
+}
+
+impl RecoveredStateKeys {
+    /// What the operator is told after "`state_key.json` was missing and was
+    /// recovered from Agora".
+    pub fn lines(&self) -> Vec<String> {
+        let list = |all: Vec<u32>| {
+            all.iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let recovered = list(self.recovered.iter().map(|(g, _)| *g).collect());
+        let mut out = vec![format!(
+            "state_key.json was missing and was recovered from Agora (generation {recovered}; {} \
+             is current)",
+            self.current
+        )];
+        out.extend(self.lost.iter().map(|l| {
+            format!(
+                "STATE KEY GENERATION {} WAS NOT RECOVERED: {}. What is sealed with it can't be \
+                 opened here. Look for its key in a backup of the agent's secrets directory",
+                l.key_gen, l.why
+            )
+        }));
+        out
+    }
+}
+
+/// An entry sealed here and its blob, to try a state key on.
+struct Sample {
+    entry: agora_agentkit::state::StateEntry,
+    sealed: Vec<u8>,
+}
+
+impl Sample {
+    /// Whether `key` opens it; `None` if the blob isn't the entry's (damaged),
+    /// which says nothing about the key.
+    fn opens_with(&self, key: &StateKey) -> Option<bool> {
+        use agora_agentkit::state::crypto::{EntryBlobError, open_entry_blob};
+        match open_entry_blob(key, &self.entry, &self.sealed) {
+            Ok(_) => Some(true),
+            Err(EntryBlobError::Open(_)) => Some(false),
+            Err(_) => None,
+        }
+    }
 }
 
 /// `state_key.json` is the runner's only usable copy of an agent's state
-/// key. When it is missing and Agora holds the agent's chain (it uploads,
-/// or did before it was stopped), the wrap Agora holds is
-/// unwrapped back into it: the agent's records fetched (`state_keys`), only
-/// one signed by a signing key the runner trusts for the agent kept, opened
-/// with the agent's X25519 key (or a past one), the newest generation and
-/// wrap taken. When the agent's sealed head is here, the key must open its
-/// keyframe's blob too. Written only if no file is there (never over one),
-/// with a `sealed_state_key_recovered` event. `Ok(None)`: the file is here.
+/// keys. When it is missing and Agora holds the agent's chain (it uploads,
+/// or did before it was stopped), the wraps Agora holds are unwrapped back
+/// into it: the agent's records fetched (`state_keys`), only those signed by
+/// a signing key the runner trusts for the agent kept, opened with the
+/// agent's X25519 key (or a past one). **Every generation** is recovered, the
+/// newest wrap of each that opens what is sealed with it here. One that
+/// can't be is named in [`RecoveredStateKeys::lost`] and in a
+/// `sealed_state_key_generation_lost` event, and the others are written all
+/// the same; but the one the agent's sealed head here needs must be among
+/// them, or nothing is written. The newest recovered is current.
+///
+/// Written only if no file is there (never over one), with a
+/// `sealed_state_key_recovered` event. `Ok(None)`: the file is here.
 ///
 /// An agent that never uploaded has no copy on Agora: refused, saying the
 /// key went with the secrets directory and only a backup restores it.
@@ -870,8 +925,9 @@ pub async fn recover_state_key(
     agent_dir: &Path,
     api: &dyn super::api::SealedApi,
     id: AgentId,
-) -> anyhow::Result<Option<RecoveredStateKey>> {
+) -> anyhow::Result<Option<RecoveredStateKeys>> {
     use anyhow::Context;
+    use std::collections::{BTreeMap, BTreeSet};
     if keys.state_key_file(id)?.is_some() {
         return Ok(None);
     }
@@ -899,70 +955,215 @@ pub async fn recover_state_key(
         .flatten()
         .into_iter()
         .collect();
-    secrets.extend(past.encryption_secrets());
+    let past_secrets = past.encryption_secrets();
+    // Retired keys that don't parse: one may be what a wrap needs
+    let unread = past.encryption.len() - past_secrets.len();
+    secrets.extend(past_secrets);
     let records = api
         .state_keys(id, &signing)
         .await
         .map_err(anyhow::Error::msg)
         .context("reading the agent's state key records on Agora")?;
-    // Every record that verifies and opens, the newest first
-    let mut candidates: Vec<(u32, u32, StateKey)> = Vec::new();
-    for r in &records {
-        if r.agent_id != id || !signers.iter().any(|k| r.verify(k)) {
+
+    // By generation: how many records, how many of them the agent signed,
+    // and the wraps that open, the newest first
+    #[derive(Default)]
+    struct Found {
+        records: usize,
+        signed: usize,
+        opened: Vec<(u32, StateKey)>,
+    }
+    let mut found: BTreeMap<u32, Found> = BTreeMap::new();
+    for r in records.iter().filter(|r| r.agent_id == id) {
+        let f = found.entry(r.key_gen).or_default();
+        f.records += 1;
+        if !signers.iter().any(|k| r.verify(k)) {
             continue;
         }
+        f.signed += 1;
         if let Some(key) = secrets.iter().find_map(|s| StateKey::unwrap(r, s).ok()) {
-            candidates.push((r.key_gen, r.wrap_seq, key));
+            f.opened.push((r.wrap_seq, key));
         }
     }
-    candidates.sort_by_key(|(g, w, _)| std::cmp::Reverse((*g, *w)));
+    for f in found.values_mut() {
+        f.opened.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+    }
     anyhow::ensure!(
-        !candidates.is_empty(),
+        found.values().any(|f| !f.opened.is_empty()),
         "Agora holds {} state key record(s) for agent {id}, and none is signed by a key this \
          runner trusts and opens with its X25519 key: nothing written",
         records.len()
     );
-    // The key the agent's chain here is sealed with, if its head is here:
-    // the newest that opens it
+
+    // What is sealed here, to try each key on. The head's keyframe first: the
+    // next save may be read through it
     let seal = agora_agentkit::state::storage::AgentSeal::new(agent_dir, id);
-    let keyframe = match seal.head().await {
-        Ok(Some(head)) => head.keyframe,
-        _ => None,
-    };
-    let sealed = match keyframe.as_ref().and_then(|kf| kf.blob_sha256()) {
-        Some(sha) => seal.read_blob(&sha).await.ok(),
-        None => None,
-    };
-    let opens = |key_gen: u32, key: &StateKey| match &keyframe {
-        None => true,
-        Some(kf) => {
-            kf.entry.key_gen == key_gen
-                && sealed.as_ref().is_none_or(|b| {
-                    agora_agentkit::state::crypto::open_entry_blob(key, &kf.entry, b).is_ok()
-                })
+    let head = match seal.head().await {
+        Ok(head) => head,
+        Err(e) => {
+            tracing::warn!(
+                event_type = "sealed_state_key_untried",
+                agent_id = %id,
+                error = %e,
+                "sealed/head.json can't be read: which state key it needs isn't known"
+            );
+            None
         }
     };
-    let n = candidates.len();
-    let (key_gen, wrap_seq, state_key) = candidates
+    let mut here: Vec<agora_agentkit::state::StateEntry> = head
+        .as_ref()
+        .and_then(|h| h.keyframe.as_ref())
+        .map(|kf| kf.entry.clone())
         .into_iter()
-        .find(|(g, _, k)| opens(*g, k))
-        .with_context(|| {
-            format!(
-                "none of the {n} state key record(s) on Agora that verify opens agent {id}'s \
-                 sealed head here: nothing written"
-            )
-        })?;
-    let written = keys.create_state_key(id, &StateKeyFile::new(&state_key, key_gen, wrap_seq))?;
-    if written {
-        tracing::warn!(
-            event_type = "sealed_state_key_recovered",
+        .collect();
+    match super::check::local_entries(&seal).await {
+        Ok(entries) => here.extend(entries.into_iter().rev().map(|e| e.entry)),
+        Err(e) => tracing::warn!(
+            event_type = "sealed_state_key_untried",
             agent_id = %id,
-            key_gen,
-            wrap_seq,
-            "state_key.json was missing; recovered from the agent's verified wrap on Agora"
+            error = %e,
+            "the sealed records here can't be read: recovered state keys are tried on fewer"
+        ),
+    }
+    // The generation the sealed head here can't do without
+    let needed = head.as_ref().and_then(|h| {
+        h.keyframe.as_ref().map(|kf| kf.entry.key_gen).or_else(|| {
+            here.iter()
+                .find(|e| e.entry_hash() == h.head.entry_hash)
+                .map(|e| e.key_gen)
+        })
+    });
+
+    let known: BTreeSet<u32> = found
+        .keys()
+        .copied()
+        .chain(here.iter().map(|e| e.key_gen))
+        .collect();
+    let mut file: Option<StateKeyFile> = None;
+    let mut recovered = Vec::new();
+    let mut lost = Vec::new();
+    for key_gen in known {
+        let f = found.remove(&key_gen).unwrap_or_default();
+        let mut taken = None;
+        let mut samples = here.iter().filter(|e| e.key_gen == key_gen);
+        // The first whose blob is here and whole decides
+        let mut verdicts: Option<Vec<bool>> = None;
+        while verdicts.is_none()
+            && !f.opened.is_empty()
+            && let Some(entry) = samples.next()
+        {
+            let Some(blob) = &entry.blob else { continue };
+            let Ok(sealed) = seal.read_blob(&blob.sha256).await else {
+                continue;
+            };
+            let sample = Sample {
+                entry: entry.clone(),
+                sealed,
+            };
+            verdicts = f.opened.iter().map(|(_, k)| sample.opens_with(k)).collect();
+        }
+        for (i, (wrap_seq, key)) in f.opened.iter().enumerate() {
+            if verdicts.as_ref().is_none_or(|v| v[i]) {
+                taken = Some((*wrap_seq, key));
+                break;
+            }
+        }
+        if let Some((wrap_seq, key)) = taken {
+            if verdicts.is_none() && f.opened.iter().any(|(_, k)| k.expose() != key.expose()) {
+                tracing::warn!(
+                    event_type = "sealed_state_key_wraps_disagree",
+                    agent_id = %id,
+                    key_gen,
+                    wrap_seq,
+                    "wraps of one state key generation hold different keys, and nothing sealed \
+                     here tells which is right: the newest was taken"
+                );
+            }
+            // Lowest first, so the newest ends up current
+            match &mut file {
+                None => file = Some(StateKeyFile::new(key, key_gen, wrap_seq)),
+                Some(file) => {
+                    file.insert(HeldKey::new(key, key_gen, wrap_seq))?;
+                    file.make_current(key_gen)?;
+                }
+            }
+            recovered.push((key_gen, wrap_seq));
+            continue;
+        }
+        let why = if f.records == 0 {
+            "versions here are sealed with it, and Agora holds no wrap of it".to_string()
+        } else if f.signed == 0 {
+            format!(
+                "none of the {} wrap(s) Agora holds of it is signed by a key this runner trusts \
+                 for the agent",
+                f.records
+            )
+        } else if f.opened.is_empty() {
+            let mut why = format!(
+                "none of the agent's {} encryption key(s) here opens any of its {} wrap(s)",
+                secrets.len(),
+                f.signed
+            );
+            if unread > 0 {
+                why.push_str(&format!(
+                    "; {unread} more in {PAST_KEYS_FILE} can't be read"
+                ));
+            }
+            why
+        } else {
+            format!(
+                "its {} wrap(s) open, to a key that opens nothing sealed with it here",
+                f.opened.len()
+            )
+        };
+        lost.push(LostGeneration { key_gen, why });
+    }
+    if let Some(l) = lost.iter().find(|l| Some(l.key_gen) == needed) {
+        anyhow::bail!(
+            "no state key record on Agora opens agent {id}'s sealed head here, which is sealed \
+             with generation {}: {}. Nothing written",
+            l.key_gen,
+            l.why
         );
     }
-    Ok(written.then_some(RecoveredStateKey { key_gen, wrap_seq }))
+    let file = file.with_context(|| {
+        format!(
+            "no state key record on Agora opens agent {id}'s sealed versions here ({}): nothing \
+             written",
+            lost.iter()
+                .map(|l| format!("generation {}: {}", l.key_gen, l.why))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    })?;
+    if !keys.create_state_key(id, &file)? {
+        return Ok(None);
+    }
+    let current = file.current();
+    tracing::warn!(
+        event_type = "sealed_state_key_recovered",
+        agent_id = %id,
+        key_gen = current.key_gen,
+        wrap_seq = current.wrap_seq,
+        generations = ?file.generations(),
+        lost = lost.len(),
+        "state_key.json was missing; recovered from the agent's verified wraps on Agora"
+    );
+    for l in &lost {
+        tracing::error!(
+            event_type = "sealed_state_key_generation_lost",
+            agent_id = %id,
+            key_gen = l.key_gen,
+            why = %l.why,
+            "a state key generation couldn't be recovered: what is sealed with it can't be opened \
+             here. Look for its key in a backup of the agent's secrets directory"
+        );
+    }
+    Ok(Some(RecoveredStateKeys {
+        current: current.key_gen,
+        recovered,
+        lost,
+    }))
 }
 
 /// `<state>/<id>/memory_id_key.fingerprint.json`: non-secret evidence that
@@ -1106,70 +1307,70 @@ fn revived_memory_id_keys(dir: &Path) -> std::io::Result<Option<Revived>> {
     }))
 }
 
-/// Whether `r` may stand as `id`'s wrap of `file`'s state key, the one
-/// rule for `rotate-keys` and the opt-in: for `id`, of `file`'s
+/// Whether `r` may stand as `id`'s wrap of the state key `held`, the one
+/// rule for `rotate-keys` and the opt-in: for `id`, of `held`'s
 /// generation, at `floor` or past it, wrapped to `secret`'s X25519 key
 /// (the current one) and opening to the key itself, signed by `signing`
 /// (the current signing key).
 pub fn wrap_usable(
     r: &agora_agentkit::state::StateKeyRecord,
     id: AgentId,
-    file: &StateKeyFile,
+    held: &HeldKey,
     floor: u32,
     secret: &EncryptionSecretKey,
     signing: &agora_agentkit::crypto::VerifyingKey,
 ) -> bool {
     r.agent_id == id
-        && r.key_gen == file.key_gen
+        && r.key_gen == held.key_gen
         && r.wrap_seq >= floor
         && r.wrapped_to_pub == x25519_public_hex(secret)
         && r.verify(signing)
-        && file
+        && held
             .state_key()
             .is_ok_and(|k| StateKey::unwrap(r, secret).is_ok_and(|u| u.expose() == k.expose()))
 }
 
-/// The wrap kept in [`WRAP_FILE`], if it is usable ([`wrap_usable`]).
+/// The wrap of `held` kept in [`wrap_file`], if it is usable ([`wrap_usable`]).
 pub fn kept_wrap(
     keys: &KeyStore,
     id: AgentId,
-    file: &StateKeyFile,
+    held: &HeldKey,
     floor: u32,
     secret: &EncryptionSecretKey,
     signing: &agora_agentkit::crypto::VerifyingKey,
 ) -> std::io::Result<Option<agora_agentkit::state::StateKeyRecord>> {
     Ok(keys
-        .wrap_record(id)?
-        .filter(|r| wrap_usable(r, id, file, floor, secret, signing)))
+        .wrap_record(id, held.key_gen)?
+        .filter(|r| wrap_usable(r, id, held, floor, secret, signing)))
 }
 
-/// A new wrap of `file`'s state key to `secret`'s X25519 key, signed by
+/// A new wrap of the state key `held` to `secret`'s X25519 key, signed by
 /// `signing`, at `floor` or the seq after the highest of this generation
-/// Agora holds (`held`: empty when Agora may not be read), whichever is
-/// later; kept in [`WRAP_FILE`] before it is returned, so a rerun posts
+/// Agora holds (`on_record`: empty when Agora may not be read), whichever is
+/// later; kept in [`wrap_file`] before it is returned, so a rerun posts
 /// these bytes, never a second wrap at the same `(key_gen, wrap_seq)`.
 pub fn new_wrap(
     keys: &KeyStore,
     id: AgentId,
-    file: &StateKeyFile,
+    held: &HeldKey,
     floor: u32,
     secret: &EncryptionSecretKey,
     signing: &SigningKey,
-    held: &[agora_agentkit::state::StateKeyRecord],
+    on_record: &[agora_agentkit::state::StateKeyRecord],
 ) -> anyhow::Result<agora_agentkit::state::StateKeyRecord> {
     use anyhow::Context as _;
-    let seq = held
+    let seq = on_record
         .iter()
-        .filter(|r| r.agent_id == id && r.key_gen == file.key_gen)
+        .filter(|r| r.agent_id == id && r.key_gen == held.key_gen)
         .map(|r| r.wrap_seq + 1)
         .chain([floor])
         .max()
         .unwrap_or(floor);
-    let r = file
+    let r = held
         .state_key()?
         .wrap(
             id,
-            file.key_gen,
+            held.key_gen,
             seq,
             &EncryptionPublicKey::from(secret),
             signing,
@@ -1616,10 +1817,10 @@ mod tests {
         assert!(store.state_key_file(id).unwrap().is_none());
         let key = StateKey::generate();
         let file = StateKeyFile::new(&key, 0, 0);
-        assert!(!format!("{file:?}").contains(&file.key.clone()));
+        assert!(!format!("{file:?}").contains(&hex::encode(key.expose())));
         store.write_state_key(id, &file).unwrap();
         let back = store.state_key_file(id).unwrap().unwrap();
-        assert_eq!(back.state_key().unwrap().expose(), key.expose());
+        assert_eq!(back.current().state_key().unwrap().expose(), key.expose());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1633,7 +1834,7 @@ mod tests {
             .ring()
             .insert(id, &agora_agentkit::crypto::generate_keypair().0)
             .unwrap();
-        assert_eq!(store.seal_keys(id).unwrap().key_gen, 0);
+        assert_eq!(store.seal_keys(id).unwrap().state_keys.generations(), [0]);
     }
 
     /// An uploader's state_key.json lost: recovered from its verified wrap
@@ -1647,7 +1848,7 @@ mod tests {
         let (id, keys, dir) = enrolled(&root).await;
         let enc = keys.ring().ensure_encryption_key(id).unwrap();
         let file = keys.state_key_file(id).unwrap().unwrap();
-        let key = file.state_key().unwrap();
+        let key = file.current().state_key().unwrap();
         let signing = keys.signing(id).unwrap();
         let public = EncryptionPublicKey::from(&enc);
         let api = crate::sealed::api::fake::FakeApi::new();
@@ -1678,15 +1879,17 @@ mod tests {
         let got = recover_state_key(&keys, &dir, &api, id).await.unwrap();
         assert_eq!(
             got,
-            Some(RecoveredStateKey {
-                key_gen: 0,
-                wrap_seq: 0
+            Some(RecoveredStateKeys {
+                current: 0,
+                recovered: vec![(0, 0)],
+                lost: Vec::new(),
             })
         );
         assert_eq!(
             keys.state_key_file(id)
                 .unwrap()
                 .unwrap()
+                .current()
                 .state_key()
                 .unwrap()
                 .expose(),

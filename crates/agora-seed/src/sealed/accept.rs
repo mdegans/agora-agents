@@ -54,6 +54,8 @@ pub struct Accepted {
     pub head: HeadRef,
     /// A lost `head.json` was rebuilt from Agora's verified chain.
     pub adopted: bool,
+    /// `state_key.json` was missing and was recovered from Agora.
+    pub recovered_key: Option<super::keys::RecoveredStateKeys>,
 }
 
 /// The note when a head rebuilt from the chain kept here (an agent that
@@ -122,6 +124,7 @@ pub async fn accept(
                 reason,
                 head,
                 adopted: false,
+                recovered_key: None,
             });
         }
         anyhow::bail!("agent {id} is not refused; nothing to accept");
@@ -140,9 +143,11 @@ pub async fn accept(
         .value;
     let reach = super::version::reach(&agent_dir, keys, id);
     // A lost state key: from Agora's wrap when it is there
-    if keys.signing(id).is_some() && keys.state_key_file(id)?.is_none() {
-        super::keys::recover_state_key(keys, &agent_dir, api, id).await?;
-    }
+    let recovered_key = if keys.signing(id).is_some() && keys.state_key_file(id)?.is_none() {
+        super::keys::recover_state_key(keys, &agent_dir, api, id).await?
+    } else {
+        None
+    };
     let k = keys
         .seal_keys(id)
         .context("no sealing keys for the agent")?;
@@ -306,6 +311,7 @@ pub async fn accept(
         reason,
         head,
         adopted: adopted.is_some(),
+        recovered_key,
     })
 }
 

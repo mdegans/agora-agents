@@ -301,13 +301,10 @@ async fn plaintext(
         .as_ref()
         .map(|b| b.sha256)
         .context("the entry has no blob")?;
-    anyhow::ensure!(
-        entry.key_gen == keys.key_gen,
-        "entry seq {} is sealed under state key generation {}, and this runner holds {}",
-        entry.seq,
-        entry.key_gen,
-        keys.key_gen
-    );
+    let state_key = keys
+        .state_keys
+        .get(entry.key_gen)
+        .with_context(|| format!("the version at seq {}", entry.seq))?;
     let sealed = blob(
         seals,
         api,
@@ -324,7 +321,7 @@ async fn plaintext(
             .unwrap_or_default();
         format!("the version at seq {} ({at})", entry.seq)
     })?;
-    let compressed = open_entry_blob(&keys.state_key, entry, &sealed)
+    let compressed = open_entry_blob(state_key, entry, &sealed)
         .with_context(|| format!("opening blob {sha} (entry seq {})", entry.seq))?;
     let seq = entry.seq;
     tokio::task::spawn_blocking(move || {

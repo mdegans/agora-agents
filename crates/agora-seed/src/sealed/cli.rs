@@ -607,6 +607,9 @@ pub async fn run(
             let done =
                 super::accept::accept(&state_dir, &keys, api.as_ref(), agent, note.as_deref())
                     .await?;
+            for line in done.recovered_key.iter().flat_map(|r| r.lines()) {
+                println!("{agent}: {line}");
+            }
             println!(
                 "{agent}: accepted ({}); head {} at seq {}{}",
                 done.reason.as_str(),
@@ -640,8 +643,8 @@ pub async fn run(
             if let Some(file) = &done.cut_save {
                 println!("{agent}: put back the save cut short in {file}");
             }
-            if done.recovered_key {
-                println!("{agent}: state_key.json was missing and was recovered from Agora");
+            for line in done.recovered_key.iter().flat_map(|r| r.lines()) {
+                println!("{agent}: {line}");
             }
             println!(
                 "{agent}: restored ({}) from its sealed version of {} (head {} at seq {}{}); a \
