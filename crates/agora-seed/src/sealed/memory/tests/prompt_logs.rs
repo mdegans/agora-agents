@@ -65,7 +65,7 @@ fn tagged(tag: &str) -> String {
 /// agent's with the name, and two no run log names, one with it.
 fn logs(fleet: &mut Fleet) -> Dirs {
     let dirs = dirs_of(fleet);
-    let mut run = String::from("not json, \"prompt_sha256\"\n");
+    let mut run = String::from("not json\n");
     for (tag, _) in TAGS {
         write_log(&dirs.prompts, &tagged(tag));
         match &tag[..3] {
@@ -441,6 +441,26 @@ async fn unknown_logs_stay_while_the_run_logs_are_not_all_read() {
         let told = told_logs(&fleet)[0];
         assert_eq!((told.nobodys, told.partly), (fate(0, 1, 0), !torn));
         assert!(shown(&fleet).contains("this command deletes none of them"));
+    }
+}
+
+/// A line cut before it names a log, or hardly has: it may have been any.
+#[tokio::test]
+async fn a_line_cut_before_the_name_keeps_the_unknown() {
+    let line = |of: &str| names(&tagged(of), another());
+    let full = line("lost1");
+    let name = full.find(&sha(&tagged("lost1"))).unwrap();
+    let key = full.find("prompt_sha256").unwrap();
+    for cut in [name + 7, name, key + 6, 3] {
+        let mut fleet = Fleet::new(true).await;
+        let dirs = logs(&mut fleet);
+        write_run(dirs.runs[0].join("seed-log.2.jsonl"), &full[..cut]);
+        fleet.hand.deletes = vec!["1 unknown prompt logs"];
+        fleet.erase(&["2", "3"], KEY).await.unwrap();
+        assert!(there(&dirs).contains(&"lost1"), "{cut}");
+        let said = shown(&fleet);
+        assert!(said.contains("a line of it is cut"), "{cut}: {said}");
+        assert!(told_logs(&fleet)[0].partly, "{cut}");
     }
 }
 

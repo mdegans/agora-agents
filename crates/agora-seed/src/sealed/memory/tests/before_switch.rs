@@ -223,9 +223,14 @@ async fn an_agent_kept_here_waits_for_the_switch_too() {
     ] {
         *f.agora.says_off.lock().unwrap() = off;
         *f.agora.denies.lock().unwrap() = denies;
-        let e = format!("{:#}", f.erase(&["2", "3"], KEY).await.unwrap_err());
-        assert!(e.contains(says), "{e}");
-        assert_eq!(f.files(), before, "{says}");
+        for e in [
+            f.erase(&["2", "3"], KEY).await.unwrap_err(),
+            f.restore("5").await.err().unwrap(),
+        ] {
+            let e = format!("{e:#}");
+            assert!(e.contains(says), "{e}");
+            assert_eq!(f.files(), before, "{says}");
+        }
     }
     *f.agora.denies.lock().unwrap() = false;
     f.agora.calls.lock().unwrap().clear();
@@ -236,4 +241,6 @@ async fn an_agent_kept_here_waits_for_the_switch_too() {
         "{calls:?}"
     );
     assert_eq!(calls.len(), 1, "{calls:?}");
+    f.restore("5").await.unwrap();
+    assert_eq!(f.agora.calls.lock().unwrap().len(), 2);
 }

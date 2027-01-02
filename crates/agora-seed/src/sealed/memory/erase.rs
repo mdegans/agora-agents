@@ -510,23 +510,9 @@ async fn begin(
     anyhow::ensure!(!words.are_in(reason.as_str()), WORDS_IN_REASON);
     anyhow::ensure!(agora.is_some() || signers.are_known(), KEYS_NEEDED);
     agent.settled(env).await?;
-    // Before anybody types or touches anything. Also for an agent whose saves
-    // stay here: erases are switched on for all or for none
-    if agora.is_none() {
-        hand.say(
-            "Asking Agora whether erases are switched on. That names the agent, whose history is \
-             kept only here; nothing of the history is sent.",
-        );
-    }
-    {
-        let takes = env.api.takes_acts(id, &agent.signing).await;
-        let takes = takes.map_err(|e| {
-            anyhow::anyhow!(
-                "Agora couldn't be asked whether it takes erases, so nothing is begun: {e}"
-            )
-        })?;
-        anyhow::ensure!(takes, OFF);
-    }
+    agent
+        .acts_are_on(env, agora.is_some(), "erases", OFF, hand)
+        .await?;
     {
         let lock = agent.seal.lock().await?;
         agent.saved(env, &lock).await?;

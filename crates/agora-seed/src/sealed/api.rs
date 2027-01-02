@@ -516,7 +516,7 @@ impl From<LocalOnly> for BlobError {
 /// | **read**: `chain`, `head`, `head_known`, `state_keys`, `rotations`, `blob`, `proofs` ([`Call::is_read`]) | the agent has ever uploaded ([`UploadGate::may_read`]: a marker naming it in either copy; stopped or in doubt, it can still be restored from, and read back, what is on Agora) |
 /// | **key maintenance**: `post_state_key`, a `rotate_key` naming a head ([`Call::is_key_maintenance`]) | the agent uploads or is stopped, its marker sound ([`UploadGate::may_maintain_keys`]): `rotate-keys` on a stopped agent keeps its chain on Agora verifiable and openable; no state or choice is sent. Never for a marker in doubt |
 /// | `anchor_data`, `register_encryption_key`, `signer_registered`, a `rotate_key` naming no head | always: the public governance log, and the agent's identity on Agora, which every agent has. None of them touches `/api/state` |
-/// | `takes_acts` | always: whether Agora takes erases at all, which an operator's `memory-erase` must know for every agent. The answer comes with the agent's head, so Agora learns that this agent's key asked; nothing of its state or history goes |
+/// | `takes_acts` | always: whether Agora takes erases at all, which an operator's `memory-erase` and `memory-restore` must know for every agent. The answer comes with the agent's head, so Agora learns that this agent's key asked; nothing of its state or history goes |
 ///
 /// **What is sent for an agent that doesn't upload** (stopped, or never
 /// uploaded: a read, key maintenance, an identity call) is logged, one
@@ -525,7 +525,8 @@ impl From<LocalOnly> for BlobError {
 /// [`Self::sent_while_not_uploading`]).
 ///
 /// An agent with no marker in either copy makes no sealed-state call at
-/// all, but for `takes_acts` when its operator erases: nothing of it is on
+/// all, but for `takes_acts` when its operator erases or brings
+/// a version back: nothing of it is on
 /// Agora to read.
 ///
 /// **Opting in.** The opt-in step posts the agent's state key record

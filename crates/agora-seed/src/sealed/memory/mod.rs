@@ -640,6 +640,35 @@ impl Agent {
         .await
     }
 
+    /// Refuse with `off` unless Agora says that it takes an operator's acts
+    /// (`what`) now, before anybody types or touches anything. For every
+    /// agent, also one whose saves stay here (not `uploads`): they are
+    /// switched on for all or for none.
+    async fn acts_are_on(
+        &self,
+        env: &Env<'_>,
+        uploads: bool,
+        what: &str,
+        off: &'static str,
+        hand: &dyn Hand,
+    ) -> anyhow::Result<()> {
+        if !uploads {
+            hand.say(&format!(
+                "Asking Agora whether {what} are switched on. That names the agent, whose history \
+                 is kept only here; nothing of the history is sent."
+            ));
+        }
+        let takes = env.api.takes_acts(self.id, &self.signing).await;
+        let takes = takes.map_err(|e| {
+            anyhow::anyhow!(
+                "Agora couldn't be asked whether it takes {what}, so nothing is begun and nothing \
+                 was changed: {e}"
+            )
+        })?;
+        anyhow::ensure!(takes, off);
+        Ok(())
+    }
+
     /// Agora, for an agent that uploads.
     fn erases<'a>(
         &'a self,

@@ -183,6 +183,7 @@ fn owners(runs: &[PathBuf], prompts: &Path, agent: AgentId, looked: &mut Looked)
                 continue;
             }
         };
+        let mut cut = false;
         for line in lines {
             let line = match line {
                 Ok(line) => line,
@@ -194,11 +195,15 @@ fn owners(runs: &[PathBuf], prompts: &Path, agent: AgentId, looked: &mut Looked)
             // Most lines name none
             let text = String::from_utf8_lossy(&line);
             if !text.contains(NAMES_ONE) {
+                cut |= is_cut(&text);
                 continue;
             }
             let Ok(Line { fields }) = serde_json::from_slice(&line) else {
                 // Cut: somebody's, and it doesn't say whose
-                out.torn.extend(torn(&text));
+                match torn(&text) {
+                    Some(begins) => _ = out.torn.insert(begins),
+                    None => cut = true,
+                }
                 continue;
             };
             let (Some(id), Some(sha)) = (fields.agent_id, fields.prompt_sha256) else {
@@ -209,6 +214,10 @@ fn owners(runs: &[PathBuf], prompts: &Path, agent: AgentId, looked: &mut Looked)
             }
             out.of.entry(sha).or_default().insert(id);
         }
+        if cut {
+            let why = "a line of it is cut, and may have said whose a log of a prompt is";
+            looked.unread.push((path, why.into()));
+        }
     }
     out.partly = looked.unread.len() > before;
     out
@@ -216,6 +225,13 @@ fn owners(runs: &[PathBuf], prompts: &Path, agent: AgentId, looked: &mut Looked)
 
 /// A line that names a log of a prompt has this.
 const NAMES_ONE: &str = "\"prompt_sha256\"";
+
+/// Whether `line`, which names no log as far as it goes, is the beginning of
+/// one that may have: cut, as when its runner was killed.
+fn is_cut(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with('{') && !line.ends_with('}')
+}
 
 /// How the name that a cut line gives begins, if it has enough of it.
 fn torn(line: &str) -> Option<String> {
