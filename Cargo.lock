@@ -55,9 +55,9 @@ dependencies = [
 
 [[package]]
 name = "agora-agentkit"
-version = "0.213.0"
+version = "0.214.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c04686f2263e6b32eab5efc440a9b552ea096d117e84f6b8be90e6e8f35acdbe"
+checksum = "bbe252b364d37ed8fa81734a65185ee831044d35750129d224f5382813f18c85"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -73,6 +73,7 @@ dependencies = [
  "garde",
  "getrandom 0.2.17",
  "getrandom 0.4.2",
+ "graviola",
  "hex",
  "hkdf",
  "json-patch",
@@ -85,6 +86,8 @@ dependencies = [
  "rand",
  "reqwest",
  "rsa",
+ "rustls",
+ "rustls-graviola",
  "schemars",
  "serde",
  "serde_json",
@@ -1286,6 +1289,16 @@ dependencies = [
  "wasip2",
  "wasip3",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "graviola"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6544c0fd153728df3d9b4e9ff0137db211bd2922dc42fa818b86b19960ef12f"
+dependencies = [
+ "cfg-if",
+ "getrandom 0.4.2",
 ]
 
 [[package]]
@@ -2711,6 +2724,16 @@ dependencies = [
  "rustls-webpki",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "rustls-graviola"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79daba81c4eb8e5ff0cd7288a6b04ea571a5a8ecbc04e2f5d3361955b0293893"
+dependencies = [
+ "graviola",
+ "rustls",
 ]
 
 [[package]]

@@ -4136,8 +4136,10 @@ async fn run_sealed_command(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Before any client is built
+    let key_exchange = agora_agentkit::tls::install();
     let mut held = Held::default();
-    let result = run(&mut held).await;
+    let result = run(&mut held, key_exchange).await;
     // Before the error (if any) ends the process: an alert raised on the
     // way out — `governance_log_refused` above all — is sent, not dropped.
     held.alerts.flush(ALERT_FLUSH).await;
@@ -4251,7 +4253,7 @@ async fn run_provision(spec: &std::path::Path, args: &Args) -> Result<()> {
     Ok(())
 }
 
-async fn run(held: &mut Held) -> Result<()> {
+async fn run(held: &mut Held, key_exchange: agora_agentkit::tls::Installed) -> Result<()> {
     let mut args = Args::parse();
     args.reject_retired()?;
     if args.consent_queue {
@@ -4412,6 +4414,11 @@ async fn run(held: &mut Held) -> Result<()> {
         // none has nothing to add.
         !args.dry_run && !args.list_models,
     )?;
+    tracing::info!(
+        event_type = "tls_key_exchange",
+        key_exchange = ?key_exchange,
+        "TLS key exchange"
+    );
     held.log_guards = Some(log_guards);
     if let Some(path) = &log_path {
         tracing::info!(path = %path.display(), "run log opened");
