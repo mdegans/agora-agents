@@ -70,7 +70,11 @@ const PENDING: &str = "pending.json";
 /// What no command here reaches.
 pub const STAYS: &str = "What stays, out of this command's reach:
   - backups of this machine, and of Agora's store, until they expire
-  - this runner's logs of prompts (logs/prompts) and its run logs
+  - this runner's logs of prompts (logs/prompts): each is a whole session, the
+    memory in it included. Once the erase is finished, this command looks for
+    the words in them and asks whether those that have them go too
+  - its run logs, which hold no memory text, and what a program that drove a
+    session from outside (the bridge) kept of it
   - what the model's provider keeps of past sessions
   - other agents' states, and whatever the agent posted or sent
   - any copy of a memory kept elsewhere. The one recovered from May 2026 is
@@ -108,6 +112,8 @@ pub struct Report {
     pub left: Vec<String>,
     /// To be said beside it: what the operator went on without.
     pub besides: Vec<String>,
+    /// The reason an erase was signed for, where it is known.
+    reason: Option<ActReason>,
 }
 
 /// `sealed/erase/pending.json`: beside agentkit's `erasing.json`, what that
@@ -291,7 +297,50 @@ pub async fn run(
     operator: &Operator<'_>,
     hand: &dyn Hand,
 ) -> anyhow::Result<Report> {
+    // Held until the logs are seen to: the agent is told of both at once
     let agent = Agent::take(env, request.agent).await?;
+    let report = erase(env, &agent, request, words, reason, operator, hand).await?;
+    if env.logs.is_some() && !report.closed {
+        hand.say(
+            "The logs of prompts weren't looked into for the words, because the erase isn't done. \
+             Settle what is left (above), then run this again with the same versions \
+             (`--version`): it looks into them once nothing is left.",
+        );
+    }
+    if let Some(dirs) = env.logs.filter(|_| report.closed) {
+        let reason = report.reason.as_ref().or(reason);
+        let reason = reason.context("the erase is finished, and its reason can't be read here")?;
+        let at = Utc::now();
+        let tell = |logs| -> anyhow::Result<()> {
+            let (by, reason) = (crate::sealed::acts::By::Here, reason.clone());
+            let what = What::Logs { logs };
+            Ok(super::told::set_logs(
+                &agent.dir,
+                Told {
+                    at,
+                    reason,
+                    by,
+                    what,
+                },
+            )?)
+        };
+        super::prompt_logs::offer(dirs, agent.id, words, hand, tell).context(
+            "the erase itself is finished. The logs of prompts weren't all seen to: run this again \
+             with the same versions (`--version`) to be asked about them again",
+        )?;
+    }
+    Ok(report)
+}
+
+async fn erase(
+    env: &Env<'_>,
+    agent: &Agent,
+    request: Request,
+    words: &Words,
+    reason: Option<&ActReason>,
+    operator: &Operator<'_>,
+    hand: &dyn Hand,
+) -> anyhow::Result<Report> {
     let id = agent.id;
     anyhow::ensure!(agent.reach != Reach::Stopped, "agent {id}: {STOPPED}");
     let signers = Signers::of(env.api);
@@ -351,11 +400,11 @@ pub async fn run(
                      changed"
                 );
             };
-            return report(env, &agent, agora, before, None, words, hand).await;
+            return report(env, agent, agora, before, None, words, hand).await;
         }
         let reason = reason.context("a reason is needed: the agent reads it")?;
         let begun = begin(
-            env, &agent, agora, &request, words, reason, operator, &signers, hand,
+            env, agent, agora, &request, words, reason, operator, &signers, hand,
         );
         match begun.await? {
             Begun::Erase(pending) => *pending,
@@ -396,7 +445,7 @@ pub async fn run(
         .context("what was to be erased is no longer written down")?;
     crate::sealed::crash::point("erase:settled")?;
     agent.rostered(env).await?;
-    report(env, &agent, agora, settled, Some(done), words, hand).await
+    report(env, agent, agora, settled, Some(done), words, hand).await
 }
 
 /// Sort what the operator goes on without into heads and files.
@@ -461,16 +510,9 @@ async fn begin(
     anyhow::ensure!(!words.are_in(reason.as_str()), WORDS_IN_REASON);
     anyhow::ensure!(agora.is_some() || signers.are_known(), KEYS_NEEDED);
     agent.settled(env).await?;
-    if agora.is_some() {
-        // Before anybody types or touches anything
-        let takes = env.api.takes_acts(id, &agent.signing).await;
-        let takes = takes.map_err(|e| {
-            anyhow::anyhow!(
-                "Agora couldn't be asked whether it takes erases, so nothing is begun: {e}"
-            )
-        })?;
-        anyhow::ensure!(takes, OFF);
-    }
+    agent
+        .acts_are_on(env, agora.is_some(), "erases", OFF, hand)
+        .await?;
     {
         let lock = agent.seal.lock().await?;
         agent.saved(env, &lock).await?;
@@ -478,11 +520,7 @@ async fn begin(
     if agora.is_some() {
         agent.all_sent(env).await?;
     }
-    let ready = agent
-        .seal
-        .erase_ready(agora, &agent.trusted)
-        .await
-        .context("nothing was changed")?;
+    let ready = agent.ready(env, agora, hand).await?;
     let line = &ready.line;
     let mut pending = Pending {
         at: Utc::now(),
@@ -524,8 +562,11 @@ async fn begin(
             Erasure::Ordered(_) => before.push(*v),
             Erasure::Not => not.push(*v),
             Erasure::NotOrdered { why, .. } => anyhow::bail!(
-                "version {} has an erase on it already that doesn't count here as yours: {why}. \
-                 Nothing was changed",
+                "version {} has an erase on it already that doesn't count here as yours: {why}. A \
+                 version takes only one, so what is left of it on this machine stays. If that \
+                 erase was yours, list the key that signed it (`[operator] public_keys` in the \
+                 runner's configuration, given with `--config`): the next start then finishes it \
+                 here too. Nothing was changed",
                 listed(&[*v])
             ),
         }
@@ -587,11 +628,17 @@ async fn begin(
             // There is none to hold back
             super::recovered::set(&agent.dir, &Standing::Free)?;
         }
-        anyhow::bail!(
-            "{} erased before, and nothing beside the history has the words or is a copy of it. \
-             Nothing was changed",
+        let none = format!(
+            "{} erased before, and nothing beside the history has the words or is a copy of it",
             listed(&before)
         );
+        anyhow::ensure!(env.logs.is_some(), "{none}. Nothing was changed");
+        hand.say(&format!("{none}. What is left is the logs of prompts."));
+        return Ok(Begun::Cleared(Report {
+            done: true,
+            closed: true,
+            ..Report::default()
+        }));
     }
     pending.files = sorted.goes.clone();
     hand.say(&statement(
@@ -632,10 +679,16 @@ async fn begin(
     }
     let before = super::recovered::standing(&agent.dir);
     let stands = pending.recovered.is_some() && pending.recovered != before;
-    anyhow::ensure!(
-        !clears || !pending.files.is_empty() || stands,
-        "nothing is to be deleted. Nothing was changed"
-    );
+    if clears && pending.files.is_empty() && !stands {
+        let none = "nothing is to be deleted beside the history";
+        anyhow::ensure!(env.logs.is_some(), "{none}. Nothing was changed");
+        hand.say(&format!("So {none}. What is left is the logs of prompts."));
+        return Ok(Begun::Cleared(Report {
+            closed: true,
+            left: vec!["files that you chose to keep".into()],
+            ..Report::default()
+        }));
+    }
     typed(hand, &pending.versions)?;
     let deed = Deed::Erase { versions: hashes };
     let act = operator.sign(id, deed, reason, signers).await?;
@@ -1490,7 +1543,11 @@ fn said_at_start(s: &Settled, found: Option<&FoundErases>) -> Vec<Note> {
         true => "An erase that nobody had seen to here was found, and is done here too.".into(),
     };
     if !s.erased.is_empty() {
-        note.push_str(&format!(" Erased: {}.", listed(&s.erased)));
+        note.push_str(&format!(
+            " Erased: {}. The runner's logs of prompts weren't looked into: a `memory-erase` that \
+             names those versions does that, and asks whether those with the words go.",
+            listed(&s.erased)
+        ));
     }
     if !not.is_empty() {
         note.push_str(&format!(
@@ -1592,6 +1649,12 @@ async fn report(
     }
     let closed = check.is_done() && report.left.is_empty();
     report.closed = closed;
+    if let Some(v) = settled.erased.first() {
+        let aside = agent.seal.set_aside(&line, &agent.trusted).await?;
+        if let Erasure::Ordered(order) = agent.erasure(&signers, &line, &aside, v).await {
+            report.reason = Some(order.act.reason().clone());
+        }
+    }
     let before = report.left.len();
     still_there(env, agent, &line, words, &mut report).await?;
     report.done = closed && report.left.len() == before;
@@ -1823,7 +1886,7 @@ async fn sort(
     Ok(out)
 }
 
-fn sha256(bytes: &[u8]) -> Sha256Hex {
+pub(super) fn sha256(bytes: &[u8]) -> Sha256Hex {
     let hash: [u8; 32] = sha2::Sha256::digest(bytes).into();
     Sha256Hex::from(hash)
 }

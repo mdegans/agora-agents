@@ -516,6 +516,7 @@ impl From<LocalOnly> for BlobError {
 /// | **read**: `chain`, `head`, `head_known`, `state_keys`, `rotations`, `blob`, `proofs` ([`Call::is_read`]) | the agent has ever uploaded ([`UploadGate::may_read`]: a marker naming it in either copy; stopped or in doubt, it can still be restored from, and read back, what is on Agora) |
 /// | **key maintenance**: `post_state_key`, a `rotate_key` naming a head ([`Call::is_key_maintenance`]) | the agent uploads or is stopped, its marker sound ([`UploadGate::may_maintain_keys`]): `rotate-keys` on a stopped agent keeps its chain on Agora verifiable and openable; no state or choice is sent. Never for a marker in doubt |
 /// | `anchor_data`, `register_encryption_key`, `signer_registered`, a `rotate_key` naming no head | always: the public governance log, and the agent's identity on Agora, which every agent has. None of them touches `/api/state` |
+/// | `takes_acts` | always: whether Agora takes erases at all, which an operator's `memory-erase` and `memory-restore` must know for every agent. The answer comes with the agent's head, so Agora learns that this agent's key asked; nothing of its state or history goes |
 ///
 /// **What is sent for an agent that doesn't upload** (stopped, or never
 /// uploaded: a read, key maintenance, an identity call) is logged, one
@@ -524,7 +525,9 @@ impl From<LocalOnly> for BlobError {
 /// [`Self::sent_while_not_uploading`]).
 ///
 /// An agent with no marker in either copy makes no sealed-state call at
-/// all: nothing of it is on Agora to read.
+/// all, but for `takes_acts` when its operator erases or brings
+/// a version back: nothing of it is on
+/// Agora to read.
 ///
 /// **Opting in.** The opt-in step posts the agent's state key record
 /// before the agent is marked uploading, so no entry ever reaches Agora
@@ -908,9 +911,9 @@ where
     }
 
     async fn takes_acts(&self, id: AgentId, key: &SigningKey) -> Result<bool, String> {
-        self.check(id, Call::Head)?;
+        // For every agent: see the table above
         self.sending(id, "takes_acts", false, || {
-            "a signed read of the agent's head on Agora".into()
+            "a signed read of whether Agora takes erases, which names the agent".into()
         });
         self.inner.takes_acts(id, key).await
     }
@@ -1223,7 +1226,15 @@ pub mod fake {
             if !record.verify(&key.verifying_key()) {
                 return Err("record not signed by the agent".into());
             }
-            self.keys.lock().unwrap().push(record.clone());
+            // As the real one: the same record again changes nothing, and
+            // another in its place is refused
+            let mut keys = self.keys.lock().unwrap();
+            let at = |r: &StateKeyRecord| (r.agent_id, r.key_gen, r.wrap_seq);
+            match keys.iter().find(|r| at(r) == at(record)) {
+                Some(r) if r == record => {}
+                Some(_) => return Err(format!("{CONFLICT}another wrap is stored already")),
+                None => keys.push(record.clone()),
+            }
             Ok(())
         }
 
@@ -1456,6 +1467,22 @@ mod tests {
         );
         switch.0.store(true, Ordering::SeqCst);
         assert!(guard.check(id, Call::Erase).is_ok());
+    }
+
+    /// Whether Agora takes erases at all is asked for every agent, and said;
+    /// nothing else is asked for one that never uploaded.
+    #[tokio::test]
+    async fn whether_erases_are_on_is_asked_for_an_agent_kept_here() {
+        let (id, key) = (AgentId::new(), agora_agentkit::crypto::generate_keypair().0);
+        let switch = Switch::default();
+        let guard = UploadGuard::new(FakeApi::new(), &switch).recording();
+        let asked = guard.takes_acts(id, &key).await;
+        assert!(asked.is_err_and(|e| !is_local_only(&e)), "it reached Agora");
+        let sent = guard.sent_while_not_uploading(id);
+        assert_eq!(sent.len(), 1);
+        assert!(!sent[0].write && sent[0].what.contains("whether Agora takes erases"));
+        assert!(guard.head(id, &key).await.is_err_and(|e| is_local_only(&e)));
+        assert!(guard.erases(id, &key).is_err());
     }
 
     /// Every per-agent call, made once: what each returned (`Err` with

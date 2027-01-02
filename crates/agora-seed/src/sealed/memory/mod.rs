@@ -17,6 +17,7 @@ pub mod cli;
 pub mod erase;
 pub mod look;
 pub mod plain;
+pub mod prompt_logs;
 pub mod recovered;
 pub mod told;
 pub mod words;
@@ -29,6 +30,7 @@ use std::str::FromStr;
 
 use agora_agent_lib::act_to_sign::ActToSign;
 use agora_agentkit::crypto::SigningKey;
+use agora_agentkit::enums::StateEntryKind;
 use agora_agentkit::govlog::Sha256Hex;
 use agora_agentkit::ids::{AgentId, OperatorId};
 use agora_agentkit::operator_security::challenge::BindingSalt;
@@ -132,6 +134,10 @@ fn unfinished(e: EraseError, command: &str) -> anyhow::Error {
     ))
 }
 
+/// Said once an erase made elsewhere was settled here by a command.
+const SEEN_TO: &str = "An erase made elsewhere was found in its history, and is seen to here now. \
+     Where it says below that nothing was changed, that is apart from this.";
+
 /// The state would be lost if another took its place.
 const NOT_SAVED: &str = "the agent's state now is in no version of its history: it was written \
      unsealed. Let the runner load the agent first, whose next session saves it, and then run this \
@@ -146,6 +152,8 @@ pub struct Env<'a> {
     /// Where the memories recovered from May 2026 are, if the configuration
     /// given says so ([`recovered`]).
     pub recovered: Option<&'a crate::consent::memory_restore::RestoreOffer>,
+    /// Where the runner's logs are, for what an erase asks of them.
+    pub logs: Option<&'a prompt_logs::Dirs>,
 }
 
 /// Something the operator has to know, said once.
@@ -442,8 +450,7 @@ impl Agent {
         super::session::no_session(env.state_dir, id, true)?;
         let session = super::session::agent_lock(env.state_dir, id)?;
         super::session::no_session(env.state_dir, id, true)?;
-        begin_work(&dir)?;
-        Ok(Self {
+        let this = Self {
             keys: env
                 .keys
                 .seal_keys(id)
@@ -461,7 +468,10 @@ impl Agent {
             dir,
             seal,
             _session: session,
-        })
+        };
+        // Last: from here on its end takes the file away
+        begin_work(&this.dir)?;
+        Ok(this)
     }
 
     fn here<'a>(&'a self, env: &Env<'a>) -> Here<'a> {
@@ -630,6 +640,35 @@ impl Agent {
         .await
     }
 
+    /// Refuse with `off` unless Agora says that it takes an operator's acts
+    /// (`what`) now, before anybody types or touches anything. For every
+    /// agent, also one whose saves stay here (not `uploads`): they are
+    /// switched on for all or for none.
+    async fn acts_are_on(
+        &self,
+        env: &Env<'_>,
+        uploads: bool,
+        what: &str,
+        off: &'static str,
+        hand: &dyn Hand,
+    ) -> anyhow::Result<()> {
+        if !uploads {
+            hand.say(&format!(
+                "Asking Agora whether {what} are switched on. That names the agent, whose history \
+                 is kept only here; nothing of the history is sent."
+            ));
+        }
+        let takes = env.api.takes_acts(self.id, &self.signing).await;
+        let takes = takes.map_err(|e| {
+            anyhow::anyhow!(
+                "Agora couldn't be asked whether it takes {what}, so nothing is begun and nothing \
+                 was changed: {e}"
+            )
+        })?;
+        anyhow::ensure!(takes, off);
+        Ok(())
+    }
+
     /// Agora, for an agent that uploads.
     fn erases<'a>(
         &'a self,
@@ -678,6 +717,81 @@ impl Agent {
                  first. Nothing was changed",
             )?;
         self.rostered(env).await
+    }
+
+    /// `AgentSeal::erase_ready`, and first what a start does where the line
+    /// has an erase nobody saw to here (another machine's, after a rebase):
+    /// its content is fetched, or nothing could be worked out from the line.
+    async fn ready(
+        &self,
+        env: &Env<'_>,
+        agora: Option<&dyn EraseApi>,
+        hand: &dyn Hand,
+    ) -> anyhow::Result<agora_agentkit::state::storage::EraseReady> {
+        let ready = async || {
+            let ready = self.seal.erase_ready(agora, &self.trusted).await;
+            ready.context("nothing was changed")
+        };
+        let now = ready().await?;
+        if !erase::has_unsettled(&self.seal, &now.line) {
+            return Ok(now);
+        }
+        let mut notes = Vec::new();
+        let (dir, keys) = (env.state_dir, env.keys);
+        let done = erase::at_start(dir, keys, env.api, self.id, true, true, &mut notes).await;
+        // It took the sign of this command for a killed one's
+        begin_work(&self.dir)?;
+        let settled = matches!(done, erase::AtStart::Settled(_));
+        match done {
+            erase::AtStart::Settled(more) | erase::AtStart::HeldUp { notes: more, .. } => {
+                notes.extend(more)
+            }
+            erase::AtStart::Nothing | erase::AtStart::Busy => {}
+            erase::AtStart::Dropped(why)
+            | erase::AtStart::NotOrdered(why)
+            | erase::AtStart::Unfinished(why) => {
+                self.tell(&notes, hand)?;
+                anyhow::bail!(
+                    "its history has an erase made elsewhere, which has to be finished here \
+                     first, and wasn't: {why}"
+                );
+            }
+        }
+        self.tell(&notes, hand)?;
+        let now = ready().await?;
+        let signers = super::acts::Signers::of(env.api);
+        let missing = super::check::missing(&self.seal, &now.line, keys, &signers).await;
+        if !missing.is_empty() {
+            let files: Vec<String> = now
+                .line
+                .iter()
+                .filter(|e| missing.iter().any(|m| m.entry_hash == e.entry_hash()))
+                .filter_map(|e| {
+                    let what = match e.entry.kind {
+                        StateEntryKind::Deleted => "the reason of an erase",
+                        StateEntryKind::Reencoded => "a version stored again for an erase",
+                        _ => "a version",
+                    };
+                    let blob = e.entry.blob.as_ref()?.sha256.to_hex();
+                    Some(format!("  {blob}: {what}, entry {}", e.entry.seq))
+                })
+                .collect();
+            anyhow::bail!(
+                "its history has an erase made elsewhere, and {} of the sealed files that it needs \
+                 aren't on this machine, and Agora didn't give them now:\n{}\nIf Agora can't be \
+                 reached, or has a fault, try again later. If it has lost them, that won't help: \
+                 put them back, under these names, into {} from a backup of the agent's directory \
+                 on the machine where the erase was made, or of Agora's store. Then run this \
+                 again. Nothing was begun",
+                missing.len(),
+                files.join("\n"),
+                self.seal.dir().join("blobs").display()
+            );
+        }
+        if settled {
+            hand.say(SEEN_TO);
+        }
+        Ok(now)
     }
 
     /// Send what waits; refuse if any of it still does.

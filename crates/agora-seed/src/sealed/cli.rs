@@ -227,10 +227,16 @@ pub enum Command {
     /// can't be erased: the agent rewrites its memory first (`memory-ask`), or
     /// you go back to an earlier version (`memory-restore`).
     ///
-    /// Shows what goes, what stays (backups, logs of prompts, the model's
-    /// provider, other agents) and has you type it. Cut short, run it again:
-    /// it goes on with the same signature. Says "Done" only when nothing it
-    /// can look into has the words.
+    /// Shows what goes, what stays (backups, the model's provider, other
+    /// agents) and has you type it. Cut short, run it again: it goes on with
+    /// the same signature. Says "Done" only when nothing it can look into has
+    /// the words. Then it looks into this runner's logs of prompts, which hold
+    /// whole sessions, and asks whether those with the words go too: give the
+    /// runner's `--log-dir` if it has another.
+    ///
+    /// An agent that looks at what it took out puts it back: `memory diff`,
+    /// `show` and `search` print the old text into that session, whose version
+    /// then has the words too. Ask it not to until the erase is done.
     ///
     /// May run beside a runner: it holds this one agent, which has no session
     /// until the command ends, and is refused while the agent has one. Name
@@ -295,6 +301,8 @@ pub struct Given {
     pub operator_keys: Option<super::acts::OperatorKeys>,
     /// `[memory_restore]`, on or off.
     pub recovered: Option<crate::consent::memory_restore::RestoreOffer>,
+    /// Where the runner's logs are.
+    pub logs: Option<super::memory::prompt_logs::Dirs>,
 }
 
 impl Command {
@@ -315,6 +323,7 @@ pub async fn run(
     let Given {
         operator_keys,
         recovered,
+        logs,
     } = given;
     // Before anything of an agent's is opened: it needs none of it
     let command = match command {
@@ -398,6 +407,7 @@ pub async fn run(
                 api: api.as_ref(),
                 outbox: &outbox,
                 recovered: recovered.as_ref(),
+                logs: logs.as_ref(),
             };
             match command {
                 Command::MemoryFind(args) => super::memory::cli::find(&env, args).await?,
@@ -597,6 +607,9 @@ pub async fn run(
             let done =
                 super::accept::accept(&state_dir, &keys, api.as_ref(), agent, note.as_deref())
                     .await?;
+            for line in done.recovered_key.iter().flat_map(|r| r.lines()) {
+                println!("{agent}: {line}");
+            }
             println!(
                 "{agent}: accepted ({}); head {} at seq {}{}",
                 done.reason.as_str(),
@@ -630,8 +643,8 @@ pub async fn run(
             if let Some(file) = &done.cut_save {
                 println!("{agent}: put back the save cut short in {file}");
             }
-            if done.recovered_key {
-                println!("{agent}: state_key.json was missing and was recovered from Agora");
+            for line in done.recovered_key.iter().flat_map(|r| r.lines()) {
+                println!("{agent}: {line}");
             }
             println!(
                 "{agent}: restored ({}) from its sealed version of {} (head {} at seq {}{}); a \

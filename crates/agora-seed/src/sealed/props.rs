@@ -53,6 +53,8 @@ pub struct History {
     pub mode: Mode,
     /// Upload the rebased entry too.
     pub upload_rebased: bool,
+    /// The agent got a new generation of its state key after its first saves.
+    pub new_generation: bool,
 }
 
 pub fn history() -> impl Strategy<Value = History> {
@@ -62,14 +64,18 @@ pub fn history() -> impl Strategy<Value = History> {
         any::<bool>(),
         prop_oneof![Just(Mode::Plain), Just(Mode::Rebase), Just(Mode::Restore)],
         any::<bool>(),
+        any::<bool>(),
     )
-        .prop_map(|(saves, upload, rotate, mode, upload_rebased)| History {
-            saves,
-            upload,
-            rotate,
-            mode,
-            upload_rebased,
-        })
+        .prop_map(
+            |(saves, upload, rotate, mode, upload_rebased, new_generation)| History {
+                saves,
+                upload,
+                rotate,
+                mode,
+                upload_rebased,
+                new_generation,
+            },
+        )
 }
 
 /// A built history: the agent, its keys, and the fake Agora's chain.
@@ -215,6 +221,13 @@ pub async fn build(h: &History) -> Built {
     };
     let mut n = 1;
     for _ in 0..h.saves {
+        n += 1;
+        save(&b.root, id, version(n)).await;
+    }
+    if h.new_generation {
+        b.keys.ring().ensure_encryption_key(id).unwrap();
+        let made = super::state_keys::add_generation(&b.state_dir(), &b.keys, &b.api, id).await;
+        assert_eq!(made.unwrap(), 1);
         n += 1;
         save(&b.root, id, version(n)).await;
     }

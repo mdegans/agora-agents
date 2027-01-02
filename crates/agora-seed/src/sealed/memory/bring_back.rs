@@ -397,6 +397,10 @@ pub async fn run(
     Ok(restored)
 }
 
+/// Agora doesn't take them yet.
+const OFF: &str = "Agora doesn't take versions brought back yet (its operator has \
+     `AGORA_STATE_ERASURES` off), so nothing was written here either. Try again once it does";
+
 /// Everything up to the first change: send, look, say, have it typed and
 /// signed; then seal it. `Some`: it is the newest already, and nothing was
 /// done.
@@ -414,20 +418,9 @@ async fn begin(
     let id = agent.id;
     anyhow::ensure!(agora.is_some() || signers.are_known(), KEYS_NEEDED);
     agent.settled(env).await?;
-    if agora.is_some() {
-        let takes = env.api.takes_acts(id, &agent.signing).await.map_err(|e| {
-            anyhow::anyhow!(
-                "Agora couldn't be asked whether it takes versions brought back, so nothing was \
-                 changed: {e}"
-            )
-        })?;
-        anyhow::ensure!(
-            takes,
-            "Agora doesn't take versions brought back yet (its operator has \
-             `AGORA_STATE_ERASURES` off), so nothing was written here either. Try again once it \
-             does"
-        );
-    }
+    agent
+        .acts_are_on(env, agora.is_some(), "versions brought back", OFF, hand)
+        .await?;
     {
         let lock = agent.seal.lock().await?;
         agent.saved(env, &lock).await?;
@@ -435,11 +428,7 @@ async fn begin(
     if agora.is_some() {
         agent.all_sent(env).await?;
     }
-    let ready = agent
-        .seal
-        .erase_ready(agora, &agent.trusted)
-        .await
-        .context("nothing was changed")?;
+    let ready = agent.ready(env, agora, hand).await?;
     let line = &ready.line;
     let versions = Versions::of(line);
     let all: Vec<HeadRef> = versions

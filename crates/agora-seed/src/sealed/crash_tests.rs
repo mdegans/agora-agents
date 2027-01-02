@@ -70,6 +70,7 @@ fn plain() -> History {
         rotate: false,
         mode: Mode::Plain,
         upload_rebased: false,
+        new_generation: false,
     }
 }
 

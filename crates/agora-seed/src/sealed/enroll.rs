@@ -180,6 +180,14 @@ pub async fn origin(
     })
 }
 
+/// Whether the chain holds the pre-loss copy already.
+pub async fn has_prior(seal: &AgentSeal) -> anyhow::Result<bool> {
+    let mut items = seal.sent().await?;
+    items.extend(seal.outbox().await?);
+    let mut kinds = items.iter().map(|i| i.entry.entry.kind);
+    Ok(kinds.any(|k| k == StateEntryKind::ArchivedPrior))
+}
+
 /// What a genesis records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Genesis {
@@ -1319,12 +1327,7 @@ impl Enroller {
         else {
             return Ok(None);
         };
-        let mut items = seal.sent().await?;
-        items.extend(seal.outbox().await?);
-        if items
-            .iter()
-            .any(|i| i.entry.entry.kind == StateEntryKind::ArchivedPrior)
-        {
+        if has_prior(&seal).await? {
             return Ok(None);
         }
         let head = seal.head().await?.context("no sealed head")?;
@@ -1831,81 +1834,81 @@ impl Enroller {
             )));
         }
 
-        // The state key record, wrapped to the agent's X25519 key, signed
-        // by its current key, at the cached wrap_seq
+        // The state key records, wrapped to the agent's X25519 key, signed
+        // by its current key, at the cached wrap_seq: one for every
+        // generation its history is sealed with
         let encryption = self
             .keys
             .ring()
             .ensure_encryption_key(id)
             .context("the agent's encryption key")?;
-        let state_file = self
+        let mut state_file = self
             .keys
             .state_key_file(id)
             .context("the state key cache")?
             .context("chained, but no state key is cached")?;
         let vk = signing.verifying_key();
-        // One rule with `rotate-keys` (`keys::wrap_usable`): at state_key.json's
-        // wrap or past it
-        let valid = |r: &agora_agentkit::state::StateKeyRecord| {
-            super::keys::wrap_usable(r, id, &state_file, state_file.wrap_seq, &encryption, &vk)
-        };
         let held = guard
             .state_keys(id, &signing)
             .await
             .map_err(anyhow::Error::msg)
             .context("reading the server's state keys")?;
-        // An earlier attempt's record on Agora; one wrapped to a retired key,
-        // or signed by one, doesn't count: Agora takes only the current key's
-        let posted = held.iter().find(|r| valid(r)).cloned();
-        let record = match posted {
-            Some(r) => r,
-            None => {
-                // A rotation's own record, or an earlier attempt's, if it is
-                // still valid; else wrapped afresh past what Agora holds
-                let record = match super::keys::kept_wrap(
-                    &self.keys,
-                    id,
-                    &state_file,
-                    state_file.wrap_seq,
-                    &encryption,
-                    &vk,
-                )
-                .context("reading state_key.wrap.json")?
-                {
-                    Some(r) => r,
-                    None => super::keys::new_wrap(
-                        &self.keys,
-                        id,
-                        &state_file,
-                        state_file.wrap_seq,
-                        &encryption,
-                        &signing,
-                        &held,
-                    )?,
-                };
-                guard
-                    .post_state_key(id, &signing, &record)
-                    .await
-                    .map_err(anyhow::Error::msg)
-                    .context("posting the state key record")?;
-                record
+        // All on Agora before this run
+        let mut posted = true;
+        // Not for a staged one: nothing is sealed with it, and its number
+        // isn't sure yet
+        for key_gen in state_file.in_use() {
+            let state_key = state_file
+                .get(key_gen)
+                .context("a state key generation vanished")?;
+            let named = state_key.wrap_seq;
+            // An earlier attempt's record on Agora, by one rule with
+            // `rotate-keys` (`keys::wrap_usable`): at state_key.json's wrap or
+            // past it. One wrapped to a retired key, or signed by one, doesn't
+            // count: Agora takes only the current key's
+            let on_agora = held
+                .iter()
+                .find(|r| super::keys::wrap_usable(r, id, state_key, named, &encryption, &vk));
+            let record = match on_agora {
+                Some(r) => r.clone(),
+                None => {
+                    // A rotation's own record, or an earlier attempt's, if it
+                    // is still valid; else wrapped afresh past what Agora holds
+                    let kept =
+                        super::keys::kept_wrap(&self.keys, id, state_key, named, &encryption, &vk)
+                            .context("reading the wrap kept here")?;
+                    let record = match kept {
+                        Some(r) => r,
+                        None => super::keys::new_wrap(
+                            &self.keys,
+                            id,
+                            state_key,
+                            named,
+                            &encryption,
+                            &signing,
+                            &held,
+                        )?,
+                    };
+                    guard
+                        .post_state_key(id, &signing, &record)
+                        .await
+                        .map_err(anyhow::Error::msg)
+                        .context("posting the state key record")?;
+                    record
+                }
+            };
+            // state_key.json names the wrap on Agora
+            if record.wrap_seq != named {
+                state_file = self
+                    .keys
+                    .update_state_key(id, |file| {
+                        file.name_wrap(key_gen, record.wrap_seq);
+                        Ok(())
+                    })
+                    .context("naming the posted wrap in state_key.json")?;
             }
-        };
-        // state_key.json names the wrap on Agora
-        if record.wrap_seq != state_file.wrap_seq {
-            self.keys
-                .write_state_key(
-                    id,
-                    &super::keys::StateKeyFile::new(
-                        &state_file.state_key().context("the state key cache")?,
-                        state_file.key_gen,
-                        record.wrap_seq,
-                    ),
-                )
-                .context("naming the posted wrap in state_key.json")?;
+            posted &= held.contains(&record);
         }
-        // Already on Agora before this run
-        let posted = held.contains(&record);
         super::crash::point("opt_in:posted")?;
         // The agent's notice before the marker: a cut between them is
         // finished by a rerun, which writes it again
@@ -3423,6 +3426,7 @@ pub(crate) mod tests {
             keys.state_key_file(id)
                 .unwrap()
                 .unwrap()
+                .current()
                 .state_key()
                 .unwrap()
                 .expose()
@@ -3445,9 +3449,9 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         assert!(rotated.wrap_kept_local);
-        let kept = keys.wrap_record(id).unwrap().unwrap();
+        let kept = keys.wrap_record(id, 0).unwrap().unwrap();
         assert_eq!(
-            keys.state_key_file(id).unwrap().unwrap().wrap_seq,
+            keys.state_key_file(id).unwrap().unwrap().current().wrap_seq,
             kept.wrap_seq
         );
         let calls = api.calls.lock().unwrap().clone();
@@ -3465,7 +3469,7 @@ pub(crate) mod tests {
             vec![kept.clone()],
             "the kept bytes"
         );
-        assert_eq!(keys.wrap_record(id).unwrap().unwrap(), kept);
+        assert_eq!(keys.wrap_record(id, 0).unwrap().unwrap(), kept);
     }
 
     /// Nothing opts an agent in against its answer: not with no answer,
@@ -4231,13 +4235,14 @@ pub(crate) mod tests {
             } else {
                 agora_agentkit::crypto::generate_keypair().0
             };
-            let record = file
+            let held = file.current();
+            let record = held
                 .state_key()
                 .unwrap()
                 .wrap(
                     id,
-                    file.key_gen,
-                    file.wrap_seq,
+                    held.key_gen,
+                    held.wrap_seq,
                     &agora_agentkit::envelope::EncryptionPublicKey::from(&encryption),
                     &signer,
                 )

@@ -17,7 +17,10 @@ pub fn message(typed: &str) -> String {
          history stays as it is.\n\nNothing has been erased yet. Before that I would like to know:\n\
          - Do you agree?\n\
          - Or would you rather take it out of your memory first, in your own words? Your next \
-         versions are then without it, and only the older ones would be erased.\n\
+         versions are then without it, and only the older ones would be erased. Until they are, \
+         please don't open them or compare with them (the `memory` tool's `show`, `diff` and \
+         `search`): that prints the text into the session you are in, and its version would hold \
+         it again.\n\
          - Or do you object? Then please say why.\n\n\
          You can answer with a message to me (the `send_message` tool, to `operator`).",
         typed.trim()

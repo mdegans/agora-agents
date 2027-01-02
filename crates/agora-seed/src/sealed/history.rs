@@ -1574,6 +1574,7 @@ mod tests {
             rotate: false,
             mode: Mode::Plain,
             upload_rebased: false,
+            new_generation: false,
         })
         .await;
         // As a runner before agentkit 0.158 left sealed/
@@ -1669,6 +1670,7 @@ mod tests {
             rotate: false,
             mode: Mode::Rebase,
             upload_rebased: false,
+            new_generation: false,
         })
         .await;
         let displaced: Vec<OutboxItem> = std::fs::read_dir(b.dir.join("sealed/outbox"))
@@ -1717,6 +1719,7 @@ mod tests {
             rotate: false,
             mode: Mode::Rebase,
             upload_rebased: false,
+            new_generation: false,
         })
         .await;
         let path = std::fs::read_dir(b.dir.join("sealed/outbox"))
@@ -1771,6 +1774,7 @@ mod tests {
                 rotate: false,
                 mode: Mode::Plain,
                 upload_rebased: false,
+                new_generation: false,
             })
             .await;
             let old = b.seal().head().await.unwrap().unwrap().head;
@@ -1858,6 +1862,7 @@ mod tests {
                 rotate: false,
                 mode: Mode::Restore,
                 upload_rebased: false,
+                new_generation: false,
             })
             .await,
         )
@@ -1873,6 +1878,7 @@ mod tests {
             rotate: false,
             mode: Mode::Plain,
             upload_rebased: false,
+            new_generation: false,
         }
     }
 
@@ -2107,6 +2113,7 @@ mod tests {
             rotate: true,
             mode: Mode::Rebase,
             upload_rebased: false,
+            new_generation: false,
         })
         .await;
         assert!(b.rotated);
@@ -2139,6 +2146,7 @@ mod tests {
             rotate: false,
             mode: Mode::Rebase,
             upload_rebased: false,
+            new_generation: false,
         })
         .await;
         let path = std::fs::read_dir(b.dir.join("sealed/outbox"))
@@ -2295,6 +2303,7 @@ mod tests {
             rotate: false,
             mode: Mode::Rebase,
             upload_rebased: false,
+            new_generation: false,
         })
         .await;
         let mut cache = HistoryCache::default();

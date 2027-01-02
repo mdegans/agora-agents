@@ -51,7 +51,7 @@ use agora_agentkit::reactor::seed::memory::short_head;
 
 /// What checked it, as the verdict line names it. Pinned to the agentkit
 /// in `Cargo.lock` by `the_verifier_is_the_locked_agentkit`.
-pub const VERIFIER: &str = "git:agora-agentkit:v0.212.0:src/state/verify.rs";
+pub const VERIFIER: &str = "git:agora-agentkit:v0.213.0:src/state/verify.rs";
 
 /// Why uploads are held this run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +63,10 @@ pub enum Hold {
     /// that runs through it): the agent runs, uploads held. No refusal
     /// without evidence.
     Unchecked,
+    /// The state keys can't be read here ([`super::KeyStore::seal_keys`]), so
+    /// nothing the agent saves can be sealed: known before its session, where
+    /// [`Self::SealFailed`] is found after one.
+    KeysUnread,
 }
 
 /// Agora's entries beside ours, ours winning: one Agora holds that is
@@ -401,6 +405,40 @@ pub const FROM_AGORA: &str = "from_agora.json";
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct FromAgora {
     pub entries: Vec<SignedStateEntry>,
+}
+
+/// Whether Agora holds a version of the agent's that isn't recorded here. In
+/// doubt (it can't be asked, or the records here can't be read), yes, and why
+/// is logged. Never of an agent whose saves stay here.
+pub async fn agora_has_more(
+    agent_dir: &Path,
+    id: AgentId,
+    keys: &KeyStore,
+    api: &dyn SealedApi,
+) -> bool {
+    if !super::version::reach(agent_dir, keys, id).on_agora() {
+        return false;
+    }
+    let doubt = |why: &str| {
+        tracing::warn!(
+            event_type = "sealed_state_agora_unasked",
+            agent_id = %id,
+            error = why,
+            "whether Agora has saves of the agent that aren't here couldn't be told"
+        );
+        true
+    };
+    let Some(key) = keys.signing(id) else {
+        return doubt("no signing key");
+    };
+    match api.head(id, &key).await {
+        Ok(None) => false,
+        Ok(Some(head)) => match known_entries(&AgentSeal::new(agent_dir, id)).await {
+            Ok(known) => !known.iter().any(|e| e.entry_hash() == head),
+            Err(e) => doubt(&e),
+        },
+        Err(e) => doubt(&e),
+    }
 }
 
 /// [`local_entries`], and those another machine wrote that agentkit kept here
@@ -1392,6 +1430,44 @@ pub const UNCHECKED_LINE: &str = "Your sealed history couldn't be checked at the
 
 pub const SEAL_FAILED_LINE: &str = "Your last save was written on your operator's machine but could not be sealed, so your sealed history does not include it yet. This session starts from that save; new versions stay on that machine, not backed up, until your operator has looked.";
 
+/// Shown at every start that finds the agent's state keys unreadable, also to
+/// one that doesn't upload.
+pub const KEYS_UNREAD_LINE: &str = "Your runner can't read the keys that your sealed history is \
+     sealed with, on your operator's machine. This session runs on your state as it is, and what \
+     you save is written on that machine; but it can't be sealed, so your sealed history won't \
+     include it until your operator has looked. The versions sealed before stay as they are.";
+
+/// Log, once in this process, that a killed writer of the agent's state keys
+/// left files behind: by name, for they hold keys.
+fn say_leftovers(keys: &KeyStore, id: AgentId) {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<AgentId>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let names = keys.state_key_leftovers(id);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !names.is_empty() && said.insert(id) {
+        tracing::warn!(
+            event_type = "sealed_state_key_leftovers",
+            agent_id = %id,
+            files = names.len(),
+            names = ?names,
+            "a writer of the agent's state keys that was killed left files in its secrets \
+             directory; they stay"
+        );
+    }
+}
+
+/// Whether the keys an enrolled agent's saves are sealed with can't be read.
+/// By the one function that reads them for a save, so an agent whose saves
+/// will be sealed is never held for it; and only if it says so twice, for a
+/// read that failed once.
+async fn keys_unread(keys: &KeyStore, id: AgentId) -> bool {
+    if keys.seal_keys(id).is_some() {
+        return false;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    keys.seal_keys(id).is_none()
+}
+
 impl Hold {
     /// The line(s) the start check seats for this hold.
     fn lines(self) -> &'static [&'static str] {
@@ -1400,6 +1476,7 @@ impl Hold {
             Self::HeadMissing => &[HEAD_MISSING_LINE],
             Self::Fork => &[FORK_LINE],
             Self::Unchecked => &[UNCHECKED_LINE],
+            Self::KeysUnread => &[KEYS_UNREAD_LINE],
         }
     }
 }
@@ -2110,6 +2187,32 @@ async fn check_chain(
             });
     let drop_lines: Vec<String> = drops.iter().map(|d| d.1.clone()).collect();
     let drops: Vec<(&'static str, u32)> = drops.iter().map(|d| (d.0, d.2)).collect();
+    say_leftovers(keys, id);
+    if keys_unread(keys, id).await {
+        tracing::error!(
+            event_type = "sealed_state_keys_unread",
+            agent_id = %id,
+            look_at = keys.leftovers_to_look_at(id),
+            "the agent's state keys can't be read, so nothing it saves can be sealed"
+        );
+        // Of the save before too, if that is why this state is in no version
+        if seal_failed.is_some() {
+            seat.push(LOCAL_SEAL_FAILED_LINE.to_string());
+        }
+        seat.push(KEYS_UNREAD_LINE.to_string());
+        seat.extend(found.unopenable.map(|u| u.line(checked)));
+        seat.extend(drop_lines);
+        return Outcome::Run {
+            seat,
+            notice,
+            hold: Some(Hold::KeysUnread),
+            drops,
+            drops_before_chain,
+            drop_id,
+            told: Vec::new(),
+            judged: None,
+        };
+    }
     if upload != Upload::Now {
         let hold = if seal_failed.is_some() {
             seat.push(LOCAL_SEAL_FAILED_LINE.to_string());
@@ -2205,6 +2308,22 @@ async fn check_chain(
     };
     let (status, server_said) = match chain {
         Ok(chain) => {
+            // A key that another machine of the agent's made, or one that a
+            // recovery couldn't open before
+            if let Ok(Some(trusted)) = keys.trusted(id)
+                && let Err(e) = super::accept::hold_generations_of(
+                    keys, agent_dir, server, id, &chain, &trusted,
+                )
+                .await
+            {
+                tracing::error!(
+                    event_type = "sealed_state_keys_not_added",
+                    agent_id = %id,
+                    error = %format!("{e:#}"),
+                    "Agora's line is sealed with a state key that isn't held here, and it \
+                     couldn't be recovered now"
+                );
+            }
             // Agora's copy of an entry held here must be ours
             if let Err(hash) = merge_server(&entries, &chain) {
                 return disagreement(id, hash, &entries, keys);
@@ -2495,24 +2614,35 @@ async fn unfinished(
 }
 
 /// [`Unfinished::to_fetch`]. Asked only of a line with a mark on it.
-async fn to_fetch(
+pub async fn to_fetch(
     seal: &AgentSeal,
     line: &[SignedStateEntry],
     keys: &KeyStore,
     signers: &super::acts::Signers,
 ) -> usize {
+    missing(seal, line, keys, signers).await.len()
+}
+
+/// The entries of `line` whose content an erase needs, and that isn't on this
+/// machine.
+pub async fn missing(
+    seal: &AgentSeal,
+    line: &[SignedStateEntry],
+    keys: &KeyStore,
+    signers: &super::acts::Signers,
+) -> Vec<HeadRef> {
     let id = seal.agent_id();
     if !line.iter().any(|e| super::acts::is_mark(e.entry.kind)) {
-        return 0;
+        return Vec::new();
     }
     let (Some(k), Ok(Some(trusted))) = (keys.seal_keys(id), keys.trusted(id)) else {
-        return 0;
+        return Vec::new();
     };
     match seal
         .check_erase(&k, line, &trusted, signers.operator(), &[], &[])
         .await
     {
-        Ok(check) => check.to_fetch.len(),
+        Ok(check) => check.to_fetch,
         Err(e) => {
             tracing::warn!(
                 event_type = "sealed_state_erase_unchecked",
@@ -2520,7 +2650,7 @@ async fn to_fetch(
                 error = %e,
                 "whether everything an erase needs is on this machine couldn't be told"
             );
-            0
+            Vec::new()
         }
     }
 }
@@ -3463,6 +3593,13 @@ fn hold_kind(hold: Hold) -> (AlertKind, &'static str) {
             AlertKind::SealedStateUnreadable,
             "the sealed chain could not be checked (Agora unreachable); the agent runs, uploads held",
         ),
+        Hold::KeysUnread => (
+            AlertKind::SealedStateUnreadable,
+            "its state keys can't be read (secrets/<id>/state_key.json; the run log says why), so \
+             nothing it saves is sealed; uploads held. Put the file back from a backup, or use the \
+             runner that wrote it. Where a killed writer left keys that can be read, the run log's \
+             sealed_state_keys_unread event names the file (`look_at`)",
+        ),
     }
 }
 
@@ -3615,6 +3752,12 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
             To::Never,
             Hold::SealFailed,
             LOCAL_SEAL_FAILED_LINE,
+        ),
+        (
+            "KEYS_UNREAD_LINE",
+            To::Any,
+            Hold::KeysUnread,
+            KEYS_UNREAD_LINE,
         ),
     ] {
         out.push(Text::new(name, to, text));
@@ -3803,6 +3946,7 @@ pub(crate) mod tests {
             rotate: false,
             mode: Mode::Plain,
             upload_rebased: false,
+            new_generation: false,
         })
         .await;
         // One more save, with a longer memory
@@ -5547,6 +5691,7 @@ pub(crate) mod tests {
             (Hold::Unchecked, UNCHECKED_LINE),
             (Hold::SealFailed, SEAL_FAILED_LINE),
             (Hold::SealFailed, LOCAL_SEAL_FAILED_LINE),
+            (Hold::KeysUnread, KEYS_UNREAD_LINE),
         ] {
             assert!(!line.contains("operator has been told"), "{line}");
             for sent in [true, false] {

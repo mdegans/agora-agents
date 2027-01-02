@@ -87,7 +87,7 @@ pub struct Restored {
     /// file it came from.
     pub cut_save: Option<String>,
     /// `state_key.json` was missing and was recovered from Agora.
-    pub recovered_key: bool,
+    pub recovered_key: Option<super::keys::RecoveredStateKeys>,
 }
 
 /// What `sealed-restore` may do beyond the last sealed version.
@@ -333,7 +333,7 @@ async fn restore_cut_save(
         rebuilt_head: false,
         stopped: super::stop::is_stopped(&agent_dir),
         cut_save: Some(cut.path.display().to_string()),
-        recovered_key: false,
+        recovered_key: None,
     })
 }
 
@@ -786,16 +786,10 @@ pub async fn restore_with(
     let lock = super::session::take(state_dir, id, true).await?;
     // The state key, recovered from Agora's wrap when it is there: under
     // the lock, after the guards
-    let recovered_key = if keys.state_key_file(id)?.is_none() {
-        super::keys::recover_state_key(keys, &agent_dir, api, id)
-            .await?
-            .is_some()
-    } else {
-        false
-    };
+    let mut recovered_key = super::keys::recover_state_key(keys, &agent_dir, api, id).await?;
     // The keys live in the secrets tree, apart from the state: without
     // them nothing sealed can be opened or verified
-    let (Some(k), Some(trusted)) = (keys.seal_keys(id), keys.trusted(id).ok().flatten()) else {
+    let (Some(mut k), Some(trusted)) = (keys.seal_keys(id), keys.trusted(id).ok().flatten()) else {
         return Err(no_keys());
     };
     let reason = if refused {
@@ -867,6 +861,12 @@ pub async fn restore_with(
              restore from"
         );
         no_rollback(&seal, &agent_dir, id, &chain).await?;
+        let more =
+            super::accept::hold_generations_of(keys, &agent_dir, api, id, &chain, &trusted).await?;
+        if more.is_some() {
+            recovered_key = more;
+            k = keys.seal_keys(id).ok_or_else(no_keys)?;
+        }
         if std::fs::exists(&state_path)? && !discard_local {
             local_is_agoras(&seal, api, &k, id, &state_dir.to_path_buf(), &chain).await?;
         }
@@ -1000,7 +1000,7 @@ pub async fn restore_with(
         refused,
         found,
         stopped,
-        recovered_key,
+        recovered_key = recovered_key.is_some(),
         rebuilt_head = !had_head,
         head = %head.entry_hash,
         seq = head.seq,
@@ -1028,7 +1028,7 @@ fn on_roster(state_dir: &Path, id: AgentId) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::alerts::Alerter;
     use crate::sealed::api::fake::FakeApi;
@@ -1157,7 +1157,7 @@ mod tests {
     }
 
     /// Every entry and blob the agent holds, on a fake Agora.
-    async fn on_agora(api: &FakeApi, dir: &Path, id: AgentId) {
+    pub(crate) async fn on_agora(api: &FakeApi, dir: &Path, id: AgentId) {
         let seal = AgentSeal::new(dir, id);
         *api.chain.lock().unwrap() = Ok(check::local_entries(&seal).await.unwrap());
         for item in seal.outbox().await.unwrap() {

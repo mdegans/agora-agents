@@ -132,7 +132,7 @@ impl Fleet {
         }
     }
 
-    fn no_name(&self) {
+    pub(super) fn no_name(&self) {
         for (path, bytes) in self.files() {
             assert!(!holds(&bytes), "{}", path.display());
         }
@@ -143,7 +143,7 @@ impl Fleet {
 
 /// The steps of an erase, in order, with whether Agora can have taken
 /// anything by then.
-const CUTS: &[&str] = &[
+pub(super) const CUTS: &[&str] = &[
     "erase:pending",
     "erase:prepared",
     "erase:files",
@@ -180,7 +180,10 @@ async fn an_erase_takes_every_copy_and_nothing_else() {
             assert!(shown.contains(says), "{says}: {shown}");
         }
         if !uploads {
-            assert!(f.agora.calls.lock().unwrap().is_empty(), "asked nothing");
+            // Only whether erases are on at all
+            let calls = f.agora.calls.lock().unwrap().clone();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert!(calls[0].ends_with("/api/state/head"), "{calls:?}");
         }
         // The agent's next start: intact, and told once
         let (seat, found) = f.starts(6, false).await;

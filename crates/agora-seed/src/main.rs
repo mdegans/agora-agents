@@ -2596,20 +2596,40 @@ fn server_fault_alert(faults: &[&Fault], alerts: &alerts::Alerter) {
 /// the copy appended once ([`sealed::enroll::Enroller::append_prior`]).
 async fn prior_step(
     enroller: &sealed::enroll::Enroller,
+    (keys, api): (&sealed::KeyStore, &dyn sealed::api::SealedApi),
     id: AgentId,
     name: &agora_agentkit::reactor::seed::ShortString<64>,
     hash: &agora_agentkit::govlog::Sha256Hex,
 ) -> Option<sealed::enroll::PriorDone> {
     let dir = enroller.state_dir.join(id.to_string());
-    let head = agora_agentkit::state::storage::AgentSeal::new(&dir, id)
-        .head()
-        .await;
+    let seal = agora_agentkit::state::storage::AgentSeal::new(&dir, id);
+    let head = seal.head().await;
     let done = match head {
         Ok(Some(h)) if h.plaintext_sha256.as_ref() != Some(hash) => enroller.finish_prior(id).await,
         _ => Ok(None),
     };
     let done = match done {
         Ok(None) => match sealed::enroll::origin(enroller.restore.as_ref(), name, id, &dir).await {
+            // Added at an earlier start, as for most: nobody is asked
+            Ok(o)
+                if o.prior.is_some() && sealed::enroll::has_prior(&seal).await.unwrap_or(false) =>
+            {
+                Ok(None)
+            }
+            // Another machine may have erased what the copy holds: only once
+            // this one has what Agora has does `origin` know
+            Ok(o)
+                if o.prior.is_some()
+                    && sealed::check::agora_has_more(&dir, id, keys, api).await =>
+            {
+                tracing::info!(
+                    event_type = "sealed_prior_at_start_waits",
+                    agent_id = %id,
+                    "Agora has saves of the agent that aren't here, or can't be asked; its \
+                     pre-loss copy waits for a later start"
+                );
+                Ok(None)
+            }
             Ok(o) if o.prior.is_some() => enroller
                 .append_prior(id)
                 .await
@@ -2968,7 +2988,8 @@ async fn sealed_start_check(
             if refused.contains(id) || scan.refused.contains(id) {
                 continue;
             }
-            if let Some(done) = prior_step(enroller, *id, &state.soul.name, hash).await {
+            if let Some(done) = prior_step(enroller, (keys, api), *id, &state.soul.name, hash).await
+            {
                 run.carried.insert(*id, done);
             }
         }
@@ -3565,6 +3586,11 @@ async fn check_agent(
                     .await
                     .ok();
                 let mut alert = sealed::check::hold_alert(hold, id, &name, held.as_ref());
+                if hold == sealed::check::Hold::KeysUnread
+                    && let Some(look) = ctx.keys.leftovers_to_look_at(id)
+                {
+                    alert = alert.detail("look at", look);
+                }
                 if let Some(why) = &not_ordered {
                     alert = alert.detail(
                         "erase",
@@ -4089,6 +4115,11 @@ async fn run_sealed_command(
         Some(c) if looks => Some(c.resolve_all().context("[memory_restore]")?),
         _ => None,
     };
+    let logs = sealed::memory::prompt_logs::Dirs::new(
+        &data_dir,
+        args.log_dir.clone(),
+        config.as_ref().and_then(|c| c.seed.prompt_log_dir.clone()),
+    );
     sealed::cli::run(
         command,
         &data_dir,
@@ -4097,6 +4128,7 @@ async fn run_sealed_command(
         sealed::cli::Given {
             operator_keys,
             recovered,
+            logs: Some(logs),
         },
     )
     .await

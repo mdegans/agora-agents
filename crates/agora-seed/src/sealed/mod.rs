@@ -76,6 +76,7 @@ pub mod notice;
 pub(crate) mod props;
 pub mod receipts;
 pub mod records;
+pub mod recover_keys;
 pub mod restore;
 #[cfg(test)]
 mod review_tests;
@@ -83,6 +84,7 @@ pub mod roster;
 pub mod rotate;
 pub mod session;
 pub mod sizes;
+pub mod state_keys;
 pub mod stop;
 pub mod text;
 pub mod unchainable;

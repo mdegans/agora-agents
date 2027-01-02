@@ -29,8 +29,11 @@ use crate::sealed::props::save;
 use crate::sealed::sizes::Sizes;
 use crate::sealed::{KeyStore, SealedEnrolment, TestDir, crash};
 
+mod before_switch;
 mod eighth;
 mod erasing;
+mod generations;
+mod prompt_logs;
 mod seventh;
 
 /// What must go, in every form a leak could have.
@@ -346,6 +349,8 @@ struct Typist {
     deletes: Vec<&'static str>,
     /// Those it has shown to the agent all the same.
     shows: Vec<&'static str>,
+    /// Where whoever types it stops the program instead.
+    stops: Option<&'static str>,
     shown: Mutex<String>,
 }
 
@@ -355,6 +360,7 @@ impl Typist {
             does,
             deletes: Vec::new(),
             shows: Vec::new(),
+            stops: None,
             shown: Mutex::default(),
         }
     }
@@ -366,6 +372,7 @@ impl Hand for Typist {
     }
     fn types(&self, phrase: &str) -> anyhow::Result<bool> {
         Ok(match phrase.strip_prefix("delete ") {
+            Some(file) if self.stops == Some(file) => anyhow::bail!("stopped"),
             Some(file) => self.deletes.contains(&file),
             None => match phrase.strip_prefix("show ") {
                 Some(file) => self.shows.contains(&file),
@@ -385,6 +392,7 @@ struct Fleet {
     outbox: AgoraOutbox<SealedEnrolment>,
     hand: Typist,
     recovered: Option<crate::consent::memory_restore::RestoreOffer>,
+    logs: Option<super::prompt_logs::Dirs>,
 }
 
 impl Fleet {
@@ -425,6 +433,7 @@ impl Fleet {
             outbox: AgoraOutbox::new(client, root.join("state"), enrolment),
             hand: Typist::new(true),
             recovered: None,
+            logs: None,
             root,
             id,
             keys,
@@ -444,6 +453,7 @@ impl Fleet {
             api: &self.api,
             outbox: &self.outbox,
             recovered: self.recovered.as_ref(),
+            logs: self.logs.as_ref(),
         }
     }
 

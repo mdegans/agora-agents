@@ -170,6 +170,7 @@ async fn a_stopped_agents_pruned_versions_are_fetched_and_a_never_uploaded_one_a
             rotate: false,
             mode: Mode::Plain,
             upload_rebased: false,
+            new_generation: false,
         })
         .await;
         if uploaded {

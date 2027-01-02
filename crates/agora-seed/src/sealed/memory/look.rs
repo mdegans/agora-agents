@@ -286,14 +286,23 @@ pub(super) async fn everywhere(
     words: &Words,
 ) -> anyhow::Result<Looked> {
     let mut lines = Vec::new();
-    let recovered = super::recovered::look(
-        env.recovered,
-        &agent.state(env).await?,
-        agent.id,
-        words,
-        |line| lines.push(Zeroizing::new(line.to_string())),
-    );
+    // Whose the copy is stands in `state.json`. Damaged, the rest is looked
+    // into all the same
+    let (recovered, unknown) = match agent.state(env).await {
+        Ok(state) => {
+            let each = |line: &str| lines.push(Zeroizing::new(line.to_string()));
+            let copy = super::recovered::look(env.recovered, &state, agent.id, words, each);
+            (copy, false)
+        }
+        Err(_) => (Copy::NotConfigured, env.recovered.is_some()),
+    };
     let mut out = Looked::with(recovered, lines);
+    if unknown {
+        out.unread.push((
+            "the agent's memory of 3 May 2026, recovered since".into(),
+            "state.json, which says whose it is, can't be read".into(),
+        ));
+    }
     let seal = &agent.seal;
     let mut opener = crate::sealed::version::Opener::new(vec![seal], env.api, &agent.keys)
         .fetching(agent.reach.on_agora());
@@ -463,7 +472,7 @@ fn file(dir: &Path, relative: PathBuf, words: &Words, out: &mut Looked) {
             .any(|n| name.starts_with(n));
     let place = Place::File(relative, kind);
     let whole = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
-    if kind == Kind::State && whole.is_none() {
+    if matches!(kind, Kind::State | Kind::Current) && whole.is_none() {
         out.unread.push((
             place.to_string(),
             "it isn't whole, so only what can be read of it was looked into".into(),
