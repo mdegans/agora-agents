@@ -408,18 +408,6 @@ pub async fn rotate_keys(
     let old_signing = current.signing()?;
     let old_encryption = current.encryption()?;
 
-    // The state keys, which have to be wrapped again once Agora has the new
-    // encryption key. One that can't be read stops this before anything is
-    // written or sent: after it the agent would be left between its keys
-    if let Some(file) = keys
-        .state_key_file(id)
-        .context("reading the agent's state keys. Nothing was written or sent")?
-    {
-        file.keyring().with_context(|| {
-            format!("agent {id}'s state_key.json can't be used. Nothing was written or sent")
-        })?;
-    }
-
     // The new keys: an earlier attempt's, or made now, in memory until the
     // pre-flight passes
     let (next, resumed) = match keys.next_secrets(id)? {
@@ -452,6 +440,19 @@ pub async fn rotate_keys(
     };
 
     // 0. Pre-flight: nothing written, nothing sent
+    // The state keys have to be wrapped again once Agora has the new
+    // encryption key, this attempt's or an earlier one's: keys that can't be
+    // read then would leave the agent between its keys. A rotation of the
+    // signing key alone doesn't touch them
+    if done.encryption
+        && let Some(file) = keys
+            .state_key_file(id)
+            .context("reading the agent's state keys. Nothing was written or sent")?
+    {
+        file.keyring().with_context(|| {
+            format!("agent {id}'s state_key.json can't be used. Nothing was written or sent")
+        })?;
+    }
     let plan = preflight(
         &agent_dir,
         keys,
@@ -693,7 +694,7 @@ pub async fn status(
         (Some(secret), Some(file)) => {
             let to = super::keys::x25519_public_hex(&secret);
             let mut each = Vec::new();
-            for held in file.all() {
+            for held in file.all().into_iter().filter(|k| !k.is_staged()) {
                 each.push(match keys.wrap_record(id, held.key_gen)? {
                     Some(r) if r.wrapped_to_pub != to => NOT_MADE,
                     Some(r) if r.wrap_seq == held.wrap_seq => "kept, and named by state_key.json",

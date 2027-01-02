@@ -834,6 +834,162 @@ async fn a_rotation_reads_the_state_keys_first() {
     }
 }
 
+/// A signing key can be rotated without the state keys, which it never uses;
+/// not where an earlier attempt's new encryption key waits.
+#[tokio::test]
+async fn a_rotation_of_the_signing_key_alone_needs_no_state_keys() {
+    for uploads in [true, false] {
+        let a = Agent::new(uploads).await;
+        a.save(2).await;
+        if uploads {
+            a.upload().await;
+        }
+        let good = std::fs::read(a.path()).unwrap();
+        // Begun with both, and cut after the new keys were written down
+        *a.api.fail.lock().unwrap() = Some("register_encryption_key");
+        a.rotate(true, true).await.unwrap_err();
+        *a.api.fail.lock().unwrap() = None;
+        std::fs::write(a.path(), b"{ cut").unwrap();
+        a.api.calls.lock().unwrap().clear();
+        let e = format!("{:#}", a.rotate(true, false).await.unwrap_err());
+        assert!(e.contains("Nothing was written or sent"), "{e}");
+        assert!(a.api.calls.lock().unwrap().is_empty());
+        std::fs::write(a.path(), &good).unwrap();
+        a.rotate(true, false).await.unwrap();
+
+        let was = a.keys.signing(a.id).unwrap().to_bytes();
+        let good = std::fs::read(a.path()).unwrap();
+        std::fs::write(a.path(), b"{ cut").unwrap();
+        a.rotate(true, false).await.unwrap();
+        assert_ne!(a.keys.signing(a.id).unwrap().to_bytes(), was);
+        assert_eq!(std::fs::read(a.path()).unwrap(), b"{ cut");
+        std::fs::write(a.path(), &good).unwrap();
+        a.starts_intact().await;
+    }
+}
+
+/// Two machines began a key with the same number. Whichever comes second finds
+/// that out, and goes on with its own under another: one number never has two
+/// keys.
+#[tokio::test]
+async fn a_staged_key_gives_up_a_number_another_machine_took() {
+    // The other machine only posted its wrap, or also saved with its key; and
+    // this one goes on with its own, or only starts
+    for (saved, adds) in [(false, true), (true, true), (true, false)] {
+        let a = Agent::new(true).await;
+        a.save(2).await;
+        let first = std::fs::read(a.path()).unwrap();
+        crash::at("generation:held");
+        a.add().await.unwrap_err();
+        let here = std::fs::read(a.path()).unwrap();
+        let mine = *a.file().get(1).unwrap().state_key().unwrap().expose();
+        // The other one, from before that
+        std::fs::write(a.path(), &first).unwrap();
+        std::fs::remove_file(a.keys.agent_dir(a.id).join(wrap_file(1))).ok();
+        if saved {
+            a.add().await.unwrap();
+            a.save(3).await;
+        } else {
+            crash::at("wrap:posted");
+            a.add().await.unwrap_err();
+        }
+        a.upload().await;
+        let theirs = *a.file().get(1).unwrap().state_key().unwrap().expose();
+        assert_ne!(mine, theirs);
+        // Back here
+        std::fs::write(a.path(), &here).unwrap();
+        std::fs::remove_file(a.keys.agent_dir(a.id).join(wrap_file(1))).ok();
+        // Staged, it opens nothing and isn't taken for the other one
+        assert_eq!(
+            a.keys.seal_keys(a.id).unwrap().state_keys.generations(),
+            [0]
+        );
+        if adds {
+            assert_eq!(a.add().await.unwrap(), 2, "{saved}");
+        } else {
+            a.starts_intact().await;
+        }
+        let file = a.file();
+        let key_of = |g: u32| file.get(g).map(|k| *k.state_key().unwrap().expose());
+        assert_eq!(key_of(2), Some(mine), "nothing is lost");
+        assert_eq!(key_of(1), saved.then_some(theirs));
+        assert_eq!(file.current().key_gen, if adds { 2 } else { 1 });
+        // On Agora too, no number has two keys
+        let secret = a.keys.encryption(a.id).unwrap();
+        let mut of: std::collections::BTreeMap<u32, [u8; 32]> = Default::default();
+        for r in a.api.keys.lock().unwrap().iter() {
+            let key = *StateKey::unwrap(r, &secret).unwrap().expose();
+            assert_eq!(*of.entry(r.key_gen).or_insert(key), key, "{}", r.key_gen);
+        }
+        assert!(a.opened().await.iter().all(Result::is_ok));
+    }
+}
+
+/// A staged key whose wrap went up keeps its number, through a rotation of the
+/// encryption key as well.
+#[tokio::test]
+async fn a_staged_key_whose_wrap_is_its_own_keeps_its_number() {
+    for rotated in [false, true] {
+        let a = Agent::new(true).await;
+        crash::at("wrap:posted");
+        a.add().await.unwrap_err();
+        let mine = *a.file().get(1).unwrap().state_key().unwrap().expose();
+        if rotated {
+            a.upload().await;
+            a.rotate(false, true).await.unwrap();
+        }
+        assert_eq!(a.add().await.unwrap(), 1);
+        let file = a.file();
+        let now = file.current().state_key().unwrap();
+        assert_eq!(*now.expose(), mine);
+    }
+}
+
+/// `past_keys.json` is gone: the rotations name the retired signing keys, and
+/// where that isn't enough the refusal names both files. Where Agora can't be
+/// read, it says that trying again is all there is to do.
+#[tokio::test]
+async fn a_recovery_says_what_to_put_back() {
+    for (encryption, rotations) in [(false, true), (true, true), (false, false)] {
+        let a = Agent::new(true).await;
+        a.save(2).await;
+        a.upload().await;
+        a.rotate(true, encryption).await.unwrap();
+        if encryption {
+            // Only the wrap to the retired key is there
+            a.api.keys.lock().unwrap().truncate(1);
+        }
+        let was = held(&a.file());
+        a.lose_the_state_keys();
+        let dir = a.keys.agent_dir(a.id);
+        std::fs::remove_file(dir.join("past_keys.json")).unwrap();
+        if !rotations {
+            std::fs::remove_file(dir.join("rotations.json")).unwrap();
+        }
+        let got = a.recover().await;
+        if !encryption && rotations {
+            got.unwrap().unwrap();
+            assert_eq!(held(&a.file()), was);
+            continue;
+        }
+        let e = format!("{:#}", got.unwrap_err());
+        assert!(
+            e.contains("past_keys.json (it is missing)") && e.contains("rotations.json"),
+            "{e}"
+        );
+        assert!(e.contains("from a backup"), "{e}");
+    }
+    let a = Agent::new(true).await;
+    a.upload().await;
+    a.lose_the_state_keys();
+    std::fs::rename(&a.dir, a.root.join("lost")).unwrap();
+    *a.api.fail.lock().unwrap() = Some("chain");
+    let e = format!("{:#}", a.recover().await.unwrap_err());
+    assert!(e.contains("Once Agora answers, run this again"), "{e}");
+    *a.api.fail.lock().unwrap() = None;
+    a.recover().await.unwrap().unwrap();
+}
+
 /// An agent whose keys can't be read is told so before its session, and no
 /// other is.
 #[tokio::test]
@@ -869,54 +1025,50 @@ async fn keys_that_cannot_be_read_hold_the_agent_at_that_start() {
     }
 }
 
-/// Only what a killed writer left of these files goes, and only once no writer
-/// can be at it.
-#[test]
-fn what_a_killed_writer_left_is_swept() {
-    let root = TestDir::new("state-keys-tmp");
-    let keys = KeyStore::new(root.path());
-    let id = AgentId::new();
-    let file = StateKeyFile::new(&key(1), 0, 0);
-    keys.write_state_key(id, &file).unwrap();
-    let dir = keys.agent_dir(id);
-    let uuid = uuid::Uuid::new_v4();
-    let ours = [format!("state_key.{uuid}.tmp"), "state_key.json.tmp".into()];
-    let others = [
-        "state_key.json".to_string(),
-        "state_key.wrap.json.tmp".into(),
-        format!("memory_id_key.{uuid}.tmp"),
-        "state_key.notes.tmp".into(),
-        format!("state_key.forgotten.{uuid}.tmp"),
-    ];
-    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    let put = |name: &str, aged: bool| {
-        let path = dir.join(name);
-        if name != "state_key.json" {
-            std::fs::write(&path, "k").unwrap();
+/// What a killed writer left is never deleted: it can be the last copy of the
+/// keys. Where the file can't be read, the operator is told which to look at.
+#[tokio::test]
+async fn what_a_killed_writer_left_stays_and_is_named() {
+    for damaged in [true, false] {
+        let a = Agent::new(false).await;
+        let dir = a.keys.agent_dir(a.id);
+        let good = std::fs::read(a.path()).unwrap();
+        let named = format!("state_key.{}.tmp", uuid::Uuid::new_v4());
+        let others = ["state_key.json.tmp", "state_key.notes.tmp"];
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(360_000);
+        for (name, bytes) in [
+            (&named[..], &good[..]),
+            (others[0], b"{ cut"),
+            (others[1], &good),
+        ] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            let file = std::fs::File::options().append(true).open(dir.join(name));
+            file.unwrap().set_modified(old).unwrap();
         }
-        if aged {
-            let f = std::fs::File::options().append(true).open(path).unwrap();
-            f.set_modified(old).unwrap();
+        let mut all = vec![named.clone(), others[0].to_string()];
+        all.sort();
+        assert_eq!(a.keys.state_key_leftovers(a.id), all);
+        a.starts_intact().await;
+        match damaged {
+            true => std::fs::write(a.path(), b"{ cut").unwrap(),
+            false => std::fs::remove_file(a.path()).unwrap(),
         }
-    };
-    ours.iter().for_each(|n| put(n, false));
-    others.iter().for_each(|n| put(n, true));
-    keys.sweep_state_key_tmps(id);
-    assert!(ours.iter().all(|n| dir.join(n).exists()), "being written");
-    ours.iter().for_each(|n| put(n, true));
-    // A writer holds the lock: the sweep waits for it
-    let lock = std::fs::File::open(dir.join("state_key.lock")).unwrap();
-    lock.lock().unwrap();
-    let sweep = {
-        let keys = keys.clone();
-        std::thread::spawn(move || keys.sweep_state_key_tmps(id))
-    };
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    assert!(ours.iter().all(|n| dir.join(n).exists()));
-    drop(lock);
-    sweep.join().unwrap();
-    assert!(ours.iter().all(|n| !dir.join(n).exists()));
-    assert!(others.iter().all(|n| dir.join(n).exists()));
+        a.start().await;
+        let look = a.keys.leftovers_to_look_at(a.id).unwrap();
+        assert!(look.contains(&named) && !look.contains(others[0]), "{look}");
+        if !damaged {
+            let e = a.recover().await.unwrap_err().to_string();
+            assert!(e.contains(&named), "{e}");
+        }
+        assert_eq!(std::fs::read(dir.join(&named)).unwrap(), good);
+        assert!(others.iter().all(|n| dir.join(n).exists()));
+        assert!(a.keys.seal_keys(a.id).is_none(), "nothing is restored");
+        std::fs::write(a.path(), &good).unwrap();
+        a.starts_intact().await;
+        a.save(2).await;
+        a.rotate(false, true).await.unwrap();
+        assert_eq!(std::fs::read(dir.join(&named)).unwrap(), good);
+    }
 }
 
 /// Two writers at once lose nothing of each other's.

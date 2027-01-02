@@ -89,6 +89,12 @@ impl HeldKey {
         }
     }
 
+    /// Made on this machine and not current yet: nothing was ever sealed with
+    /// it, and its number can still be another machine's.
+    pub fn is_staged(&self) -> bool {
+        self.staged
+    }
+
     pub fn state_key(&self) -> Result<StateKey> {
         super::keys::key_from_hex(&self.key, "a state key").map(StateKey::from_bytes)
     }
@@ -194,12 +200,53 @@ impl StateKeyFile {
         }
     }
 
-    /// Whether every key `other` holds is here, the same.
+    /// Whether every key `other` holds is here, the same: a staged one under
+    /// any number.
     pub fn holds_all_of(&self, other: &Self) -> bool {
-        other
-            .all()
-            .iter()
-            .all(|k| self.get(k.key_gen).is_some_and(|mine| mine.key == k.key))
+        other.all().iter().all(|k| match k.staged {
+            true => self.all().iter().any(|mine| mine.key == k.key),
+            false => self.get(k.key_gen).is_some_and(|mine| mine.key == k.key),
+        })
+    }
+
+    /// The generations that entries can be sealed with: not a staged one.
+    pub fn in_use(&self) -> Vec<u32> {
+        let used = |k: &&&HeldKey| !k.staged;
+        self.all().iter().filter(used).map(|k| k.key_gen).collect()
+    }
+
+    /// Hold `key`, which entries are sealed with. If a staged key has its
+    /// number, that one is the same and no longer only staged, or it gives the
+    /// number up. One that is in use already stays as it is.
+    pub fn insert_in_use(&mut self, key: HeldKey, used: &BTreeSet<u32>) -> Result<()> {
+        match self.get(key.key_gen) {
+            None => self.insert(key),
+            Some(k) if !k.staged => Ok(()),
+            Some(k) if k.key == key.key => {
+                for k in &mut self.others {
+                    if k.key_gen == key.key_gen {
+                        (k.staged, k.wrap_seq) = (false, key.wrap_seq);
+                    }
+                }
+                Ok(())
+            }
+            Some(_) => {
+                self.renumber_staged(used)?;
+                self.insert(key)
+            }
+        }
+    }
+
+    /// Give the staged key a number that is neither held nor in `used`.
+    pub fn renumber_staged(&mut self, used: &BTreeSet<u32>) -> Result<u32> {
+        let held = self.generations();
+        let free = (self.current.key_gen..=u32::MAX)
+            .find(|g| !used.contains(g) && !held.contains(g))
+            .ok_or_else(|| Error::other("there is no state key generation left"))?;
+        for k in self.others.iter_mut().filter(|k| k.staged) {
+            (k.key_gen, k.wrap_seq) = (free, 0);
+        }
+        Ok(free)
     }
 
     /// Every generation, to seal and open with. `Err` if any is malformed:
@@ -211,7 +258,12 @@ impl StateKeyFile {
         };
         let mut ring = StateKeyring::new(self.current.key_gen, named(&self.current)?);
         for k in &self.others {
-            ring.insert(k.key_gen, named(k)?).map_err(Error::other)?;
+            let key = named(k)?;
+            // No entry is sealed with a staged one: one of its number is
+            // another machine's, and has to read as not held
+            if !k.staged {
+                ring.insert(k.key_gen, key).map_err(Error::other)?;
+            }
         }
         Ok(ring)
     }
@@ -329,6 +381,27 @@ impl<'a> Wrapping<'a> {
         Ok(self.on_record.as_deref().unwrap_or_default())
     }
 
+    /// Whether Agora has a wrap of `held`'s generation that isn't known to be
+    /// of its key: then that number is another's. `past`: the agent's retired
+    /// X25519 secrets, which an earlier wrap of it may need.
+    async fn is_taken(
+        &mut self,
+        held: &HeldKey,
+        past: &[EncryptionSecretKey],
+    ) -> anyhow::Result<bool> {
+        let key = held.state_key()?;
+        let secret = self.secret;
+        let ours = |r: &StateKeyRecord| {
+            std::iter::once(secret)
+                .chain(past)
+                .any(|s| StateKey::unwrap(r, s).is_ok_and(|opened| opened.expose() == key.expose()))
+        };
+        let on_record = self.on_record().await?;
+        Ok(on_record
+            .iter()
+            .any(|r| r.key_gen == held.key_gen && !ours(r)))
+    }
+
     /// The wrap of generation `key_gen`: the one an earlier attempt kept, or
     /// one made now at `from_seq`, or past the newest Agora holds.
     async fn kept_or_new(
@@ -382,7 +455,9 @@ impl<'a> Wrapping<'a> {
     /// Every generation in `file`, wrapped again to a new X25519 key. One that
     /// an earlier attempt finished is left as it is.
     pub async fn again(&mut self, file: &mut StateKeyFile) -> anyhow::Result<()> {
-        for key_gen in file.generations() {
+        // A staged one is wrapped when it is gone on with, and only then is
+        // its number sure
+        for key_gen in file.in_use() {
             let was = file.get(key_gen).map_or(0, |k| k.wrap_seq);
             let record = self.kept_or_new(file, key_gen, was + 1).await?;
             if record.wrap_seq == was {
@@ -490,6 +565,7 @@ async fn add_generation_if(
         .iter()
         .map(|e| e.entry.key_gen)
         .collect();
+    let mut used_by_entries = used.clone();
     let mut wrapping = None;
     if on_agora {
         let secret = secret.as_ref().with_context(|| {
@@ -510,6 +586,7 @@ async fn add_generation_if(
             "Agora's chain of agent {id} does not verify. Nothing was written or sent"
         );
         used.extend(chain.iter().map(|e| e.entry.key_gen));
+        used_by_entries.clone_from(&used);
         super::recover_keys::hold_every_generation(keys, &agent_dir, api, id, &chain)
             .await
             .context("holding the state keys that another machine made")?;
@@ -522,10 +599,33 @@ async fn add_generation_if(
         .state_key_file(id)?
         .with_context(|| format!("agent {id}'s state_key.json is missing"))?;
     let was = file.current().key_gen;
-    let staged = file.all().iter().find(|k| k.staged).map(|k| k.key_gen);
+    let staged = file.all().into_iter().find(|k| k.staged);
     let key_gen = match staged {
-        // An earlier attempt's
-        Some(g) => g,
+        // An earlier attempt's, if its number is still nobody else's: another
+        // machine may have made one since. The same records are what its wrap
+        // is numbered by, so that one posted after this look is a conflict
+        Some(staged) => {
+            let taken = used_by_entries.contains(&staged.key_gen)
+                || match &mut wrapping {
+                    Some(w) => {
+                        let past = keys.past_keys(id)?.encryption_secrets();
+                        w.is_taken(staged, &past).await?
+                    }
+                    None => false,
+                };
+            match taken {
+                false => staged.key_gen,
+                true => {
+                    let mut free = 0;
+                    keys.update_state_key(id, |file| {
+                        free = file.renumber_staged(&used)?;
+                        Ok(())
+                    })
+                    .context("giving the new state key another number")?;
+                    free
+                }
+            }
+        }
         None => {
             // Never a number that was used, also by a key that couldn't be
             // recovered here: two keys for one generation could never be told

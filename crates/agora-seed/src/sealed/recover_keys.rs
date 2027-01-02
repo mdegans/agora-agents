@@ -29,7 +29,7 @@ use anyhow::Context as _;
 
 use super::KeyStore;
 use super::api::SealedApi;
-use super::keys::{HeldKey, PAST_KEYS_FILE, STATE_KEY_FILE, StateKeyFile};
+use super::keys::{HeldKey, PAST_KEYS_FILE, ROTATIONS_FILE, STATE_KEY_FILE, StateKeyFile};
 
 /// What was recovered, and what couldn't be.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +159,8 @@ struct Gathered {
     head: Option<u32>,
     /// What the newest state needs to be read, and the head.
     needed: BTreeSet<u32>,
+    /// Every number that a wrap or an entry has.
+    numbers: BTreeSet<u32>,
 }
 
 /// The generations the end of `line` needs: of its last entry, and of where
@@ -202,6 +204,13 @@ async fn gather(
     let now: VerifyingKey = signing.verifying_key();
     let mut signers = vec![now];
     signers.extend(past.signing_public());
+    // The retired ones' public halves are in the rotations too, which say
+    // whether they are trusted: past_keys.json may be gone
+    signers.extend(
+        keys.rotations(id)?
+            .iter()
+            .filter_map(|r| r.old_public_key.to_verifying_key().ok()),
+    );
     signers.retain(|k| trusted.trusts(k));
     let mut secrets: Vec<EncryptionSecretKey> = keys
         .secrets(id)?
@@ -241,8 +250,9 @@ async fn gather(
     anyhow::ensure!(
         !have.is_empty() || wraps.values().any(|w| !w.opened.is_empty()),
         "Agora holds {} state key record(s) for agent {id}, and none is signed by a key this \
-         runner trusts and opens with its X25519 key: nothing written",
-        records.len()
+         runner trusts and opens with its X25519 key: nothing written. {}",
+        records.len(),
+        put_back(keys, id)
     );
 
     // What is sealed here, to try each key on, the newest first. The head's
@@ -301,12 +311,16 @@ async fn gather(
             let chain = super::api::chain(api, id, &signing)
                 .await
                 .map_err(anyhow::Error::msg)
-                .context("reading the agent's chain on Agora")?;
+                .context(
+                    "reading the agent's chain on Agora. Once Agora answers, run this again: \
+                     nothing else has to be done",
+                )?;
             let report = verify_chain(id, &chain, &trusted);
             anyhow::ensure!(
                 chain.is_empty() || report.intact,
-                "Agora's chain does not verify ({:?})",
-                report.problems
+                "Agora's chain does not verify ({:?}). {}",
+                report.problems,
+                put_back(keys, id)
             );
             Ok(chain)
         };
@@ -334,6 +348,11 @@ async fn gather(
         unused: Vec::new(),
         head,
         needed,
+        numbers: wraps
+            .keys()
+            .copied()
+            .chain(sealed.iter().map(|e| e.key_gen))
+            .collect(),
     };
     let wanted: BTreeSet<u32> = wraps
         .keys()
@@ -362,8 +381,9 @@ async fn gather(
         } else if w.signed == 0 {
             format!(
                 "none of the {} wrap(s) Agora holds of it is signed by a key this runner trusts \
-                 for the agent",
-                w.records
+                 for the agent. {}",
+                w.records,
+                put_back(keys, id)
             )
         } else if w.opened.is_empty() {
             let more = match unread {
@@ -371,9 +391,11 @@ async fn gather(
                 n => format!("; {n} more in {PAST_KEYS_FILE} can't be read"),
             };
             format!(
-                "none of the agent's {} encryption key(s) here opens any of its {} wrap(s){more}",
+                "none of the agent's {} encryption key(s) here opens any of its {} wrap(s){more}. \
+                 {}",
                 secrets.len(),
-                w.signed
+                w.signed,
+                put_back(keys, id)
             )
         } else {
             let entries: Vec<&StateEntry> =
@@ -390,6 +412,23 @@ async fn gather(
         out.lost.push(LostGeneration { key_gen, why });
     }
     Ok(out)
+}
+
+/// What to put back when a wrap or a chain isn't believed, or doesn't open.
+fn put_back(keys: &KeyStore, id: AgentId) -> String {
+    let dir = keys.agent_dir(id);
+    let state = |name: &str| match std::fs::exists(dir.join(name)) {
+        Ok(false) => " (it is missing)",
+        _ => "",
+    };
+    format!(
+        "The agent's retired keys are in {PAST_KEYS_FILE}{} and {ROTATIONS_FILE}{} in {}: if it \
+         ever rotated its keys, put both files back from a backup of that directory, and run this \
+         again",
+        state(PAST_KEYS_FILE),
+        state(ROTATIONS_FILE),
+        dir.display()
+    )
 }
 
 /// How many blobs are looked for to try the keys of one generation on.
@@ -511,8 +550,11 @@ pub async fn recover_state_key(
         on_agora,
         "agent {id}'s state key ({}) is gone, and nothing of this agent is on Agora to \
          recover it from: it went with the secrets directory. Only a backup of `secrets/{id}/` \
-         restores it; without it nothing sealed for the agent can be opened",
-        keys.agent_dir(id).join(STATE_KEY_FILE).display()
+         restores it; without it nothing sealed for the agent can be opened{}",
+        keys.agent_dir(id).join(STATE_KEY_FILE).display(),
+        keys.leftovers_to_look_at(id)
+            .map(|l| format!(". But {l}"))
+            .unwrap_or_default()
     );
     let found = gather(keys, agent_dir, api, id, &[], &[]).await?;
     let why = |l: &LostGeneration| format!("generation {}: {}", l.key_gen, l.why);
@@ -523,8 +565,7 @@ pub async fn recover_state_key(
     {
         anyhow::bail!(
             "no state key record on Agora opens agent {id}'s newest sealed version, which needs \
-             {}. Nothing written. Once what opens it is back (a retired encryption key in \
-             {PAST_KEYS_FILE}, say), run this again",
+             {}. Nothing written. Once what opens it is back, run this again",
             why(l)
         );
     }
@@ -576,7 +617,7 @@ pub async fn hold_every_generation(
     let Some(file) = keys.state_key_file(id)? else {
         return Ok(None);
     };
-    let have = file.generations();
+    let have = file.in_use();
     if line.iter().all(|e| have.contains(&e.entry.key_gen)) {
         return Ok(None);
     }
@@ -590,11 +631,9 @@ pub async fn hold_every_generation(
     let file = match recovered.is_empty() {
         true => file,
         false => keys.update_state_key(id, |file| {
-            for (key_gen, held) in found.keys {
-                // Another process may have been here first
-                if file.get(key_gen).is_none() {
-                    file.insert(held)?;
-                }
+            // Another process may have been here first
+            for (_, held) in found.keys {
+                file.insert_in_use(held, &found.numbers)?;
             }
             match newest {
                 Some(g) if g > file.current().key_gen && file.get(g).is_some() => {

@@ -1855,7 +1855,9 @@ impl Enroller {
             .context("reading the server's state keys")?;
         // All on Agora before this run
         let mut posted = true;
-        for key_gen in state_file.generations() {
+        // Not for a staged one: nothing is sealed with it, and its number
+        // isn't sure yet
+        for key_gen in state_file.in_use() {
             let state_key = state_file
                 .get(key_gen)
                 .context("a state key generation vanished")?;

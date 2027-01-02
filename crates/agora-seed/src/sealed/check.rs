@@ -1437,6 +1437,25 @@ pub const KEYS_UNREAD_LINE: &str = "Your runner can't read the keys that your se
      you save is written on that machine; but it can't be sealed, so your sealed history won't \
      include it until your operator has looked. The versions sealed before stay as they are.";
 
+/// Log, once in this process, that a killed writer of the agent's state keys
+/// left files behind: by name, for they hold keys.
+fn say_leftovers(keys: &KeyStore, id: AgentId) {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<AgentId>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let names = keys.state_key_leftovers(id);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !names.is_empty() && said.insert(id) {
+        tracing::warn!(
+            event_type = "sealed_state_key_leftovers",
+            agent_id = %id,
+            files = names.len(),
+            names = ?names,
+            "a writer of the agent's state keys that was killed left files in its secrets \
+             directory; they stay"
+        );
+    }
+}
+
 /// Whether the keys an enrolled agent's saves are sealed with can't be read.
 /// By the one function that reads them for a save, so an agent whose saves
 /// will be sealed is never held for it; and only if it says so twice, for a
@@ -2168,12 +2187,12 @@ async fn check_chain(
             });
     let drop_lines: Vec<String> = drops.iter().map(|d| d.1.clone()).collect();
     let drops: Vec<(&'static str, u32)> = drops.iter().map(|d| (d.0, d.2)).collect();
-    // What a killed writer left of them goes, whatever else is found
-    keys.sweep_state_key_tmps(id);
+    say_leftovers(keys, id);
     if keys_unread(keys, id).await {
         tracing::error!(
             event_type = "sealed_state_keys_unread",
             agent_id = %id,
+            look_at = keys.leftovers_to_look_at(id),
             "the agent's state keys can't be read, so nothing it saves can be sealed"
         );
         // Of the save before too, if that is why this state is in no version
@@ -3578,7 +3597,8 @@ fn hold_kind(hold: Hold) -> (AlertKind, &'static str) {
             AlertKind::SealedStateUnreadable,
             "its state keys can't be read (secrets/<id>/state_key.json; the run log says why), so \
              nothing it saves is sealed; uploads held. Put the file back from a backup, or use the \
-             runner that wrote it",
+             runner that wrote it. Where a killed writer left keys that can be read, the run log's \
+             sealed_state_keys_unread event names the file (`look_at`)",
         ),
     }
 }

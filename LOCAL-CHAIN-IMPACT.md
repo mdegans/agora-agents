@@ -1548,9 +1548,10 @@ rollback is safe: an agent with one key has the file it always had.
   if the newest version couldn't be opened. Where the agent's line is sealed
   with a generation that isn't held, a start that reads Agora's chain, a
   restore, an accept and a rebase add it. No write drops or replaces a key.
-- **Deleted, new, at a start**: `state_key.<uuid>.tmp` and
-  `state_key.json.tmp`, left by a killed writer and holding keys, once older
-  than a minute, under the lock.
+- **Deleted**: nothing. `state_key.<uuid>.tmp` and `state_key.json.tmp`, left
+  by a killed writer, hold keys and can be the last copy of them: a start logs
+  their names once, and where `state_key.json` can't be read the alert names
+  those that can.
 - **Asked of Agora, new**: nothing for an agent with its keys in place. A
   recovery may also read the chain and a blob.
 

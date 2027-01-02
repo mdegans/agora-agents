@@ -423,7 +423,7 @@ pub async fn hold_generations_of(
         return Ok(None);
     };
     // First what costs nothing: nearly always all are held
-    let have = file.generations();
+    let have = file.in_use();
     if chain.iter().all(|e| have.contains(&e.entry.key_gen))
         || !verify_chain(id, chain, trusted).intact
     {

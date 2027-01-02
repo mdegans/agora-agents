@@ -3586,6 +3586,11 @@ async fn check_agent(
                     .await
                     .ok();
                 let mut alert = sealed::check::hold_alert(hold, id, &name, held.as_ref());
+                if hold == sealed::check::Hold::KeysUnread
+                    && let Some(look) = ctx.keys.leftovers_to_look_at(id)
+                {
+                    alert = alert.detail("look at", look);
+                }
                 if let Some(why) = &not_ordered {
                     alert = alert.detail(
                         "erase",

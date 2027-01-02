@@ -505,28 +505,50 @@ impl KeyStore {
         Ok(file)
     }
 
-    /// Remove what a writer of `state_key.json` that was killed left behind:
-    /// `state_key.<uuid>.tmp` and `state_key.json.tmp`, each with keys in it.
-    /// Under the writers' lock, so no writer is at work; and only if older
-    /// than [`STALE_TMP`], for a runner from before the lock.
-    pub fn sweep_state_key_tmps(&self, id: AgentId) {
+    /// What a killed writer of `state_key.json` left beside it, by name:
+    /// `state_key.<uuid>.tmp` and `state_key.json.tmp`. **Never deleted**:
+    /// where the file itself is gone or damaged, one of them can be the last
+    /// copy of the agent's keys.
+    pub fn state_key_leftovers(&self, id: AgentId) -> Vec<String> {
         let dir = self.agent_dir(id);
-        let any = std::fs::read_dir(&dir).is_ok_and(|entries| {
-            entries
+        let mut names = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries
                 .flatten()
-                .any(|e| e.file_name().to_str().is_some_and(is_state_key_tmp))
-        });
-        if !any {
-            return;
-        }
-        match self.state_key_lock(id) {
-            Ok(_lock) => sweep_stale(&dir, is_state_key_tmp),
-            Err(e) => tracing::warn!(
-                agent_id = %id,
-                error = %e,
-                "a stale key tmp couldn't be swept: no lock"
-            ),
-        }
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| is_state_key_tmp(n))
+                .collect(),
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), error = %e, "the agent's secrets can't be listed");
+                Vec::new()
+            }
+        };
+        names.sort();
+        names
+    }
+
+    /// For an operator whose agent's `state_key.json` can't be read: the
+    /// leftovers that hold keys which can, if any.
+    pub fn leftovers_to_look_at(&self, id: AgentId) -> Option<String> {
+        let dir = self.agent_dir(id);
+        let readable: Vec<String> = self
+            .state_key_leftovers(id)
+            .into_iter()
+            .map(|n| dir.join(n))
+            .filter(|p| {
+                std::fs::read(p).is_ok_and(|bytes| {
+                    StateKeyFile::parse(&Zeroizing::new(bytes)).is_ok_and(|f| f.keyring().is_ok())
+                })
+            })
+            .map(|p| p.display().to_string())
+            .collect();
+        (!readable.is_empty()).then(|| {
+            format!(
+                "a writer that was killed left state keys that can be read in {}: look at that \
+                 before anything else. They may be the agent's only ones; nothing is restored \
+                 from there by itself, and nothing there is deleted",
+                readable.join(" and ")
+            )
+        })
     }
 
     fn write_state_key_locked(&self, id: AgentId, file: &StateKeyFile) -> std::io::Result<()> {
@@ -785,7 +807,7 @@ impl KeyStore {
                 ),
             ));
         }
-        sweep_stale(&dir, |name| is_tmp_of("memory_id_key", name));
+        sweep_stale_tmps(&dir);
         let path = dir.join(MEMORY_ID_KEY_FILE);
         match revived_memory_id_keys(&dir)? {
             // Set aside by sealed-forget: the newest back as current, every
@@ -950,32 +972,35 @@ fn write_fingerprint(agent_dir: &Path, key: &MemoryIdKey) -> std::io::Result<()>
     )
 }
 
-/// How old a stray temporary file of a key's must be before it is swept:
+/// What a writer of `state_key.json` writes before it is in place.
+fn is_state_key_tmp(name: &str) -> bool {
+    let middle = name
+        .strip_prefix("state_key.")
+        .and_then(|n| n.strip_suffix(".tmp"));
+    middle.is_some_and(|m| m == "json" || uuid::Uuid::parse_str(m).is_ok())
+}
+
+/// How old a stray `memory_id_key.<uuid>.tmp` must be before it is swept:
 /// past any maker still between its write and its link.
 const STALE_TMP: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// `<stem>.<uuid>.tmp`, as [`create_secret`] names it.
-fn is_tmp_of(stem: &str, name: &str) -> bool {
-    name.strip_prefix(stem)
-        .and_then(|n| n.strip_prefix('.'))
-        .and_then(|n| n.strip_suffix(".tmp"))
-        .is_some_and(|middle| uuid::Uuid::parse_str(middle).is_ok())
-}
-
-/// What a writer of `state_key.json` writes before it is in place.
-fn is_state_key_tmp(name: &str) -> bool {
-    name == "state_key.json.tmp" || is_tmp_of("state_key", name)
-}
-
-/// Remove the files in `dir` that `ours` names and that a maker cut between
-/// its link and its removal left: each a second name for the real key, or a
-/// key nothing used. Only ones older than [`STALE_TMP`]; failures only warn.
-fn sweep_stale(dir: &Path, ours: impl Fn(&str) -> bool) {
+/// Remove `memory_id_key.<uuid>.tmp` files a maker cut between its link
+/// and its removal left: each a second name for the real key, or a key
+/// nothing used. Only ones older than [`STALE_TMP`]; failures only warn.
+fn sweep_stale_tmps(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_name().to_str().is_some_and(&ours) {
+        let name = entry.file_name();
+        let Some(middle) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("memory_id_key."))
+            .and_then(|n| n.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        if uuid::Uuid::parse_str(middle).is_err() {
             continue;
         }
         let old = entry
