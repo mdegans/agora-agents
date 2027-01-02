@@ -1897,9 +1897,12 @@ impl Enroller {
             };
             // state_key.json names the wrap on Agora
             if record.wrap_seq != named {
-                state_file.name_wrap(key_gen, record.wrap_seq);
-                self.keys
-                    .write_state_key(id, &state_file)
+                state_file = self
+                    .keys
+                    .update_state_key(id, |file| {
+                        file.name_wrap(key_gen, record.wrap_seq);
+                        Ok(())
+                    })
                     .context("naming the posted wrap in state_key.json")?;
             }
             posted &= held.contains(&record);

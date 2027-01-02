@@ -535,6 +535,7 @@ mod tests {
             "UNCHECKED_LINE",
             "SEAL_FAILED_LINE",
             "LOCAL_SEAL_FAILED_LINE",
+            "KEYS_UNREAD_LINE",
             "Unopenable::line",
             "NotJudged::said",
             "Notice::line",
@@ -668,6 +669,7 @@ mod tests {
                     "HEAD_MISSING_LINE",
                     "UNCHECKED_LINE",
                     "SEAL_FAILED_LINE",
+                    "KEYS_UNREAD_LINE",
                     "UNOPENABLE_LINE",
                     // Named in every verdict: the file and commit
                     "VERIFIER",

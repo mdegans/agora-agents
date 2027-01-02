@@ -23,6 +23,7 @@
 //!
 //! [`KeyStore::write_state_key`]: super::KeyStore::write_state_key
 
+use std::collections::BTreeSet;
 use std::io::{Error, Result};
 use std::path::Path;
 
@@ -33,6 +34,7 @@ use agora_agentkit::state::StateKeyRecord;
 use agora_agentkit::state::crypto::StateKey;
 use agora_agentkit::state::keyring::StateKeyring;
 use agora_agentkit::state::storage::AgentSeal;
+use agora_agentkit::state::verify::verify_chain;
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -54,6 +56,10 @@ pub struct HeldKey {
     pub wrap_seq: u32,
     /// 64 hex characters.
     key: String,
+    /// Made on this machine, and not current yet ([`add_generation`]): the
+    /// only one that a new attempt goes on with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    staged: bool,
 }
 
 impl std::fmt::Debug for HeldKey {
@@ -79,6 +85,7 @@ impl HeldKey {
             key_gen,
             wrap_seq,
             key: hex::encode(key.expose()),
+            staged: false,
         }
     }
 
@@ -120,8 +127,12 @@ struct Form {
 impl StateKeyFile {
     /// Of one generation.
     pub fn new(key: &StateKey, key_gen: u32, wrap_seq: u32) -> Self {
+        Self::of(HeldKey::new(key, key_gen, wrap_seq))
+    }
+
+    pub fn of(current: HeldKey) -> Self {
         Self {
-            current: HeldKey::new(key, key_gen, wrap_seq),
+            current,
             others: Vec::new(),
         }
     }
@@ -170,6 +181,7 @@ impl StateKeyFile {
             .find(|k| k.key_gen == key_gen)
             .ok_or_else(|| Error::other(format!("state key generation {key_gen} isn't held")))?;
         std::mem::swap(&mut self.current, other);
+        self.current.staged = false;
         Ok(())
     }
 
@@ -380,12 +392,24 @@ impl<'a> Wrapping<'a> {
             if self.on_agora {
                 self.post(&record).await?;
             }
-            file.name_wrap(key_gen, record.wrap_seq);
-            self.keys.write_state_key(self.id, file)?;
+            *file = self.keys.update_state_key(self.id, |file| {
+                file.name_wrap(key_gen, record.wrap_seq);
+                Ok(())
+            })?;
         }
         Ok(())
     }
 }
+
+/// The switch for phase 1b. **Turn it on only once everything that reads
+/// `state_key.json` reads its second form:** the continuous runner, the daily
+/// timer's runner, a bridge's, and the `agora-seed` that operators run
+/// commands with (`sealed-*`, `memory-*`, `rotate-keys`), on every machine the
+/// agents have. One from before it has no keys for an agent with two: its
+/// sessions are saved unsealed, and `rotate-keys` fails after Agora took the
+/// new keys. From the first new key on, nobody goes back to one
+/// (`LOCAL-CHAIN-IMPACT.md`, "Several state keys").
+const NEW_KEYS_ARE_ON: bool = false;
 
 /// Give the agent a new generation of its state key and make it current: what
 /// it saves from then on is sealed with it, and every older version still
@@ -394,14 +418,19 @@ impl<'a> Wrapping<'a> {
 /// In this order, so that a run cut anywhere leaves the agent running on the
 /// key it had, and the next finishes with the same new key:
 ///
-/// 1. the new key is held in `state_key.json`, not current. Agora never holds
-///    a wrap of a key that this machine could lose;
-/// 2. if Agora holds the agent's chain, its wrap is kept here and posted:
+/// 1. the generations another machine made are held first
+///    ([`hold_every_generation`](super::recover_keys::hold_every_generation));
+/// 2. the new key is held in `state_key.json`, staged. Agora never holds a
+///    wrap of a key that this machine could lose;
+/// 3. if Agora holds the agent's chain, its wrap is kept here and posted:
 ///    Agora refuses an entry of a generation it has no wrap of;
-/// 3. it is made current.
+/// 4. it is made current.
 ///
-/// **Nothing calls this yet** (phase 1a of the move to post-quantum keys): no
-/// agent gets a second key until phase 1b.
+/// Only a key staged here is gone on with. One that merely came from Agora may
+/// be anybody's who had a signing key of the agent's.
+///
+/// **Nothing calls this, and it refuses** ([`NEW_KEYS_ARE_ON`]; phase 1a of
+/// the move to post-quantum keys): no agent gets a second key until phase 1b.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "phase 1b is the first to give an agent a new key")
@@ -412,6 +441,21 @@ pub async fn add_generation(
     api: &dyn SealedApi,
     id: AgentId,
 ) -> anyhow::Result<u32> {
+    add_generation_if(NEW_KEYS_ARE_ON || cfg!(test), state_dir, keys, api, id).await
+}
+
+async fn add_generation_if(
+    on: bool,
+    state_dir: &Path,
+    keys: &KeyStore,
+    api: &dyn SealedApi,
+    id: AgentId,
+) -> anyhow::Result<u32> {
+    anyhow::ensure!(
+        on,
+        "new state keys are switched off: no runner from before they can be read may be left \
+         (`state_keys::NEW_KEYS_ARE_ON`). Nothing was written or sent"
+    );
     let agent_dir = state_dir.join(id.to_string());
     anyhow::ensure!(
         super::is_enrolled(&agent_dir),
@@ -440,54 +484,81 @@ pub async fn add_generation(
     let secret = keys.secrets(id)?.map(|s| s.encryption()).transpose()?;
     let secret = secret.flatten();
     let on_agora = super::version::reach(&agent_dir, keys, id).on_agora();
-    let mut file = keys
+    let mut used: BTreeSet<u32> = super::check::local_entries(&seal)
+        .await
+        .map_err(anyhow::Error::msg)?
+        .iter()
+        .map(|e| e.entry.key_gen)
+        .collect();
+    let mut wrapping = None;
+    if on_agora {
+        let secret = secret.as_ref().with_context(|| {
+            format!(
+                "agent {id} has no encryption key to wrap a state key to. Nothing was written or \
+                 sent"
+            )
+        })?;
+        let chain = super::api::chain(api, id, &signing)
+            .await
+            .map_err(anyhow::Error::msg)
+            .context("reading the agent's chain on Agora")?;
+        let trusted = keys
+            .trusted(id)?
+            .context("no signing key to verify Agora's chain with")?;
+        anyhow::ensure!(
+            chain.is_empty() || verify_chain(id, &chain, &trusted).intact,
+            "Agora's chain of agent {id} does not verify. Nothing was written or sent"
+        );
+        used.extend(chain.iter().map(|e| e.entry.key_gen));
+        super::recover_keys::hold_every_generation(keys, &agent_dir, api, id, &chain)
+            .await
+            .context("holding the state keys that another machine made")?;
+        let mut w = Wrapping::new(keys, api, id, secret, &signing, true);
+        used.extend(w.on_record().await?.iter().map(|r| r.key_gen));
+        wrapping = Some(w);
+    }
+
+    let file = keys
         .state_key_file(id)?
         .with_context(|| format!("agent {id}'s state_key.json is missing"))?;
-    let secret = match (on_agora, &secret) {
-        (false, _) => None,
-        (true, Some(s)) => Some(s),
-        (true, None) => anyhow::bail!(
-            "agent {id} has no encryption key to wrap a state key to. Nothing was written or sent"
-        ),
-    };
-
-    let mut wrapping = secret.map(|s| Wrapping::new(keys, api, id, s, &signing, true));
     let was = file.current().key_gen;
-    let key_gen = match file.generations().last() {
+    let staged = file.all().iter().find(|k| k.staged).map(|k| k.key_gen);
+    let key_gen = match staged {
         // An earlier attempt's
-        Some(&newest) if newest > was => newest,
-        newest => {
-            // Past any that ever was, also one that couldn't be recovered
-            // here: two keys for one generation could never be told apart
-            let mut used: Vec<u32> = super::check::local_entries(&seal)
-                .await
-                .map_err(anyhow::Error::msg)?
-                .iter()
-                .map(|e| e.entry.key_gen)
-                .collect();
-            if let Some(w) = &mut wrapping {
-                used.extend(w.on_record().await?.iter().map(|r| r.key_gen));
-            }
-            let next = used
-                .iter()
-                .chain(newest)
-                .max()
-                .and_then(|g| g.checked_add(1))
+        Some(g) => g,
+        None => {
+            // Never a number that was used, also by a key that couldn't be
+            // recovered here: two keys for one generation could never be told
+            // apart. The next one that is free, not the one after the highest,
+            // or a planted record of the highest there is would end this
+            used.extend(file.generations());
+            let next = (was..=u32::MAX)
+                .find(|g| !used.contains(g))
                 .context("there is no state key generation left")?;
-            file.insert(HeldKey::new(&StateKey::generate(), next, 0))?;
-            keys.write_state_key(id, &file)
+            let mut made = HeldKey::new(&StateKey::generate(), next, 0);
+            made.staged = true;
+            keys.update_state_key(id, |file| file.insert(made))
                 .context("holding the new state key")?;
             next
         }
     };
     super::crash::point("generation:held")?;
+    let mut posted = None;
     if let Some(w) = &mut wrapping {
+        let file = keys
+            .state_key_file(id)?
+            .context("state_key.json vanished")?;
         let record = w.kept_or_new(&file, key_gen, 0).await?;
         w.post(&record).await?;
-        file.name_wrap(key_gen, record.wrap_seq);
+        posted = Some(record.wrap_seq);
     }
-    file.make_current(key_gen)?;
-    keys.write_state_key(id, &file)
+    let file = keys
+        .update_state_key(id, |file| {
+            if let Some(wrap_seq) = posted {
+                file.name_wrap(key_gen, wrap_seq);
+            }
+            file.make_current(key_gen)
+        })
         .context("making the new state key current")?;
     tracing::warn!(
         event_type = "sealed_state_key_added",

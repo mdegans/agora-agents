@@ -63,6 +63,10 @@ pub enum Hold {
     /// that runs through it): the agent runs, uploads held. No refusal
     /// without evidence.
     Unchecked,
+    /// The state keys can't be read here ([`super::KeyStore::seal_keys`]), so
+    /// nothing the agent saves can be sealed: known before its session, where
+    /// [`Self::SealFailed`] is found after one.
+    KeysUnread,
 }
 
 /// Agora's entries beside ours, ours winning: one Agora holds that is
@@ -1426,6 +1430,25 @@ pub const UNCHECKED_LINE: &str = "Your sealed history couldn't be checked at the
 
 pub const SEAL_FAILED_LINE: &str = "Your last save was written on your operator's machine but could not be sealed, so your sealed history does not include it yet. This session starts from that save; new versions stay on that machine, not backed up, until your operator has looked.";
 
+/// Shown at every start that finds the agent's state keys unreadable, also to
+/// one that doesn't upload.
+pub const KEYS_UNREAD_LINE: &str = "Your runner can't read the keys that your sealed history is \
+     sealed with, on your operator's machine. This session runs on your state as it is, and what \
+     you save is written on that machine; but it can't be sealed, so your sealed history won't \
+     include it until your operator has looked. The versions sealed before stay as they are.";
+
+/// Whether the keys an enrolled agent's saves are sealed with can't be read.
+/// By the one function that reads them for a save, so an agent whose saves
+/// will be sealed is never held for it; and only if it says so twice, for a
+/// read that failed once.
+async fn keys_unread(keys: &KeyStore, id: AgentId) -> bool {
+    if keys.seal_keys(id).is_some() {
+        return false;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    keys.seal_keys(id).is_none()
+}
+
 impl Hold {
     /// The line(s) the start check seats for this hold.
     fn lines(self) -> &'static [&'static str] {
@@ -1434,6 +1457,7 @@ impl Hold {
             Self::HeadMissing => &[HEAD_MISSING_LINE],
             Self::Fork => &[FORK_LINE],
             Self::Unchecked => &[UNCHECKED_LINE],
+            Self::KeysUnread => &[KEYS_UNREAD_LINE],
         }
     }
 }
@@ -2144,6 +2168,32 @@ async fn check_chain(
             });
     let drop_lines: Vec<String> = drops.iter().map(|d| d.1.clone()).collect();
     let drops: Vec<(&'static str, u32)> = drops.iter().map(|d| (d.0, d.2)).collect();
+    // What a killed writer left of them goes, whatever else is found
+    keys.sweep_state_key_tmps(id);
+    if keys_unread(keys, id).await {
+        tracing::error!(
+            event_type = "sealed_state_keys_unread",
+            agent_id = %id,
+            "the agent's state keys can't be read, so nothing it saves can be sealed"
+        );
+        // Of the save before too, if that is why this state is in no version
+        if seal_failed.is_some() {
+            seat.push(LOCAL_SEAL_FAILED_LINE.to_string());
+        }
+        seat.push(KEYS_UNREAD_LINE.to_string());
+        seat.extend(found.unopenable.map(|u| u.line(checked)));
+        seat.extend(drop_lines);
+        return Outcome::Run {
+            seat,
+            notice,
+            hold: Some(Hold::KeysUnread),
+            drops,
+            drops_before_chain,
+            drop_id,
+            told: Vec::new(),
+            judged: None,
+        };
+    }
     if upload != Upload::Now {
         let hold = if seal_failed.is_some() {
             seat.push(LOCAL_SEAL_FAILED_LINE.to_string());
@@ -2239,6 +2289,22 @@ async fn check_chain(
     };
     let (status, server_said) = match chain {
         Ok(chain) => {
+            // A key that another machine of the agent's made, or one that a
+            // recovery couldn't open before
+            if let Ok(Some(trusted)) = keys.trusted(id)
+                && let Err(e) = super::accept::hold_generations_of(
+                    keys, agent_dir, server, id, &chain, &trusted,
+                )
+                .await
+            {
+                tracing::error!(
+                    event_type = "sealed_state_keys_not_added",
+                    agent_id = %id,
+                    error = %format!("{e:#}"),
+                    "Agora's line is sealed with a state key that isn't held here, and it \
+                     couldn't be recovered now"
+                );
+            }
             // Agora's copy of an entry held here must be ours
             if let Err(hash) = merge_server(&entries, &chain) {
                 return disagreement(id, hash, &entries, keys);
@@ -3508,6 +3574,12 @@ fn hold_kind(hold: Hold) -> (AlertKind, &'static str) {
             AlertKind::SealedStateUnreadable,
             "the sealed chain could not be checked (Agora unreachable); the agent runs, uploads held",
         ),
+        Hold::KeysUnread => (
+            AlertKind::SealedStateUnreadable,
+            "its state keys can't be read (secrets/<id>/state_key.json; the run log says why), so \
+             nothing it saves is sealed; uploads held. Put the file back from a backup, or use the \
+             runner that wrote it",
+        ),
     }
 }
 
@@ -3660,6 +3732,12 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
             To::Never,
             Hold::SealFailed,
             LOCAL_SEAL_FAILED_LINE,
+        ),
+        (
+            "KEYS_UNREAD_LINE",
+            To::Any,
+            Hold::KeysUnread,
+            KEYS_UNREAD_LINE,
         ),
     ] {
         out.push(Text::new(name, to, text));
@@ -5593,6 +5671,7 @@ pub(crate) mod tests {
             (Hold::Unchecked, UNCHECKED_LINE),
             (Hold::SealFailed, SEAL_FAILED_LINE),
             (Hold::SealFailed, LOCAL_SEAL_FAILED_LINE),
+            (Hold::KeysUnread, KEYS_UNREAD_LINE),
         ] {
             assert!(!line.contains("operator has been told"), "{line}");
             for sent in [true, false] {

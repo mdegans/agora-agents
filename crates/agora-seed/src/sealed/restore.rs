@@ -786,14 +786,10 @@ pub async fn restore_with(
     let lock = super::session::take(state_dir, id, true).await?;
     // The state key, recovered from Agora's wrap when it is there: under
     // the lock, after the guards
-    let recovered_key = if keys.state_key_file(id)?.is_none() {
-        super::keys::recover_state_key(keys, &agent_dir, api, id).await?
-    } else {
-        None
-    };
+    let mut recovered_key = super::keys::recover_state_key(keys, &agent_dir, api, id).await?;
     // The keys live in the secrets tree, apart from the state: without
     // them nothing sealed can be opened or verified
-    let (Some(k), Some(trusted)) = (keys.seal_keys(id), keys.trusted(id).ok().flatten()) else {
+    let (Some(mut k), Some(trusted)) = (keys.seal_keys(id), keys.trusted(id).ok().flatten()) else {
         return Err(no_keys());
     };
     let reason = if refused {
@@ -865,6 +861,12 @@ pub async fn restore_with(
              restore from"
         );
         no_rollback(&seal, &agent_dir, id, &chain).await?;
+        let more =
+            super::accept::hold_generations_of(keys, &agent_dir, api, id, &chain, &trusted).await?;
+        if more.is_some() {
+            recovered_key = more;
+            k = keys.seal_keys(id).ok_or_else(no_keys)?;
+        }
         if std::fs::exists(&state_path)? && !discard_local {
             local_is_agoras(&seal, api, &k, id, &state_dir.to_path_buf(), &chain).await?;
         }

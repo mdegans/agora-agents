@@ -76,6 +76,7 @@ pub mod notice;
 pub(crate) mod props;
 pub mod receipts;
 pub mod records;
+pub mod recover_keys;
 pub mod restore;
 #[cfg(test)]
 mod review_tests;

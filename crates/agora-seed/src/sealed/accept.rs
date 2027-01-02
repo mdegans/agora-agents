@@ -142,13 +142,14 @@ pub async fn accept(
         .context("the agent's state won't load")?
         .value;
     let reach = super::version::reach(&agent_dir, keys, id);
-    // A lost state key: from Agora's wrap when it is there
-    let recovered_key = if keys.signing(id).is_some() && keys.state_key_file(id)?.is_none() {
+    // A lost state key, or a generation of it: from Agora's wraps when they
+    // are there
+    let mut recovered_key = if keys.signing(id).is_some() {
         super::keys::recover_state_key(keys, &agent_dir, api, id).await?
     } else {
         None
     };
-    let k = keys
+    let mut k = keys
         .seal_keys(id)
         .context("no sealing keys for the agent")?;
 
@@ -182,6 +183,13 @@ pub async fn accept(
         let trusted = keys
             .trusted(id)?
             .context("no signing key to verify Agora's chain with")?;
+        if let Some(more) = hold_generations_of(keys, &agent_dir, api, id, &chain, &trusted).await?
+        {
+            recovered_key = Some(more);
+            k = keys
+                .seal_keys(id)
+                .context("no sealing keys for the agent")?;
+        }
         let signing = &signing;
         let fetch = move |sha: agora_agentkit::govlog::Sha256Hex| async move {
             api.blob(id, signing, &sha)
@@ -400,6 +408,30 @@ async fn finish_roster_step(
     Ok(Some(head.head))
 }
 
+/// The state keys that Agora's `chain` needs and aren't here
+/// ([`super::recover_keys`]), if it verifies: else whoever reads it next says
+/// why not.
+pub async fn hold_generations_of(
+    keys: &KeyStore,
+    agent_dir: &Path,
+    api: &dyn SealedApi,
+    id: AgentId,
+    chain: &[agora_agentkit::state::SignedStateEntry],
+    trusted: &agora_agentkit::state::verify::TrustedKeys,
+) -> anyhow::Result<Option<super::keys::RecoveredStateKeys>> {
+    let Some(file) = keys.state_key_file(id)? else {
+        return Ok(None);
+    };
+    // First what costs nothing: nearly always all are held
+    let have = file.generations();
+    if chain.iter().all(|e| have.contains(&e.entry.key_gen))
+        || !verify_chain(id, chain, trusted).intact
+    {
+        return Ok(None);
+    }
+    super::recover_keys::hold_every_generation(keys, agent_dir, api, id, chain).await
+}
+
 /// Why a rebase that `rebase_onto` refused changed nothing: it writes every
 /// tombstone the line would lose again, or does nothing.
 pub const REBASE_FAILED: &str = "sealing the current state on top of what Agora holds, with every \
@@ -507,9 +539,6 @@ async fn rebase_in(
         "agent {id} is not enrolled in sealed state"
     );
     let signing = keys.signing(id).context("no signing key for the agent")?;
-    let k = keys
-        .seal_keys(id)
-        .context("no sealing keys for the agent")?;
     let chain = super::api::chain(api, id, &signing)
         .await
         .map_err(anyhow::Error::msg)
@@ -523,6 +552,11 @@ async fn rebase_in(
         "Agora's chain does not verify ({:?}): not rebasing onto it",
         report.problems
     );
+    // Another machine may have sealed it with a key of its own making
+    hold_generations_of(keys, &agent_dir, api, id, &chain, &trusted).await?;
+    let k = keys
+        .seal_keys(id)
+        .context("no sealing keys for the agent")?;
     // A record that can't be read could be of an erase the new line would lack:
     // it stops this before anything is changed
     seal.owed_tombstones(&chain).await?;

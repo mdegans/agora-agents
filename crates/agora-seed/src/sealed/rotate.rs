@@ -408,6 +408,18 @@ pub async fn rotate_keys(
     let old_signing = current.signing()?;
     let old_encryption = current.encryption()?;
 
+    // The state keys, which have to be wrapped again once Agora has the new
+    // encryption key. One that can't be read stops this before anything is
+    // written or sent: after it the agent would be left between its keys
+    if let Some(file) = keys
+        .state_key_file(id)
+        .context("reading the agent's state keys. Nothing was written or sent")?
+    {
+        file.keyring().with_context(|| {
+            format!("agent {id}'s state_key.json can't be used. Nothing was written or sent")
+        })?;
+    }
+
     // The new keys: an earlier attempt's, or made now, in memory until the
     // pre-flight passes
     let (next, resumed) = match keys.next_secrets(id)? {

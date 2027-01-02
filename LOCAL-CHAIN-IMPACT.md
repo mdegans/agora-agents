@@ -1511,3 +1511,47 @@ wants its sealed history backed up on Agora; chose …") is a new prefix:
 is uploaded to Agora; chose …") and the pre-v11 one, so no agent that
 answered is asked again (tested). Nothing operator-facing changed:
 commands, flags, events and file names keep "upload".
+
+## Several state keys (phase 1a of the move to post-quantum keys, 2027-01-02)
+
+`<secrets>/<id>/state_key.json` can hold several generations of an agent's
+state key (`sealed/state_keys.rs` has the format). No agent gets a second key
+in this change: `state_keys::NEW_KEYS_ARE_ON` is `false`.
+
+**Before that switch is thrown, everything that reads the file has to read its
+second form.** That is, on every machine the agents have:
+
+- the continuous runner;
+- the daily timer's runner;
+- a bridge's runner;
+- the `agora-seed` that operators run `sealed-*`, `memory-*` and `rotate-keys`
+  with.
+
+A program from before it finds no keys for an agent with two: it saves the
+agent's sessions unsealed (recorded in `sealed/seal_failed.json`, and told one
+session late), and its `rotate-keys` fails after Agora took the new keys.
+
+**From the first new key on, nobody goes back to such a program.** Until then a
+rollback is safe: an agent with one key has the file it always had.
+
+**Live state.**
+
+- **Read, new, at each start**: whether the state keys can be read, as a save
+  reads them, and the names in `<secrets>/<id>/`. An agent whose keys can't be
+  read is held at that start and told (`KEYS_UNREAD_LINE`), the operator
+  alerted; it runs, and its saves are kept unsealed, as before.
+- **Written, new**: `<secrets>/<id>/state_key.lock`, empty, by whoever writes
+  `state_key.json` (an enrolment, an opt-in, a rotation of the encryption key,
+  a recovery).
+- **Written, changed**: `state_key.json`. A recovery takes a wrap only for what
+  it opens, leaves out a generation nothing is sealed with, and writes nothing
+  if the newest version couldn't be opened. Where the agent's line is sealed
+  with a generation that isn't held, a start that reads Agora's chain, a
+  restore, an accept and a rebase add it. No write drops or replaces a key.
+- **Deleted, new, at a start**: `state_key.<uuid>.tmp` and
+  `state_key.json.tmp`, left by a killed writer and holding keys, once older
+  than a minute, under the lock.
+- **Asked of Agora, new**: nothing for an agent with its keys in place. A
+  recovery may also read the chain and a blob.
+
+**Deploying it** writes nothing.
