@@ -14,6 +14,9 @@ use session::{Answer, Session};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Before any client is built. Not said when this processor can't do the
+    // hybrid one: the connection is then what it was before
+    let _ = agora_agentkit::tls::install();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::from_default_env()

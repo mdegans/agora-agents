@@ -27,6 +27,9 @@ use config::{OperatorConfig, SignerConfig};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Before any client is built. Not said when this processor can't do the
+    // hybrid one: the connection is then what it was before
+    let _ = agora_agentkit::tls::install();
     match run(Cli::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
