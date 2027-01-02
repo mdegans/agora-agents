@@ -2535,18 +2535,29 @@ pub async fn to_fetch(
     keys: &KeyStore,
     signers: &super::acts::Signers,
 ) -> usize {
+    missing(seal, line, keys, signers).await.len()
+}
+
+/// The entries of `line` whose content an erase needs, and that isn't on this
+/// machine.
+pub async fn missing(
+    seal: &AgentSeal,
+    line: &[SignedStateEntry],
+    keys: &KeyStore,
+    signers: &super::acts::Signers,
+) -> Vec<HeadRef> {
     let id = seal.agent_id();
     if !line.iter().any(|e| super::acts::is_mark(e.entry.kind)) {
-        return 0;
+        return Vec::new();
     }
     let (Some(k), Ok(Some(trusted))) = (keys.seal_keys(id), keys.trusted(id)) else {
-        return 0;
+        return Vec::new();
     };
     match seal
         .check_erase(&k, line, &trusted, signers.operator(), &[], &[])
         .await
     {
-        Ok(check) => check.to_fetch.len(),
+        Ok(check) => check.to_fetch,
         Err(e) => {
             tracing::warn!(
                 event_type = "sealed_state_erase_unchecked",
@@ -2554,7 +2565,7 @@ pub async fn to_fetch(
                 error = %e,
                 "whether everything an erase needs is on this machine couldn't be told"
             );
-            0
+            Vec::new()
         }
     }
 }

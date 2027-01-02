@@ -87,7 +87,8 @@ async fn nothing_is_signed_while_that_erase_is_not_all_here() {
     let blobs = std::mem::take(&mut *f.agora.blobs.lock().unwrap());
     f.hand.shown.lock().unwrap().clear();
     let e = format!("{:#}", f.erase(&["3"], KEY).await.unwrap_err());
-    assert!(e.contains("Try again later. Nothing was begun"), "{e}");
+    assert!(e.contains("try again later"), "{e}");
+    assert!(e.contains("Nothing was begun"), "{e}");
     assert!(!f.hand.shown.lock().unwrap().contains("Type `"));
     *f.agora.blobs.lock().unwrap() = blobs;
     assert!(f.erase(&["3"], KEY).await.unwrap().done);
@@ -140,4 +141,99 @@ async fn a_recovered_copy_waits_for_what_agora_has() {
         asked,
         "nobody is asked"
     );
+}
+
+/// What the other erase needs is lost at Agora: said as what it is, and with
+/// the files put back from a backup it goes.
+#[tokio::test]
+async fn what_agora_lost_can_be_put_back() {
+    let f = Fleet::new(true).await;
+    let backup = f.files();
+    f.erase(&["2"], KEY).await.unwrap();
+    let blobs = f.seal().dir().join("blobs");
+    let of_that_machine: Vec<_> = f
+        .files()
+        .into_iter()
+        .filter(|(p, _)| p.starts_with(&blobs))
+        .collect();
+    put_back(&f, &backup);
+    save(&f.root, f.id, state(7, false)).await;
+    crate::sealed::accept::rebase(&f.state_dir(), &f.keys, &f.api, f.id, "x")
+        .await
+        .unwrap();
+    f.send().await;
+    f.agora.blobs.lock().unwrap().clear();
+    let e = format!("{:#}", f.erase(&["3"], KEY).await.unwrap_err());
+    assert!(e.contains("the reason of an erase, entry "), "{e}");
+    assert!(e.contains("a version stored again for an erase"), "{e}");
+    assert!(
+        e.contains("from a backup") && e.contains(&blobs.display().to_string()),
+        "{e}"
+    );
+    let mut put = 0;
+    for (path, bytes) in of_that_machine {
+        let name = path.file_name().unwrap().to_str().unwrap().to_string();
+        if e.contains(&name) {
+            std::fs::write(&path, bytes).unwrap();
+            put += 1;
+        }
+    }
+    assert!(put > 1, "{e}");
+    assert!(f.erase(&["3"], KEY).await.unwrap().done);
+}
+
+/// Another's erase is not "seen to" where it doesn't count as the operator's.
+#[tokio::test]
+async fn a_strangers_erase_is_not_said_to_be_seen_to() {
+    const SEEN_TO: &str = "is seen to here now";
+    let f = rebased_onto_an_erase().await;
+    f.erase(&["3"], KEY).await.unwrap();
+    assert!(f.hand.shown.lock().unwrap().contains(SEEN_TO));
+
+    let f = Fleet::new(true).await.knowing(&[KEY, OTHER_KEY]);
+    f.agora.keys.lock().unwrap().push(public(OTHER_KEY));
+    let backup = f.files();
+    f.erase(&["2"], OTHER_KEY).await.unwrap();
+    put_back(&f, &backup);
+    save(&f.root, f.id, state(7, false)).await;
+    let f = f.knowing(&[KEY]);
+    crate::sealed::accept::rebase(&f.state_dir(), &f.keys, &f.api, f.id, "x")
+        .await
+        .unwrap();
+    f.send().await;
+    f.hand.shown.lock().unwrap().clear();
+    f.erase(&["3"], KEY).await.unwrap();
+    let shown = f.hand.shown.lock().unwrap().clone();
+    assert!(
+        shown.contains("doesn't count here as an order of yours"),
+        "{shown}"
+    );
+    assert!(!shown.contains(SEEN_TO), "{shown}");
+}
+
+/// One switch for every agent: also one whose saves stay here is erased only
+/// while Agora says that erases are on.
+#[tokio::test]
+async fn an_agent_kept_here_waits_for_the_switch_too() {
+    let f = Fleet::new(false).await;
+    let before = f.files();
+    for (off, denies, says) in [
+        (true, false, "AGORA_STATE_ERASURES"),
+        (false, true, "couldn't be asked"),
+    ] {
+        *f.agora.says_off.lock().unwrap() = off;
+        *f.agora.denies.lock().unwrap() = denies;
+        let e = format!("{:#}", f.erase(&["2", "3"], KEY).await.unwrap_err());
+        assert!(e.contains(says), "{e}");
+        assert_eq!(f.files(), before, "{says}");
+    }
+    *f.agora.denies.lock().unwrap() = false;
+    f.agora.calls.lock().unwrap().clear();
+    assert!(f.erase(&["2", "3"], KEY).await.unwrap().done);
+    let calls = f.agora.calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().all(|c| c.ends_with("/api/state/head")),
+        "{calls:?}"
+    );
+    assert_eq!(calls.len(), 1, "{calls:?}");
 }

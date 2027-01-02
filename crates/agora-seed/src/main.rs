@@ -4110,16 +4110,11 @@ async fn run_sealed_command(
         Some(c) if looks => Some(c.resolve_all().context("[memory_restore]")?),
         _ => None,
     };
-    let logs = sealed::memory::prompt_logs::Dirs {
-        runs: args
-            .log_dir
-            .clone()
-            .unwrap_or_else(|| data_dir.join("logs")),
-        prompts: config
-            .as_ref()
-            .and_then(|c| c.seed.prompt_log_dir.clone())
-            .unwrap_or_else(|| data_dir.join("logs").join("prompts")),
-    };
+    let logs = sealed::memory::prompt_logs::Dirs::new(
+        &data_dir,
+        args.log_dir.clone(),
+        config.as_ref().and_then(|c| c.seed.prompt_log_dir.clone()),
+    );
     sealed::cli::run(
         command,
         &data_dir,

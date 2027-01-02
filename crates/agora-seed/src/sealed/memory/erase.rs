@@ -300,6 +300,13 @@ pub async fn run(
     // Held until the logs are seen to: the agent is told of both at once
     let agent = Agent::take(env, request.agent).await?;
     let report = erase(env, &agent, request, words, reason, operator, hand).await?;
+    if env.logs.is_some() && !report.closed {
+        hand.say(
+            "The logs of prompts weren't looked into for the words, because the erase isn't done. \
+             Settle what is left (above), then run this again with the same versions \
+             (`--version`): it looks into them once nothing is left.",
+        );
+    }
     if let Some(dirs) = env.logs.filter(|_| report.closed) {
         let reason = report.reason.as_ref().or(reason);
         let reason = reason.context("the erase is finished, and its reason can't be read here")?;
@@ -503,8 +510,15 @@ async fn begin(
     anyhow::ensure!(!words.are_in(reason.as_str()), WORDS_IN_REASON);
     anyhow::ensure!(agora.is_some() || signers.are_known(), KEYS_NEEDED);
     agent.settled(env).await?;
-    if agora.is_some() {
-        // Before anybody types or touches anything
+    // Before anybody types or touches anything. Also for an agent whose saves
+    // stay here: erases are switched on for all or for none
+    if agora.is_none() {
+        hand.say(
+            "Asking Agora whether erases are switched on. That names the agent, whose history is \
+             kept only here; nothing of the history is sent.",
+        );
+    }
+    {
         let takes = env.api.takes_acts(id, &agent.signing).await;
         let takes = takes.map_err(|e| {
             anyhow::anyhow!(

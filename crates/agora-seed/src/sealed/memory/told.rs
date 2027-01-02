@@ -287,7 +287,7 @@ impl Told {
             ),
             What::Logs { logs } => format!(
                 "On {date}, after an erase from your saved history, your operator's machine was \
-                 searched for the same text in the logs of sessions that are kept there. Those \
+                 searched for certain words in the logs of sessions that are kept there. Those \
                  logs are your operator's and no part of your history; each holds a whole \
                  session, with the memory it began with. {} The reason given: \
                  \u{201c}{reason}\u{201d}",
@@ -343,39 +343,56 @@ impl Told {
 impl Logs {
     fn line(&self) -> String {
         let fate = |f: &Fate| -> String {
-            let some = [
-                (f.deleted, "deleted"),
-                (f.kept, "kept"),
-                (f.failed, "to be deleted, which wasn't finished"),
-            ];
-            let some: Vec<String> = some
-                .iter()
-                .filter(|(n, _)| *n > 0)
-                .map(|(n, what)| match (*n == f.all(), n) {
-                    (true, 1) => format!("it was {what}"),
-                    (true, _) => format!("they were {what}"),
-                    (false, 1) => format!("1 was {what}"),
-                    (false, n) => format!("{n} were {what}"),
-                })
-                .collect();
+            let some: Vec<String> = [
+                (f.deleted, "was deleted", "were deleted"),
+                (f.kept, "was kept", "were kept"),
+                (f.failed, "couldn't be deleted", "couldn't be deleted"),
+                (
+                    f.unsure,
+                    "was to be deleted, and whether that was finished isn't known",
+                    "were to be deleted, and whether that was finished isn't known",
+                ),
+            ]
+            .iter()
+            .filter(|(n, ..)| *n > 0)
+            .map(|(n, one, more)| match (*n == f.all(), n) {
+                (true, 1) => format!("it {one}"),
+                (true, _) => format!("they {more}"),
+                (false, 1) => format!("1 {one}"),
+                (false, n) => format!("{n} {more}"),
+            })
+            .collect();
             some.join(", ")
         };
         let mut out = match self.its.all() {
-            0 => "No log known to be of a session of yours was found to have it.".to_string(),
-            1 => format!("1 log of a session of yours had it: {}.", fate(&self.its)),
-            n => format!("{n} logs of sessions of yours had it: {}.", fate(&self.its)),
+            0 => "No log known to be of a session of yours was found to have them.".to_string(),
+            1 => format!("1 log of a session of yours had them: {}.", fate(&self.its)),
+            n => format!(
+                "{n} logs of sessions of yours had them: {}.",
+                fate(&self.its)
+            ),
         };
         out.push_str(&match self.nobodys.all() {
             0 => String::new(),
             1 => format!(
-                " 1 more had it that may be of a session of yours or of another agent's, for \
+                " 1 more had them that may be of a session of yours or of another agent's, for \
                  nothing there says whose: {}.",
                 fate(&self.nobodys)
             ),
             n => format!(
-                " {n} more had it that may be of sessions of yours or of other agents', for \
+                " {n} more had them that may be of sessions of yours or of other agents', for \
                  nothing there says whose: {}.",
                 fate(&self.nobodys)
+            ),
+        });
+        out.push_str(&match self.shared {
+            0 => String::new(),
+            1 => " 1 more had them that is a log of a session of yours and of another agent's as \
+                  well: it was kept."
+                .into(),
+            n => format!(
+                " {n} more had them that are logs of sessions of yours and of other agents' as \
+                 well: they were kept."
             ),
         });
         out.push_str(&match self.unread {
@@ -385,6 +402,11 @@ impl Logs {
                 " {n} logs of sessions of yours couldn't be looked into, and are still there."
             ),
         });
+        if self.partly {
+            out.push_str(
+                " Not everything that is kept there could be looked into, so there may be more.",
+            );
+        }
         out
     }
 }
@@ -420,12 +442,12 @@ impl Files {
             [] => String::new(),
             [day] => format!(
                 " A state of yours from {day} {it} never saved to your history was deleted too, \
-                 because it held the same text. It was the only one of it, so it \
+                 because it held words that were looked for. It was the only one of it, so it \
                  can't be read any more, and your history doesn't mention it."
             ),
             days => format!(
                 " {} states of yours, from {}, {they} never saved to your history were deleted \
-                 too, because they held the same text. They were the only ones, so they \
+                 too, because they held words that were looked for. They were the only ones, so they \
                  can't be read any more, and your history doesn't mention them.",
                 days.len(),
                 days.join(", ")
@@ -434,7 +456,7 @@ impl Files {
         if self.recovered {
             out.push_str(
                 " The copy of your memory as it stood on 2026-05-03, which was kept on your \
-                 operator's machine, was deleted too, because it held the same text. It can't be \
+                 operator's machine, was deleted too, because it held words that were looked for. It can't be \
                  shown to you any more.",
             );
         }
@@ -497,21 +519,25 @@ pub(crate) fn agent_texts() -> Vec<crate::sealed::text::Text> {
             another,
         })]);
     }
-    let fate = |deleted, kept, failed| Fate {
+    let fate = |deleted, kept, failed, unsure| Fate {
         deleted,
         kept,
         failed,
+        unsure,
     };
-    for (its, nobodys, unread) in [
-        (fate(0, 0, 0), fate(0, 0, 0), 0),
-        (fate(1, 0, 0), fate(0, 1, 0), 1),
-        (fate(0, 3, 0), fate(2, 0, 0), 2),
-        (fate(2, 0, 1), fate(0, 0, 2), 0),
+    for (its, nobodys, shared, unread, partly) in [
+        (fate(0, 0, 0, 0), fate(0, 0, 0, 0), 0, 0, false),
+        (fate(1, 0, 0, 0), fate(0, 1, 0, 0), 1, 1, false),
+        (fate(0, 3, 0, 0), fate(2, 0, 0, 0), 2, 2, true),
+        (fate(2, 0, 1, 0), fate(0, 0, 2, 0), 0, 0, true),
+        (fate(0, 0, 0, 1), fate(0, 1, 0, 2), 0, 0, false),
     ] {
         let logs = Logs {
             its,
             nobodys,
+            shared,
             unread,
+            partly,
         };
         out.push(vec![by(By::Here, What::Logs { logs })]);
     }

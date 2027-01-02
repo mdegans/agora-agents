@@ -30,6 +30,7 @@ use std::str::FromStr;
 
 use agora_agent_lib::act_to_sign::ActToSign;
 use agora_agentkit::crypto::SigningKey;
+use agora_agentkit::enums::StateEntryKind;
 use agora_agentkit::govlog::Sha256Hex;
 use agora_agentkit::ids::{AgentId, OperatorId};
 use agora_agentkit::operator_security::challenge::BindingSalt;
@@ -132,6 +133,10 @@ fn unfinished(e: EraseError, command: &str) -> anyhow::Error {
          it again{more}"
     ))
 }
+
+/// Said once an erase made elsewhere was settled here by a command.
+const SEEN_TO: &str = "An erase made elsewhere was found in its history, and is seen to here now. \
+     Where it says below that nothing was changed, that is apart from this.";
 
 /// The state would be lost if another took its place.
 const NOT_SAVED: &str = "the agent's state now is in no version of its history: it was written \
@@ -707,6 +712,7 @@ impl Agent {
         let done = erase::at_start(dir, keys, env.api, self.id, true, true, &mut notes).await;
         // It took the sign of this command for a killed one's
         begin_work(&self.dir)?;
+        let settled = matches!(done, erase::AtStart::Settled(_));
         match done {
             erase::AtStart::Settled(more) | erase::AtStart::HeldUp { notes: more, .. } => {
                 notes.extend(more)
@@ -725,17 +731,37 @@ impl Agent {
         self.tell(&notes, hand)?;
         let now = ready().await?;
         let signers = super::acts::Signers::of(env.api);
-        let missing = super::check::to_fetch(&self.seal, &now.line, keys, &signers).await;
-        anyhow::ensure!(
-            missing == 0,
-            "its history has an erase made elsewhere, and {missing} of the sealed files that came \
-             with it aren't on this machine and couldn't be had from Agora now. Try again later. \
-             Nothing was begun"
-        );
-        hand.say(
-            "An erase made elsewhere was found in its history, and is seen to here now. Where it \
-             says below that nothing was changed, that is apart from this.",
-        );
+        let missing = super::check::missing(&self.seal, &now.line, keys, &signers).await;
+        if !missing.is_empty() {
+            let files: Vec<String> = now
+                .line
+                .iter()
+                .filter(|e| missing.iter().any(|m| m.entry_hash == e.entry_hash()))
+                .filter_map(|e| {
+                    let what = match e.entry.kind {
+                        StateEntryKind::Deleted => "the reason of an erase",
+                        StateEntryKind::Reencoded => "a version stored again for an erase",
+                        _ => "a version",
+                    };
+                    let blob = e.entry.blob.as_ref()?.sha256.to_hex();
+                    Some(format!("  {blob}: {what}, entry {}", e.entry.seq))
+                })
+                .collect();
+            anyhow::bail!(
+                "its history has an erase made elsewhere, and {} of the sealed files that it needs \
+                 aren't on this machine, and Agora didn't give them now:\n{}\nIf Agora can't be \
+                 reached, or has a fault, try again later. If it has lost them, that won't help: \
+                 put them back, under these names, into {} from a backup of the agent's directory \
+                 on the machine where the erase was made, or of Agora's store. Then run this \
+                 again. Nothing was begun",
+                missing.len(),
+                files.join("\n"),
+                self.seal.dir().join("blobs").display()
+            );
+        }
+        if settled {
+            hand.say(SEEN_TO);
+        }
         Ok(now)
     }
 
